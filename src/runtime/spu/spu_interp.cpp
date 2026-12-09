@@ -209,7 +209,11 @@ bool interpret_block(Thread& t, u32 budget) {
         if (op == Op::BIHNZ) take = (SPU_PREF(rt) & 0xffff) != 0;
         u32 target = op == Op::IRET ? t.srr0 : SPU_PREF(ra);
         if (op == Op::BISL || op == Op::BISLED) g[rt] = ::spu::ops::scalar(pc + 4);
-        u32 de = (w >> 18) & 3;  // E (bit 13) enables, D (bit 12) disables interrupts
+        // E (bit 13) enables, D (bit 12) disables interrupts, only when the branch is taken: a
+        // conditional branch that falls through leaves the interrupt state alone (SPU ISA;
+        // libspurs_jq's DMA helper re-enables interrupts with "bihz rSaved, ..., E" only if they
+        // were enabled before).
+        u32 de = take ? (w >> 18) & 3 : 0;
         if (de == 1) t.int_enabled = true;
         if (de == 2) t.int_enabled = false;
         if (take) next = target & 0x3fffc;

@@ -47,6 +47,9 @@ const std::map<u16, Entry>& table() {
       {0x002b, {"libvdec.sprx", Impl::Hle, nullptr, {}}},
       {0x002c, {"libadec.sprx", Impl::Lle, "cellAdec_Library", {}}},
       {0x002d, {"libdmux.sprx", Impl::Lle, "cellDmux_Library", {}}},
+      // SPURS job queue: the game's render manager (an SPU job on SPURS) hands a job queue to
+      // the SPU side, whose jobs fill reserved GCM FIFO slots; the queue must really exist.
+      {0x0050, {"libspurs_jq.sprx", Impl::Lle, "cellSpursJq_Library", {0x000a}}},
       {0xf002, {"libvdec.sprx", Impl::Hle, nullptr, {}}},
       {0xf00c, {"libdmux.sprx", Impl::Lle, "cellDmux_Library", {}}},
       {0xf014, {"libpamf.sprx", Impl::Lle, "cellPamf_Library", {}}},
