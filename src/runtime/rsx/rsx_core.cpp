@@ -2,6 +2,7 @@
 // (reference, semaphores, labels, reports), memory transfer engines, flips and vblank.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <deque>
@@ -305,13 +306,16 @@ namespace {
 struct FlowEvent {
   char kind;  // 'J' jump, 'C' call, 'R' return, 'P' new put
   u32 at, to;
-  u64 t_us;
+  u64 tsc;  // time stamp counter: a jump costs a few cycles to record (QueryPerformanceCounter
+            // per jump took half of the FIFO thread in SPU-built blocks, chains of short jumps)
 };
 FlowEvent g_flow[64];
 u32 g_flow_n = 0;
+u64 g_flow_tsc0 = 0, g_flow_us0 = 0;  // a reference point, to turn counter ticks into time
 u32 g_ring_lo = 0, g_ring_hi = 0;  // the default command buffer's fragments (io offsets)
 void flow(char kind, u32 at, u32 to) {
-  g_flow[g_flow_n++ & 63] = {kind, at, to, lv2::system_time_us()};
+  if (!g_flow_tsc0) g_flow_tsc0 = __rdtsc(), g_flow_us0 = lv2::system_time_us();
+  g_flow[g_flow_n++ & 63] = {kind, at, to, __rdtsc()};
 }
 
 void flow_report(const char* why, u32 get, u32 put) {
@@ -321,10 +325,11 @@ void flow_report(const char* why, u32 get, u32 put) {
   u32 ctx = kContextAddr;
   LOG_E("rsx", "FIFO report (%s): get 0x%08x put 0x%08x; libgcm context begin 0x%08x end 0x%08x current 0x%08x", why, get, put,
         ppu::r32(ctx), ppu::r32(ctx + 4), ppu::r32(ctx + 8));
-  u64 now = lv2::system_time_us();
+  const u64 now = __rdtsc(), now_us = lv2::system_time_us();
+  const double ticks_per_us = now_us > g_flow_us0 ? double(now - g_flow_tsc0) / double(now_us - g_flow_us0) : 1.0;
   for (u32 i = g_flow_n > 64 ? g_flow_n - 64 : 0; i < g_flow_n; ++i) {
     const FlowEvent& e = g_flow[i & 63];
-    LOG_E("rsx", "  %c at 0x%08x -> 0x%08x (%.3f ms ago)", e.kind, e.at, e.to, double(now - e.t_us) / 1000.0);
+    LOG_E("rsx", "  %c at 0x%08x -> 0x%08x (%.3f ms ago)", e.kind, e.at, e.to, double(now - e.tsc) / ticks_per_us / 1000.0);
   }
 }
 
@@ -381,9 +386,26 @@ void fifo_thread() {
       }
       continue;
     }
+    u32 cmd = fifo_read(get);
+    // A jump to itself: the FIFO waits for an SPU job to put its command block over it. Wait like
+    // an empty FIFO (it spun here, a host core taken from the SPU threads that write the blocks).
+    const bool self_jump = ((cmd & 0xe0000003) == 0x20000000 && (cmd & 0x1ffffffc) == get) ||
+                           ((cmd & 3) == 1 && (cmd & 0xfffffffc) == get);
+    if (self_jump) {
+      if (idle == 0) {
+        idle_since = lv2::system_time_us();
+        flow('J', get, get);
+      }
+      if (++idle < 64) {
+        _mm_pause();
+      } else {
+        renderer_idle();
+        lv2::sleep_us(20);
+      }
+      continue;
+    }
     if (idle) g_fifo_idle_us.fetch_add(lv2::system_time_us() - idle_since, std::memory_order_relaxed);
     idle = 0;
-    u32 cmd = fifo_read(get);
     if ((cmd & 0xe0000003) == 0x20000000) {  // old jump
       flow('J', get, cmd & 0x1ffffffc);
       get = cmd & 0x1ffffffc;
