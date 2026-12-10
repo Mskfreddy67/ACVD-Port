@@ -449,3 +449,15 @@ compare with the loading screen, which draws fine).
   entry, store at a shared exit block). Measured 9.0 fps with it vs 10.2 without: chunks are
   short, so the copies cost more than the register allocation gains.
 - SPU kernel time after this: ~50% in chunk code, ~20% in channel reads/writes, rest dispatcher.
+
+## 2026-12-10: fragment programs with more than 256 inline constants
+- The two "X3504 array index out of bounds" fragment programs (garage, ~200 s into the route)
+  are large cube-map programs with 392 and 854 inline constants; FpConst held fc[256].
+  FIX: kFpConstSlots = 1024 (fp_hlsl.h) for the HLSL cbuffer, the D3D buffer and the upload;
+  the translator fails cleanly above it. Also sized Regs.r/h to cover the exported registers
+  (MRT outputs, depth) the program may not write. No shader failures left on the route.
+- Not the cause of the missing objects: the garage AC model and the sortie map (mountains,
+  containers, trains on the preview) are still not drawn; sortie shows flat ground and
+  black-striped building fragments.
+- SPU channel samples (sortie): channel 0 (SPU_RdEventStat) waits are real idle of the SPURS
+  kernels; MFC parameter writes (ch 16-22) spend ~7% in diagnostic atomic counters (ch_stat).
