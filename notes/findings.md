@@ -411,3 +411,17 @@ compare with the loading screen, which draws fine).
   Lead: FIFO time spent in methods = spinning on SPU-filled slots; SPU jobs run through
   rt::spu::interpret (seen in gdb backtrace) -> check SPU AOT coverage (tools/spu_aot.ps1,
   --spu-collect) for the libspurs_jq / render jobs.
+
+## 2026-12-10: SPU AOT coverage -> big FPS gain (runs 20261210-094559, 100436)
+- The SPURS kernels (DLSpursManagerCellSpursKernel0-3) ran render/job code in the interpreter
+  ("runs code without a compiled version" from 0x00a00, 0x05f98, 0x09c74, 0x05f68).
+- Two --spu-collect passes (menus + garage; then AC Test sortie): local/spu_cache 1794 -> 4010
+  records, tools/spu_aot.ps1 -> local/gen/spu (54 files). No "without a compiled version" warning
+  left on the route.
+- Garage/Workshop: ~2 fps -> 30 fps. AC Test sortie: 0.2 fps -> ~6 fps; picture no longer
+  washed out (it was a symptom of the slowness). Sortie frame (~165 ms): FIFO idle 50 ms,
+  methods 108 ms -> next: find what the remaining "methods" time is (SPU slot waits vs our method
+  handling), and why the game gives 30 fps (not 60) in the garage.
+- Collection runs are slow and hit the intermittent "RSX FIFO fetch from unmapped io offset"
+  once more (run with --spu-collect): the race gets likelier when RSX lags behind.
+- Note: local/spu_cache and local/gen/spu are not in git; rerun the collection after SPU changes.
