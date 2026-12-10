@@ -461,3 +461,24 @@ compare with the loading screen, which draws fine).
   black-striped building fragments.
 - SPU channel samples (sortie): channel 0 (SPU_RdEventStat) waits are real idle of the SPURS
   kernels; MFC parameter writes (ch 16-22) spend ~7% in diagnostic atomic counters (ch_stat).
+
+## 2026-12-10: why the scene objects are missing (garage AC model, sortie map)
+Tools: a one-frame dump (draw list with targets/state, clears, FIFO jumps, methods after the
+G-buffer clear, SPU DMA from RSX local memory, NV0039/NV3089 copies, render-target PNGs);
+kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/dumpframe).
+- Garage frame: clear, 29 shadow-map draws (1280x1280 depth at local 0x1170000, includes the
+  15422-vertex AC mesh), clear of the G-buffer (color 0x2c50000 + depth 0xdd0000, mask f1),
+  then NO draws into it; ~120 blended light/effect draws into 0xa30000; 12 opaque draws into
+  the fp16 HDR target 0x1ee0000 (black afterwards); bloom/tonemap chain; UI.
+- Between the G-buffer clear and the next draw the FIFO runs ~65 KiB of SPU-built command
+  blocks (chains of short forward jumps). They hold state, constants, textures and vertex
+  arrays, but every draw is replaced by NO_OPERATION (0x0100) headers whose arguments are the
+  index pairs (ARRAY_ELEMENT16-style) and SET_BEGIN_END appears as a 1-word NOP: the SPU
+  culling job decided every object is invisible. Shadow casters are not culled.
+- Same with --spu-interp (not a recompiler bug: shared SPU semantics, inputs, or game state).
+- Not the cause: pixel-count reports (one per frame, the sun glare; modelled), zcull reports
+  (none), conditional rendering (none), RSX copies to main memory (none in the frame), SPU
+  reads of RSX local memory (only small command-block traffic, no depth reads).
+- Next: find the SPU culling job (who writes the 0x0100 headers) and what it tests: frustum
+  planes / bounding volumes (float semantics: SPU has no Inf/NaN, frest/frsqest estimates),
+  or visibility data produced elsewhere. Compare its inputs with expected camera values.
