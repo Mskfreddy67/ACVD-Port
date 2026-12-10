@@ -43,6 +43,8 @@ struct Stat {
   bool readonly = false;
 };
 s32 open(const std::string& path, s32 flags, u32* fd);
+// Opens a host file read-only as the guest file `path` (the decrypted copy of an SDATA file).
+s32 open_host(const std::string& path, const std::filesystem::path& host, u32* fd);
 s32 close(u32 fd);
 s32 read(u32 fd, void* buf, u64 n, u64* done);
 s32 write(u32 fd, const void* buf, u64 n, u64* done);

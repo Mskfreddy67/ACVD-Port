@@ -323,6 +323,20 @@ s32 open(const std::string& path, s32 flags, u32* fd) {
   return CELL_OK;
 }
 
+s32 open_host(const std::string& path, const fs::path& host, u32* fd) {
+  HANDLE h = CreateFileW(host.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return win_err(GetLastError());
+  auto f = std::make_shared<File>();
+  f->h = h;
+  f->path = path;
+  std::lock_guard lk(g_mu);
+  *fd = g_next_fd++;
+  g_files[*fd] = f;
+  LOG_D("vfs", "open_host('%s' as %s) -> fd %u", path.c_str(), host.string().c_str(), *fd);
+  return CELL_OK;
+}
+
 s32 close(u32 fd) {
   std::shared_ptr<File> f;
   {
