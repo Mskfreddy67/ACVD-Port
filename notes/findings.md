@@ -359,6 +359,8 @@ compare with the loading screen, which draws fine).
 - NEW (open): entering Assembly -> crash inside the Intel driver (igc64.dll, non-guest thread)
   after ~5 s at 3 fps; working set 2.7 GiB, 335k page faults/s, 76 surfaces created EVERY frame
   (AC model view). Looks like render-target churn / GPU memory exhaustion in our D3D11 backend.
+  User note (2026-12-10): the test machine runs on integrated Intel graphics only (discrete GPU
+  disabled), so the driver crash may be hardware-specific; the per-frame surface churn is still ours.
 - World Menu map still not drawn after the SDATA fix (separate bug).
 - gdb: host frames of recompiled code have symbols (f_xxxxxxxx), `bt` works; r[n] in ctx at
   offset 8*n; map host rip -> guest by disassembling acvd.exe near it (movq $lr, 0x400(%rsi)).
@@ -370,3 +372,16 @@ compare with the loading screen, which draws fine).
   Triangle/Square zoom. Story missions: black-white icon = main story; crown = all subquests done.
 - So bugs "World Menu map not drawn" and "Sortie: can't pick a mission" are likely the same
   issue: the map layer (and its mission icons) is not rendered/created.
+
+## 2026-12-10: discrete GPU + Workshop rendering (run 20261210-081741)
+- The port created its D3D11 device on the default adapter = Intel iGPU on this laptop (RTX 4050
+  present). Now picks DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE (falls back to default on failure).
+  Log: "D3D11 device on 'NVIDIA GeForce RTX 4050 Laptop GPU' (5920 MB VRAM)".
+- On the RTX the problem is the same, so it is OURS, not the iGPU:
+  * entering Workshop (garage view with AC model): ~1 fps. Per frame "methods ~1300 ms" on the
+    FIFO thread, 74 surfaces created every frame, 350 draws / 231k vertices.
+  * 2 fragment programs fail HLSL compile: X3504 array index out of bounds (lines 540/543).
+  * ~25 s later: access violation in d3d11.dll (read at -1) on thread 14364, the thread that
+    also logs "pixel count report" and control shots (not the rsx-submit thread) -> suspect
+    D3D11 immediate context used from two threads (occlusion query readback?). Same pattern as
+    the earlier igc64.dll crash on the Intel GPU.
