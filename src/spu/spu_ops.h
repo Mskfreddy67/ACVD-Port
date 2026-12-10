@@ -19,6 +19,14 @@ using ppu::v128;
 using s16_t = int16_t;
 
 inline u32 pref(const v128& r) { return r.u32x[3]; }
+// 2^e for -1022 <= e <= 1023, built from its bits: folds to a constant when e is (std::ldexp
+// is a library call per use).
+inline double pow2(int e) {
+  u64 b = u64(1023 + e) << 52;
+  double d;
+  std::memcpy(&d, &b, 8);
+  return d;
+}
 inline v128 splat32(u32 v) {
   v128 r;
   r.vi = _mm_set1_epi32(s32(v));
@@ -456,7 +464,7 @@ inline v128 map32(const v128& a, F f) {
   g[rt].vf = _mm_cmpgt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), g[ra].vf), _mm_andnot_ps(_mm_set1_ps(-0.0f), g[rb].vf))
 #define SPU_OP_CFLTS                                                                                       \
   {                                                                                                        \
-    double sc_ = std::ldexp(1.0, int(173 - ((w >> 14) & 0xff)));                                           \
+    double sc_ = ::spu::ops::pow2(int(173 - ((w >> 14) & 0xff)));                                           \
     SPU_LOOP4S(([&] {                                                                                       \
       double x_ = double(g[ra].fx[k]) * sc_;                                                               \
       return std::isnan(x_) ? INT32_MIN : x_ >= 2147483647.0 ? INT32_MAX : x_ <= -2147483648.0 ? INT32_MIN : s32(x_); \
@@ -464,7 +472,7 @@ inline v128 map32(const v128& a, F f) {
   }
 #define SPU_OP_CFLTU                                                                                       \
   {                                                                                                        \
-    double sc_ = std::ldexp(1.0, int(173 - ((w >> 14) & 0xff)));                                           \
+    double sc_ = ::spu::ops::pow2(int(173 - ((w >> 14) & 0xff)));                                           \
     SPU_LOOP4(([&] {                                                                                        \
       double x_ = double(g[ra].fx[k]) * sc_;                                                               \
       return std::isnan(x_) || x_ <= 0 ? 0u : x_ >= 4294967295.0 ? UINT32_MAX : u32(x_);                   \
@@ -472,14 +480,14 @@ inline v128 map32(const v128& a, F f) {
   }
 #define SPU_OP_CSFLT                                                                                       \
   {                                                                                                        \
-    float sc_ = std::ldexp(1.0f, int((w >> 14) & 0xff) - 155);                                             \
+    float sc_ = float(::spu::ops::pow2(int((w >> 14) & 0xff) - 155));                                             \
     ppu::v128 r_;                                                                                          \
     for (int k = 0; k < 4; ++k) r_.fx[k] = float(g[ra].s32x[k]) * sc_;                                      \
     g[rt] = r_;                                                                                            \
   }
 #define SPU_OP_CUFLT                                                                                       \
   {                                                                                                        \
-    float sc_ = std::ldexp(1.0f, int((w >> 14) & 0xff) - 155);                                             \
+    float sc_ = float(::spu::ops::pow2(int((w >> 14) & 0xff) - 155));                                             \
     ppu::v128 r_;                                                                                          \
     for (int k = 0; k < 4; ++k) r_.fx[k] = float(g[ra].u32x[k]) * sc_;                                      \
     g[rt] = r_;                                                                                            \
@@ -567,11 +575,12 @@ inline v128 map32(const v128& a, F f) {
                 i18 = ((W) >> 7) & 0x3ffff;                                                                \
   constexpr s32 i7 = s32(u32(W) << 11) >> 25, i10 = s32(u32(W) << 8) >> 22,                                \
                 s16 = s32(int16_t(u16(((W) >> 7) & 0xffff)));
-// Leaves the chunk to continue at `target` (dispatcher picks the next chunk).
+// Leaves the chunk to continue at `target` (dispatcher picks the next chunk). The chunk's
+// exit block (L_exit, written by the recompiler) stores its register copies back to t.gpr.
 #define SPU_EXIT(target) \
   {                      \
     t.pc = (target);     \
-    return true;         \
+    return true;          \
   }
 // Taken backward branch inside a chunk: give the dispatcher a chance to stop or deliver
 // interrupts before looping. A branch to itself with interrupts disabled can only end from
