@@ -482,3 +482,29 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
 - Next: find the SPU culling job (who writes the 0x0100 headers) and what it tests: frustum
   planes / bounding volumes (float semantics: SPU has no Inf/NaN, frest/frsqest estimates),
   or visibility data produced elsewhere. Compare its inputs with expected camera values.
+
+## 2026-12-10: FIX for the missing objects: SPU float semantics (no Inf/NaN)
+- The culling job (SPURS kernels, LS code around 0xc5c0..0xd700 when dumped) tests each
+  triangle (loop 0xc960..0xcba4: snap to integer coords with cflts, area sign with fcgt,
+  degenerate/equal-vertex compares, gb of the reject masks). The reject mask came from
+  `fnms r90 = r3 - r8*r70` with r70 = 0xffffffff and r8 = 0: on the SPU 0xffffffff is an
+  ordinary huge negative number, so 0*r70 = 0 and r90 = r3; on SSE it is NaN, so r90 was
+  NaN (all bits set) and every triangle was rejected. Shadow casters use another path.
+- FIX (spu_ops.h): single-precision FA/FS/FM/FMA/FMS/FNMS keep the SSE result unless an
+  input or the result has exponent 255; those lanes are redone in double from the SPU
+  encoding (exponent 255 is a number, denormals are zero) and saturate to +/-0x7fffffff.
+  FCEQ/FCGT/FCMEQ/FCMGT compare integer keys (magnitude, denormals as zero) instead of SSE
+  float compares. Garage AC model, floor, fences, the World Menu map and the sortie map
+  (mountains, buildings, containers, trucks) are drawn now.
+- Exposed next: with real draws the SPU command blocks are larger and the RSX crashed within
+  seconds ("unknown FIFO command" with index data, then "fetch from unmapped io"). The RSX
+  waits on a jump-to-self that a job's DMA put overwrites with a new block; our put was one
+  memcpy from the start, so the RSX saw the new first command while the rest of the block
+  was still being copied (SPU thread preempted). FIX (spu_channels.cpp dma): a put copies
+  bytes 16.. first, then a release fence, then the first quadword. No FIFO errors since.
+  Probably also the old intermittent "RSX FIFO fetch from unmapped io offset" crash.
+- Still open: the player's AC is a black silhouette (lighting/material, not culling).
+- Diagnostics kept: local/diag/spu_cull_trace.patch (interpreter hooks: triangle test
+  registers, allocator/emit calls), local/diag/spu_dma_nopdraw_and_put.patch.
+- Clean build: garage ~27 fps, sortie ~5 fps (was 10 with the scene culled away; the FIFO
+  thread now spends ~108 ms per frame in methods: the next FPS target).
