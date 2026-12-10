@@ -399,7 +399,9 @@ void prepare_start(Thread& t) {
       for (u32 o = 0; o + 4 <= s.size && ls + o + 4 <= kLsSize; o += 4) std::memcpy(t.ls + ls + o, &v, 4);
     }
   }
-  ++t.code_gen;  // the LS contents changed
+  ++t.code_gen;  // the LS contents changed: no cached chunk stays valid
+  ++t.write_seq;
+  std::fill(std::begin(t.line_seq), std::end(t.line_seq), t.write_seq);
   // Reset (step 2).
   for (auto& r : t.gpr) r = ppu::v128{};
   {

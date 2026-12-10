@@ -425,3 +425,20 @@ compare with the loading screen, which draws fine).
 - Collection runs are slow and hit the intermittent "RSX FIFO fetch from unmapped io offset"
   once more (run with --spu-collect): the race gets likelier when RSX lags behind.
 - Note: local/spu_cache and local/gen/spu are not in git; rerun the collection after SPU changes.
+
+## 2026-12-10: sortie profile and SPU dispatch cost (run after 100436)
+- Per-thread CPU in the AC Test sortie: the 4 DLSpursManagerCellSpursKernel threads 100% each,
+  rsx-fifo 78% (spinning on SPU-filled jump-to-self slots), PPU threads <10%. The game is
+  SPU-bound in our runtime.
+- 100 SPU stack samples: ~20% in the dispatcher (lookup: unordered_map find + memcmp chunk
+  revalidation). Cause: any write into a line that held validated code bumped code_gen and
+  forced a full revalidation of every chunk; SPURS jobs DMA code/data into LS all the time.
+- FIX: per-128-byte-line write sequence numbers (Thread::line_seq/write_seq). A cached chunk
+  none of whose lines was written since its validation is confirmed without memcmp. Code-line
+  marks are no longer cleared. Sortie 5.5 -> 6.5 fps, picture unchanged.
+- Tried and reverted: refreshing last_exec_time_us every 256 chunks instead of every chunk
+  (no measurable change).
+- Next big lever: SPU codegen keeps every GPR in memory (g = t.gpr, -fno-strict-aliasing, LS
+  stores may alias) -> no register allocation inside chunks. Copying used GPRs into a local
+  array at chunk entry (constant indices -> SROA to registers) and back at exits/calls could
+  give a multiple; needs care at channel ops / stops / interrupts that read t.gpr.

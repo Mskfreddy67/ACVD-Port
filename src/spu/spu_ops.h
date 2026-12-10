@@ -94,7 +94,10 @@ inline v128 load_ls(rt::spu::Thread& t, u32 addr) {
 inline void store_ls(rt::spu::Thread& t, u32 addr, const v128& v) {
   addr &= 0x3fff0;
   _mm_storeu_si128(reinterpret_cast<__m128i*>(t.ls + addr), _mm_shuffle_epi8(v.vi, rev_mask()));
-  if ((t.code_lines[addr >> 13] >> ((addr >> 7) & 63)) & 1) ++t.code_gen;  // code was overwritten
+  if ((t.code_lines[addr >> 13] >> ((addr >> 7) & 63)) & 1) {  // code was overwritten
+    t.line_seq[addr >> 7] = ++t.write_seq;
+    ++t.code_gen;
+  }
 }
 
 // shufb: per BE result byte, control c selects a byte of a||b (c & 0x1F) or a constant
