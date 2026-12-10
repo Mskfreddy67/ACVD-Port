@@ -1,7 +1,7 @@
 #include "runtime/gpu/d3d11_device.h"
 
 #include <d3dcompiler.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 
 #include <algorithm>
 #include <atomic>
@@ -117,10 +117,35 @@ void shader_stats(u32* compiled, u32* cached, double* seconds) {
   *seconds = g_compile_us.load() / 1e6;
 }
 
+// The high-performance GPU (DXGI 1.6): on laptops with integrated and discrete graphics the
+// default adapter is the integrated one. nullptr: the default adapter.
+IDXGIAdapter1* high_performance_adapter() {
+  IDXGIFactory6* f6 = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6)))) return nullptr;
+  IDXGIAdapter1* a = nullptr;
+  if (FAILED(f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
+                                            reinterpret_cast<void**>(&a))))
+    a = nullptr;
+  f6->Release();
+  if (a) {
+    DXGI_ADAPTER_DESC1 d{};
+    a->GetDesc1(&d);
+    if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) a->Release(), a = nullptr;
+  }
+  return a;
+}
+
 bool device_init(void* hwnd) {
   D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0, got;
-  HRESULT hr = D3D11CreateDevice(nullptr, cfg().warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  IDXGIAdapter1* pick = cfg().warp ? nullptr : high_performance_adapter();
+  HRESULT hr = D3D11CreateDevice(pick, pick ? D3D_DRIVER_TYPE_UNKNOWN : cfg().warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
+                                 nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  if (FAILED(hr) && pick) {
+    LOG_W("gpu", "D3D11CreateDevice on the high-performance GPU failed 0x%08lx; using the default adapter", hr);
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+                           D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  }
+  if (pick) pick->Release();
   if (FAILED(hr)) {
     LOG_E("gpu", "D3D11CreateDevice failed 0x%08lx", hr);
     return false;
