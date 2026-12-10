@@ -121,12 +121,20 @@ void note_interpreted(const Thread& t, u32 pc) {
         "--spu-collect and compile it with tools/spu_aot.ps1", t.name.c_str(), pc);
 }
 
+// A validated chunk none of whose LS lines was written since (Thread::line_seq) is still valid.
+bool unchanged_since(const Thread& t, const spu_gen::Chunk& c, u64 seq) {
+  for (u32 i = 0; i < c.nranges; ++i)
+    for (u32 l = c.ranges[2 * i] >> 7; l <= (c.ranges[2 * i + 1] - 1) >> 7; ++l)
+      if (t.line_seq[l] > seq) return false;
+  return true;
+}
+
 const spu_gen::Chunk* lookup(Thread& t, u32 pc) {
   Thread::CacheEnt& e = t.dcache[pc >> 2];
   if (e.gen == t.code_gen) return static_cast<const spu_gen::Chunk*>(e.fn);
-  if (t.lines_gen != t.code_gen) {  // validations are stale: start marking afresh
-    std::memset(t.code_lines, 0, sizeof(t.code_lines));
-    t.lines_gen = t.code_gen;
+  if (e.fn && unchanged_since(t, *static_cast<const spu_gen::Chunk*>(e.fn), e.seq)) {
+    e.gen = t.code_gen;
+    return static_cast<const spu_gen::Chunk*>(e.fn);
   }
   const spu_gen::Chunk* found = nullptr;
   auto it = registry().by_entry.find(pc);
@@ -141,6 +149,7 @@ const spu_gen::Chunk* lookup(Thread& t, u32 pc) {
   else if (!found && !cfg().spu_interp) note_interpreted(t, pc);
   e.gen = t.code_gen;
   e.fn = found;
+  e.seq = t.write_seq;
   return found;
 }
 

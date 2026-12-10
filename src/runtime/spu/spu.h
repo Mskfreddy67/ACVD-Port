@@ -133,13 +133,18 @@ struct Thread {
   bool traced = false;  // --trace-spu matches this thread
   u64 op_hist[256] = {};  // executed instructions by decoded opcode (diagnostics)
 
-  // Recompiled-code support: 128-byte LS lines holding validated compiled code. A DMA or store
-  // into such a line bumps code_gen, which invalidates every cached validation (spu_interp.cpp).
+  // Recompiled-code support: 128-byte LS lines that held validated compiled code. A DMA or store
+  // into such a line bumps code_gen (every cached lookup must be checked again) and stamps the
+  // line with a new write sequence number; a cached chunk none of whose lines were written since
+  // its validation stays valid without comparing its code again (spu_interp.cpp).
   u64 code_lines[32] = {};
-  u64 code_gen = 1, lines_gen = 1;
+  u64 code_gen = 1;
+  u64 write_seq = 1;
+  u64 line_seq[2048] = {};  // per 128-byte LS line: write_seq of the last write into it while marked
   struct CacheEnt {
     u64 gen;
     const void* fn;  // compiled chunk (spu_gen::Chunk*) or nullptr
+    u64 seq;         // write_seq when fn was validated
   };
   std::unique_ptr<CacheEnt[]> dcache;  // one entry per LS word, allocated on first run
   u64 compiled_runs = 0, interp_blocks = 0;
@@ -176,10 +181,11 @@ inline void note_ls_write(Thread& t, u32 lsa, u32 size) {
   if (!size) return;
   u32 first = (lsa & (kLsSize - 1)) >> 7, last = ((lsa + size - 1) & (kLsSize - 1)) >> 7;
   if (last < first) last = (kLsSize >> 7) - 1;  // wrapped: be conservative
+  bool hit = false;
   for (u32 l = first; l <= last; ++l)
     if ((t.code_lines[l >> 6] >> (l & 63)) & 1) {
-      ++t.code_gen;
-      return;
+      if (!hit) ++t.write_seq, ++t.code_gen, hit = true;
+      t.line_seq[l] = t.write_seq;
     }
 }
 
