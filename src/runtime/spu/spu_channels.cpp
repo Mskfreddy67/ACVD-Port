@@ -112,8 +112,17 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     note_ls_write(t, lsa, size);
   } else {
     if (other) note_ls_write(*other, off, size);  // PUT into a sibling SPU's local store
-    std::memcpy(mem, t.ls + lsa, first);
-    if (first < size) std::memcpy(mem + first, t.ls, size - first);
+    if (first == size && size > 16) {
+      // The first quadword last: SPURS jobs put a command block over a jump-to-self the RSX is
+      // waiting on, and the RSX must not see the new first command before the rest of the block
+      // (an SPU thread preempted mid-copy let it run into unwritten commands).
+      std::memcpy(mem + 16, t.ls + lsa + 16, size - 16);
+      std::atomic_thread_fence(std::memory_order_release);
+      std::memcpy(mem, t.ls + lsa, 16);
+    } else {
+      std::memcpy(mem, t.ls + lsa, first);
+      if (first < size) std::memcpy(mem + first, t.ls, size - first);
+    }
   }
 }
 
