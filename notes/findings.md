@@ -385,3 +385,12 @@ compare with the loading screen, which draws fine).
     also logs "pixel count report" and control shots (not the rsx-submit thread) -> suspect
     D3D11 immediate context used from two threads (occlusion query readback?). Same pattern as
     the earlier igc64.dll crash on the Intel GPU.
+- FIXED (run after 20261210-081741): the d3d11.dll crash was a use-after-free in
+  bind_targets. In the garage the game binds color A and the zeta buffer at the same address
+  (local 0x01170000, 1280x1280, shadow map). get_surface for the depth found the color surface,
+  "recreated" it (destroy + delete) -> t.color[0] dangling -> OMSetRenderTargets with a released
+  RTV on rsx-submit (submit.cpp:221). Now only the half the pass writes is bound (depth when the
+  color target is masked off / depth-only clear, else color). Surfaces created per frame in the
+  garage: 74 -> 4. Workshop and Assembly stay up (80+ s), no crash.
+- Still open: garage/Assembly ~2 fps (FIFO "methods" ~500-1300 ms per frame), AC model not shown
+  in ASSEMBLY VIEW, 2 fragment programs fail HLSL compile (X3504 array index out of bounds).
