@@ -2374,9 +2374,9 @@ void flush_draw() {
     fst_valid = true;
   }
   // Fragment constants from the ucode (patched by games in memory).
-  static float fc[256 * 4];
+  static float fc[gpu::kFpConstSlots * 4];
   if (!const_offsets.empty()) {
-    u32 n = std::min<u32>(u32(const_offsets.size()), 256);
+    u32 n = std::min<u32>(u32(const_offsets.size()), gpu::kFpConstSlots);
     u32 base = 0;  // offsets are relative to the first non-NOP instruction: find it again
     for (; base + 16 <= max_bytes && ((gpu::fp_word(::ppu::mem() + fp_ea + base) >> 24) & 0x3f) == 0; base += 16) {
     }
@@ -2385,7 +2385,7 @@ void flush_draw() {
         u32 wv = gpu::fp_word(::ppu::mem() + fp_ea + base + const_offsets[i] + 4 * k);
         fc[4 * i + k] = f32_of(wv);
       }
-    static float fc_last[256 * 4];
+    static float fc_last[gpu::kFpConstSlots * 4];
     if (!fc_valid || std::memcmp(fc, fc_last, size_t(n) * 16)) {
       if (fc_valid && (patch & 2)) {  // the program reads c[0..n-1]; fc_last mirrors the buffer
         c->UpdateConstants(g_fp_const, 0, fc, n * 16, sizeof fc);
@@ -2662,7 +2662,7 @@ void renderer_thread_init() {
   cb(sizeof(VsState), &g_vs_state);
   cb(sizeof(gpu::VtxFmt), &g_vtx_fmt);
   cb(sizeof(FpState), &g_fp_state);
-  cb(256 * 16, &g_fp_const);
+  cb(gpu::kFpConstSlots * 16, &g_fp_const);
   shadow_reset();
   for (auto& v : g_imm) {
     v[0] = v[1] = v[2] = 0;
