@@ -327,14 +327,14 @@ Still open: the World Menu globe (3D background) is not drawn: only menus and th
 Next step: find why the map's draw calls are missing (render path of the World Menu 3D scene;
 compare with the loading screen, which draws fine).
 
-## 2026-12-09: Workshop crash (IN PROGRESS)
+## 2026-12-09/10: Workshop crash (FIXED on entry, run 20261210-075615)
 - Repro: World Menu -> Workshop (cross). New thread 'Garage/GarageSelectScene' dies: host access
   violation, guest read at 0 in f_0145a6d0 (Lua lexer). Chain: f_007bb270 (scene script loader)
   -> f_01358ff8 -> f_01357c44 (luaL_loadbuffer, chunk "(compiled)") -> parser.
-- The scene's script source object (vtable 0x01c63e20, made by f_007d2128 on main_thread) has
+- The scene's script buffer (vtable 0x01c63e20, made by f_007d2128 on main_thread) has
   data/size = 0, so Lua gets a 1-byte "" buffer and raises
-  `[string "(compiled)"]:1: invalid control char near 'char(0)'`. Most likely the same on the
-  real console (GarageSelectScene has no script) and the error is caught by the protected call.
+  `[string "(compiled)"]:1: invalid control char near 'char(0)'`; then main_thread gets
+  `attempt to call a nil value` (the scene's functions never got defined).
 - Real bug: luaD_throw (f_0136bc64) longjmps to L->errorJmp, but this port's generated code had
   no guest setjmp/longjmp support wired in (runtime has it: src/runtime/guest_setjmp.cpp), so
   longjmp just returned and parsing went on with a dead state -> crash.
@@ -344,6 +344,29 @@ compare with the loading screen, which draws fine).
   data/ppu_hooks.txt lists them + longjmp. Re-emit: `acvd-recomp emit eboot.elf <tmp> --hooks
   data/ppu_hooks.txt --module ...(11 modules incl. libspurs_jq)`; 48 changed files merged into
   local/gen/ppu (46 copied, ppu_gen_100/251 patched to keep hand edits).
-- NOT YET BUILT/VERIFIED. Next: build, rerun Workshop, check for "guest longjmp" log lines.
+- Verified: with the hooks, `guest longjmp` lines appear and the Lua errors no longer crash
+  the Lua state, but main_thread still crashed after the second error (f_0048b978, null object
+  from the missing scene script).
+- ROOT CAUSE: the Lua scripts live in bind/script.bhd.sdat + script.bdt.sdat (BHF3/BDF3 archive,
+  e.g. garage\garageselectscene.lc). They are SDATA (NPD header, flags 0x0100003C: SDAT,
+  encrypted block keys, 0x20 metadata before each 0x4000 block). LV2 decrypts them for
+  cellFsSdataOpen; our HLE opened them raw, so every scene script lookup found nothing.
+- FIX: src/runtime/sdata.{h,cpp} (SDAT decryption, AES via CNG in common/crypto),
+  cellFsSdataOpen (and an open with the 8-byte {0x180,0x10} argument) decrypts once into
+  <prepared>/sdata/<name>.<size>.dec and opens it with vfs::open_host. cellFsStat still reports
+  the encrypted size, as on the console.
+- Result: entering Workshop works (menu Assembly/Paint/... shown, no Lua errors, no longjmp).
+- NEW (open): entering Assembly -> crash inside the Intel driver (igc64.dll, non-guest thread)
+  after ~5 s at 3 fps; working set 2.7 GiB, 335k page faults/s, 76 surfaces created EVERY frame
+  (AC model view). Looks like render-target churn / GPU memory exhaustion in our D3D11 backend.
+- World Menu map still not drawn after the SDATA fix (separate bug).
 - gdb: host frames of recompiled code have symbols (f_xxxxxxxx), `bt` works; r[n] in ctx at
   offset 8*n; map host rip -> guest by disassembling acvd.exe near it (movq $lr, 0x400(%rsi)).
+
+### Reference: expected Sortie "Select Mission" screen (user screenshot of in-game manual, 2026-12-10)
+- Full-screen world map (satellite style) with area list on the left (thumbnails), mission icons
+  on the map ("NEW"/"NEXT" tags), a popup with mission name/difficulty/enemy info.
+- Controls: L stick picks an area, then L stick moves a cursor over the map to pick a mission.
+  Triangle/Square zoom. Story missions: black-white icon = main story; crown = all subquests done.
+- So bugs "World Menu map not drawn" and "Sortie: can't pick a mission" are likely the same
+  issue: the map layer (and its mission icons) is not rendered/created.
