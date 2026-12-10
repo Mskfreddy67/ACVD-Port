@@ -442,3 +442,10 @@ compare with the loading screen, which draws fine).
   stores may alias) -> no register allocation inside chunks. Copying used GPRs into a local
   array at chunk entry (constant indices -> SROA to registers) and back at exits/calls could
   give a multiple; needs care at channel ops / stops / interrupts that read t.gpr.
+- FIX: CFLTS/CFLTU/CSFLT/CUFLT called std::ldexp (a libm call) for the scale on every use; 14%
+  of SPURS kernel samples were in ldexp. Replaced with a power of two built from its bits
+  (spu::ops::pow2), which folds to a constant in recompiled code. Sortie 6.5 -> 10.2 fps.
+- Tried and dropped: recompiled chunks working on local register copies (load used GPRs at
+  entry, store at a shared exit block). Measured 9.0 fps with it vs 10.2 without: chunks are
+  short, so the copies cost more than the register allocation gains.
+- SPU kernel time after this: ~50% in chunk code, ~20% in channel reads/writes, rest dispatcher.
