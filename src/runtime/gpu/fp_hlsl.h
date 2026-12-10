@@ -29,12 +29,15 @@ struct FpInfo {
 // Logical 32-bit word of FP ucode at `p` (stored as two big-endian halves, low half first).
 inline u32 fp_word(const u8* p) { return (u32(p[0]) << 8 | p[1]) | (u32(p[2]) << 8 | p[3]) << 16; }
 
+// Inline constants a program may hold (large programs, such as cube-map reflections, use over 800).
+constexpr u32 kFpConstSlots = 1024;
+
 // Translates the program at `ucode` (at most `max_bytes` readable). The shader reads:
 //   cbuffer FpState : b2 { float4 fp_wpos; uint4 fp_flags; float4 fp_alpha; float4 fp_fog; float4 tex_scale[16]; }
 //     fp_wpos = (window height, origin bottom (0/1), pixel center integer (0/1), two-sided (0/1))
 //     fp_flags.x = TEX_COORD_CONTROL 2D mask, .y = alpha test func (0 = off), fp_alpha.x = alpha ref
 //     fp_fog = (mode, p0, p1, 0); tex_scale[i] = (1/w, 1/h, 1/d, unnormalized flag)
-//   cbuffer FpConst : b3 { float4 fc[256]; }  inline constants, in order (info->const_offsets)
+//   cbuffer FpConst : b3 { float4 fc[kFpConstSlots]; }  inline constants, in order (info->const_offsets)
 //   textures t0..t15 / samplers s0..s15, and the VS outputs TEXCOORD0..15 (TEXCOORD0 = clip pos).
 std::string fp_to_hlsl(const u8* ucode, u32 max_bytes, const FpEnv& env, FpInfo* info);
 
