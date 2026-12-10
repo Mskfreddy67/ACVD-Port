@@ -525,3 +525,14 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   xf_slow (the culling loop's fnms with 0xffffffff runs it per triangle), ~5% system_time_us per
   dispatch, the rest channels/DMA/atomics. Next gains need SPU codegen work: chunk chaining
   (direct jumps between chunks without lookup), a cheaper exponent-255 path, fewer clock reads.
+- Tried and dropped: chunk-to-chunk dispatch (a fast loop in rt::spu::interpret running the next
+  chunk straight from the dispatch cache while no stop/interrupt is pending, no clock read or
+  locked add per chunk). A/B in sortie under the same machine load: 6.3 vs 6.2 fps. The SPU
+  dispatch overhead seen in samples is not what bounds the frame.
+- Run-to-run noise is large: the same build gave 7.7 fps (machine CPU 50%) and 6.2 fps (machine
+  CPU 70%, other processes busy). Compare builds back to back only.
+- SPU kernel samples are ~94% executing, but part of that is the SPURS kernels polling (mfc_atomic,
+  LineLock, getllar/putllc loops); no thread but the four kernels is saturated (FIFO ~35%, busiest
+  PPU thread ~35% of a core). The frame is likely bound by a wait chain between PPU, SPU jobs and
+  the RSX, not by raw SPU speed. Next: measure per frame who waits on whom (PPU waits on SPURS
+  job completion / event queues / lwcond, their wake-up latency, the order jobs are submitted).
