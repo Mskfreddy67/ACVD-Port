@@ -508,3 +508,20 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   registers, allocator/emit calls), local/diag/spu_dma_nopdraw_and_put.patch.
 - Clean build: garage ~27 fps, sortie ~5 fps (was 10 with the scene culled away; the FIFO
   thread now spends ~108 ms per frame in methods: the next FPS target).
+
+## 2026-12-10: mouse look; sortie speed with the scene drawn
+- Mouse: raw movement was collected (input.cpp) but nothing passed it to the pad. bindings::sample
+  now deflects the right stick by the mouse speed since the game's last read (full deflection at
+  1500 counts/s x sensitivity, 0.2 minimum against the dead zone; invert settings apply; keys
+  bound to the right stick win). The user confirmed the camera turns with the mouse.
+- FIFO: SPU jobs put command blocks over a jump-to-self; the FIFO spun on that jump at full speed
+  and read QueryPerformanceCounter per jump for the flow history (half the FIFO thread's samples,
+  shown as "methods"). FIX: wait like an empty FIFO (pause, then renderer_idle + 20 us sleeps),
+  flow timestamps from rdtsc. Sortie 5.1 -> 7.7 fps; machine CPU 80% -> 50%.
+- Now: the FIFO idles ~95 ms per frame waiting for the SPU jobs; the four SPURS kernel threads are
+  at 100% each (one host core each; the game decides how many). Tried: plain stores instead of
+  locked adds for the channel statistics (no change, reverted).
+- SPU kernel samples (132): ~55% recompiled chunks, ~10% dispatcher lookup/unchanged_since, ~5%
+  xf_slow (the culling loop's fnms with 0xffffffff runs it per triangle), ~5% system_time_us per
+  dispatch, the rest channels/DMA/atomics. Next gains need SPU codegen work: chunk chaining
+  (direct jumps between chunks without lookup), a cheaper exponent-255 path, fewer clock reads.
