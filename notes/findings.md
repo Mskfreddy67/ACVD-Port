@@ -394,3 +394,20 @@ compare with the loading screen, which draws fine).
   garage: 74 -> 4. Workshop and Assembly stay up (80+ s), no crash.
 - Still open: garage/Assembly ~2 fps (FIFO "methods" ~500-1300 ms per frame), AC model not shown
   in ASSEMBLY VIEW, 2 fragment programs fail HLSL compile (X3504 array index out of bounds).
+
+## 2026-12-10: stability crawl (RTX 4050, runs 20261210-090434 .. 092426)
+- Workshop submenus: Paint, Name AC, AC Data, Shop, AC Test, Workshop Cust., Settings all open
+  and close without crash (presses must be held ~700 ms at 2 fps).
+- Intermittent fatal once, leaving Shop back to the garage: "RSX FIFO fetch from unmapped io
+  offset 0xa3ed5d3c". FIFO was spinning on a jump-to-self placeholder at io 0x35000
+  (ea 0x38735000) when that word became garbage. gdb watch: an SPU job on
+  DLSpursManagerCellSpursKernel0 DMA-PUTs 7168 bytes of float data over io 0x35000 -> the game
+  reuses that memory believing the RSX is past it while our FIFO still sits there. Not
+  reproduced on the second try. Suspect: how the game learns RSX progress (get/ref/labels) vs our
+  FIFO position. OPEN.
+- GAMEPLAY REACHED via Workshop > AC Test > Start Test (no map needed): 'Ac4SortieScene' loads,
+  HUD + level shown, no crash for 2+ min. But 0.2 fps: FIFO "methods" 4.8 s per frame (1436
+  draws, everything else ~0). Picture washed out / geometry partly missing.
+  Lead: FIFO time spent in methods = spinning on SPU-filled slots; SPU jobs run through
+  rt::spu::interpret (seen in gdb backtrace) -> check SPU AOT coverage (tools/spu_aot.ps1,
+  --spu-collect) for the libspurs_jq / render jobs.
