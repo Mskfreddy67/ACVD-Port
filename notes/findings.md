@@ -573,3 +573,19 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   the fifth SPU was not added to it. Next candidates: what these 43-item batches are (the second
   line 0x36f15480 and the job code they run), and whether the RSX FIFO's ~115 ms idle per frame
   waits for command blocks those batches produce.
+
+### Who the RSX waits for in a sortie (2026-12-11)
+
+- FIFO idle split, and for each jump-to-self wait the SPU put that ended it (patch with the
+  attribution and the wake-on-put attempt: local/diag/fifo_wait_attribution_and_wake_on_put.patch):
+  per second ~220 ms empty FIFO (get == put, ~270 waits: the PPU has not flushed) and ~500 ms on
+  jumps to themselves (~920 waits, ~540 us each). The blocks come from SPURS kernels 1-3, job code
+  at LS pc 097e8 and 35ee8, the same three SPUs that run the 43-item batches (kernel 0 only
+  hands out and spins). Kernel 0 never writes a block.
+- Of the ~540 us, ~390 us was the FIFO noticing late (64 pauses, then sleep_us(20), which sleeps
+  ~0.4 ms). Tried: the SPU put wakes the FIFO (WaitOnAddress / WakeByAddressSingle on a counter,
+  the awaited EA published before re-reading the word). Noticed in 16 us, but the FIFO then just
+  waits on the next block: ~2100 shorter waits per second, the same total, 6.5-6.8 fps vs 7.1-7.3
+  (noise; machine busier). Reverted: no gain. Worth re-applying once the SPUs produce faster.
+- So the frame is bound by how fast SPU1-3 run the command-block jobs (~200 us per item), plus
+  ~220 ms/s where the PPU has not put anything (who and why is still open).
