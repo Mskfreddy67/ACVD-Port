@@ -1255,13 +1255,84 @@ Surface* texture_surface(const gpu::TexDesc& t) {
   return t.width <= s->gw && t.height <= s->gh ? s : nullptr;
 }
 
+// Cube maps the game renders itself (the AC's environment maps: each face and level a render
+// target at the address the texture's layout gives it). Here every face is its own surface, and a
+// face's 2D surface bound as a cube reads zeros (the AC material divides by the cube's alpha and
+// went black), so the cube is assembled from the faces' surfaces, again whenever one is rendered.
+// Levels the game did not render are generated from the top level.
+struct CubeEntry {
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  u32 size = 0, mips = 0;
+  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  std::vector<u64> written;  // per face and level: the surface serial copied last
+};
+std::unordered_map<u64, CubeEntry> g_cubes;
+
+ID3D11ShaderResourceView* cube_from_surfaces(const gpu::TexDesc& t) {
+  Surface* s0 = find_surface(t.location, t.offset);
+  if (!s0 || s0->depth || !s0->tex || !t.mips) return nullptr;
+  std::vector<u32> offs = gpu::texture_level_offsets(t);
+  if (offs.size() != 6u * t.mips) return nullptr;
+  const u32 size = std::min(s0->width, s0->height);
+  u32 mips = 1;
+  while (mips < t.mips && (size >> mips) > 0) ++mips;
+  CubeEntry& e = g_cubes[fnv(&t.format, 4, fnv(&t.width, 4, fnv(&t.mips, 4, (u64(t.location) << 32) | t.offset)))];
+  if (!e.tex || e.size != size || e.mips != mips || e.fmt != s0->dxgi) {
+    release(e.srv);
+    release(e.tex);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = size;
+    td.MipLevels = mips;
+    td.ArraySize = 6;
+    td.Format = s0->dxgi;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (FAILED(device().dev->CreateTexture2D(&td, nullptr, &e.tex)) ||
+        FAILED(device().dev->CreateShaderResourceView(e.tex, nullptr, &e.srv))) {
+      release(e.tex);
+      warn_once("cube-create", ac4::strprintf("rendered cube map %ux%u (format %d) could not be created", size, size, int(s0->dxgi)));
+      return nullptr;
+    }
+    e.size = size;
+    e.mips = mips;
+    e.fmt = s0->dxgi;
+    e.written.assign(6u * mips, ~0ull);
+  }
+  bool copied = false, missing = false;
+  for (u32 f = 0; f < 6; ++f)
+    for (u32 m = 0; m < mips; ++m) {
+      Surface* s = find_surface(t.location, t.offset + offs[f * t.mips + m]);
+      if (!s || s->depth || !s->tex || s->dxgi != e.fmt) {
+        missing = true;
+        continue;
+      }
+      s->last_frame = g_frame;  // in use (surface trimming)
+      u64& w = e.written[f * mips + m];
+      if (w == s->written) continue;
+      w = s->written;
+      const u32 lw = std::max(size >> m, 1u);
+      D3D11_BOX box{0, 0, 0, std::min(s->width, lw), std::min(s->height, lw), 1};
+      gpu::rec().call([dst = e.tex, src = s->tex, sub = D3D11CalcSubresource(m, f, mips), box](ID3D11DeviceContext* c) {
+        c->CopySubresourceRegion(dst, sub, 0, 0, 0, src, 0, &box);
+      });
+      copied = true;
+    }
+  if (copied && missing) gpu::rec().call([srv = e.srv](ID3D11DeviceContext* c) { c->GenerateMips(srv); });
+  return e.srv;
+}
+
 ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale) {
   scale[0] = t.width ? 1.0f / float(t.width) : 1;
   scale[1] = t.height ? 1.0f / float(t.height) : 1;
   scale[2] = t.depth ? 1.0f / float(t.depth) : 1;
   scale[3] = t.unnormalized ? 1.0f : 0.0f;
+  if (t.cubemap)
+    if (ID3D11ShaderResourceView* v = cube_from_surfaces(t)) return v;
   // Render-to-texture: a surface at the same address.
-  if (Surface* s = texture_surface(t)) {
+  if (Surface* s = t.cubemap ? nullptr : texture_surface(t)) {
     s->last_frame = g_frame;  // in use (surface trimming)
     if (s->depth && (t.format == 0x85 || t.format == 0x9e)) return depth_as_color(s);
     return s->srv;
