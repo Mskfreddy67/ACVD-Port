@@ -303,6 +303,24 @@ namespace ppu {
 
 using namespace rt;
 
+// Probes that diagnostic scripts insert into the generated code (tools/probe_focus.py and the
+// like): logged only with --trace-hle.
+void probe(const char* tag, u64 a, u64 b, u64 c) {
+  if (!cfg().trace_hle) return;
+  LOG_I("probe", "%s: 0x%llx 0x%llx 0x%llx [%s]", tag, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,
+        thread_desc().c_str());
+}
+void probe(const char* tag, u64 a, u64 b, u64 c, u64 d) {
+  if (!cfg().trace_hle) return;
+  LOG_I("probe", "%s: 0x%llx 0x%llx 0x%llx 0x%llx [%s]", tag, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,
+        (unsigned long long)d, thread_desc().c_str());
+}
+void probe(const char* tag, u64 a, u64 b, u64 c, u64 d, u64 e) {
+  if (!cfg().trace_hle) return;
+  LOG_I("probe", "%s: 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx [%s]", tag, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,
+        (unsigned long long)d, (unsigned long long)e, thread_desc().c_str());
+}
+
 void icall(Ctx& ctx, u32 target) {
   if (Fn f = find_function(target)) {
     if (!fmod_memory_call(ctx, target, f)) f(ctx);
@@ -325,8 +343,9 @@ void icall(Ctx& ctx, u32 target) {
         LOG_I("input-callsite", "cellPadGetData call %u at 0x%08x lr=0x%08llx port=%llu in %s", n + 1, ctx.cia,
               (unsigned long long)ctx.lr, (unsigned long long)ctx.r[3], thread_desc().c_str());
     }
-    if (imp->lle_opd) {  // traced call into a firmware module: the callee runs with its own TOC
-      LOG_I("lle", "%s::%s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) lr=0x%08llx in %s", imp->module.c_str(), imp->name.c_str(),
+    if (imp->lle_opd) {  // call into a natively run firmware module: the callee runs with its own TOC
+      if (cfg().trace_hle)
+        LOG_I("lle", "%s::%s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) lr=0x%08llx in %s", imp->module.c_str(), imp->name.c_str(),
             (unsigned long long)ctx.r[3], (unsigned long long)ctx.r[4], (unsigned long long)ctx.r[5], (unsigned long long)ctx.r[6],
             (unsigned long long)ctx.r[7], (unsigned long long)ctx.lr, thread_desc().c_str());
       ctx.r[2] = ppu::r32(imp->lle_opd + 4);
@@ -334,7 +353,7 @@ void icall(Ctx& ctx, u32 target) {
       Fn f = find_function(code);
       if (!f) fatal(ac4::strprintf("traced LLE import %s::%s has no code at 0x%08x", imp->module.c_str(), imp->name.c_str(), code));
       f(ctx);
-      LOG_I("lle", "  %s -> 0x%llx", imp->name.c_str(), (unsigned long long)ctx.r[3]);
+      if (cfg().trace_hle) LOG_I("lle", "  %s -> 0x%llx", imp->name.c_str(), (unsigned long long)ctx.r[3]);
       return;
     }
     if (!imp->fn && cfg().lenient) {
@@ -350,13 +369,10 @@ void icall(Ctx& ctx, u32 target) {
       dump_ctx(ctx, s);
       fatal(s);
     }
-    PpuThread* cur_t = cur_thread();
-    bool is_fileman = cur_t && (cur_t->name == "FileMan");
-    bool in_window = is_cross_window_active();
-    bool trace_active = cfg().trace_hle || in_window || is_fileman;
+    bool trace_active = cfg().trace_hle;
 
     bool is_noisy = false;
-    if (!is_fileman) {
+    if (trace_active) {
       const std::string& name = imp->name;
       const std::string& mod = imp->module;
       if (mod == "cellGcmSys" || name.rfind("cellGcm", 0) == 0 ||
@@ -385,7 +401,7 @@ void icall(Ctx& ctx, u32 target) {
     }
     u64 ret = ctx.r[3];
 
-    if (trace_active && (!is_noisy || ret != 0 || is_fileman)) {
+    if (trace_active && (!is_noisy || ret != 0)) {
       LOG_I("hle", "hle: %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%llx [%s]",
             imp->name.c_str(), a0, a1, a2, a3, ret, thread_desc().c_str());
     }
@@ -411,13 +427,10 @@ void syscall(Ctx& ctx) {
     dump_ctx(ctx, s);
     fatal(s);
   }
-  PpuThread* cur_t = cur_thread();
-  bool is_fileman = cur_t && (cur_t->name == "FileMan");
-  bool in_window = is_cross_window_active();
-  bool trace_active = cfg().trace_hle || in_window || is_fileman;
+  bool trace_active = cfg().trace_hle;
 
   bool is_noisy = false;
-  if (!is_fileman) {
+  if (trace_active) {
     std::string_view name = e->name;
     if (name.rfind("sys_lwmutex_", 0) == 0 ||
         name.rfind("sys_lwcond_", 0) == 0 ||
@@ -440,7 +453,7 @@ void syscall(Ctx& ctx) {
   }
   u64 ret = ctx.r[3];
 
-  if (trace_active && (!is_noisy || ret != 0 || is_fileman)) {
+  if (trace_active && (!is_noisy || ret != 0)) {
     LOG_I("hle", "hle: %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%llx [%s]",
           e->name, a0, a1, a2, a3, ret, thread_desc().c_str());
   }
