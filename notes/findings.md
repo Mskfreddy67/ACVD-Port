@@ -610,3 +610,36 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   per frame. The FIFO PUT is written by SPURS kernel 0 itself (DMA put of 4 bytes to 0x40100040,
   job pc 03a7c / 0323c / 0429c), ~700 times in 1.5 s. So the "empty FIFO" time (~220 ms/s) is
   also the SPU pipeline: nothing waits on the PPU. The frame is the SPU pipeline end to end.
+
+### SPU speed-ups A / B / C, measured (2026-12-11)
+
+Method: sortie, same spot, FPS averaged 75..115 s after Ac4SortieScene starts; two builds run
+alternately (base, X, base, X, ...) so the background load hits both. The load from other
+programs explains most of the spread (~-0.07 fps per % of machine CPU they take; 5% -> ~7.9 fps,
+25% -> ~6.2 fps), so close other programs first. Tools: local/diag/perf_tools (measure_ab.ps1
+copies local\build\release\acvd_<name>.exe over acvd.exe; crawl.ps1 + save_3d_repro reach the
+sortie; measure_results.txt has every run).
+
+- A (local/diag/A_bookkeeping.patch): the dispatcher's per-chunk QueryPerformanceCounter and
+  locked total_inst_count add, and the locked ch_stat adds, made plain / once per 1024 runs.
+  Alternating 3 pairs: base 7.03 (6.58, 7.28, 7.24), A 7.47 (7.91, 7.61, 6.88) = +6.3%; adjusted
+  for the background load +3.9% +- 1.8% (1 sigma). Below the 5-10% noise band: reverted. Real but
+  small; candidate to re-apply together with other changes.
+- B (local/diag/B_restrict_gpr.patch, spurecomp + a text conversion of local/gen/spu): chunk body
+  takes ppu::v128* __restrict g as a parameter. Audit first: nothing but the chunk touches
+  t.gpr while it runs (prepare_start before start, interpret_block from the dispatcher only;
+  the runtime calls made from chunks read/write no GPR). Result: the generated x86 is the same
+  (hot chunk: loads 962 -> 959, stores 1368 -> 1367). Aliasing is not why GPRs go through memory:
+  LLVM does not promote memory behind a pointer to registers across the chunk's many labels at
+  all. Not built or measured (identical code); reverted. What would work (B'): copy the used
+  GPRs into local v128 variables at chunk entry and write the changed ones back at every exit
+  (SPU_EXIT, return false paths); SROA then keeps them in registers. Bigger, riskier change.
+- C (local/diag/C_xf_slow_avx2.patch; test local/diag/perf_tools/xf_test.cpp): the float fix-up
+  slow path for all four lanes at once in AVX2 doubles. Bit-identical to the per-lane version on
+  24M cases (6 ops x 4M: random, exponent 255 / NaN / Inf patterns, denormals, +-0, near
+  overflow and underflow) under the SPU MXCSR (FTZ, DAZ, RZ). Slow path alone 118 -> 104 cycles
+  per call: little to gain. Alternating measurement stopped after 2.5 pairs: base 6.59, 6.34,
+  6.74 (mean 6.56), C 7.04, 6.59 (mean 6.82, +4%): not conclusive. Reverted for now.
+
+Where to continue: finish C's measurement (third pair) or drop it; decide on A (+3.9% adjusted)
+and B' (registers in locals). Full rebuild of the generated SPU code takes ~9 min.
