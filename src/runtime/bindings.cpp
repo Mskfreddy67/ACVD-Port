@@ -300,7 +300,18 @@ PadOut sample(bool deliver) {
     bool on = false;
     // Menu shortcuts take precedence globally. Otherwise a key such as Enter, bound to menu
     // CROSS and keyboard SELECT, emits both pad bits in menus (and the game can reject the chord).
+    // Stick directions are the exception: a key bound to a stick direction (W: MOVE forward, also
+    // menu UP) moves the stick, and only the stick. The Sortie mission map's cursor and movement
+    // in missions read only the left stick; the menus take the stick as well, and the stick and
+    // the d-pad together move a menu two steps per press. The arrow keys stay the d-pad.
+    auto stick_key = [&](u32 code) {
+      for (size_t a = 0; a < kControlCount; ++a)
+        if (kControls[a].kind == Kind::Axis && std::find(g_bind[a].begin(), g_bind[a].end(), code) != g_bind[a].end())
+          return true;
+      return false;
+    };
     auto menu_key = [&](u32 code) {
+      if (k.kind == Kind::Axis) return false;
       for (const auto& menu_control : g_menu)
         if (std::find(menu_control.begin(), menu_control.end(), code) != menu_control.end()) return true;
       return false;
@@ -310,6 +321,7 @@ PadOut sample(bool deliver) {
     }
     if (!on) {
       for (u32 code : g_menu[c]) {
+        if (k.kind == Kind::D1 && (k.bit & (UP | DOWN | LEFT | RIGHT)) && stick_key(code)) continue;
         if (down(code)) { on = true; break; }
       }
     }
