@@ -3,9 +3,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <chrono>
 #include <deque>
 
 #include "runtime/hle.h"
+#include "runtime/log.h"
 #include "runtime/sysutil.h"
 
 namespace rt {
@@ -82,7 +84,11 @@ s32 cellSysutilCheckCallback(ppu::Ctx& ctx) {
       if (slots[i].func) {
         LOG_I("sysutil", "delivering system event 0x%llx (param 0x%llx) to slot %d func 0x%08x (userdata 0x%08x)",
               (unsigned long long)ev.first, (unsigned long long)ev.second, i, slots[i].func, slots[i].userdata);
+        auto t0 = std::chrono::steady_clock::now();
         hle::call_guest(ctx, slots[i].func, {ev.first, ev.second, slots[i].userdata});
+        auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        LOG_I("sysutil", "delivered system event 0x%llx to slot %d func 0x%08x -> returned to host (elapsed %lld us)",
+              (unsigned long long)ev.first, i, slots[i].func, (long long)elapsed_us);
         delivered = true;
       }
     }
@@ -267,6 +273,7 @@ void post_callback(std::function<void(ppu::Context&)> fn) {
   g_host_cbs.push_back(std::move(fn));
 }
 void post_event(u64 status, u64 param) {
+  LOG_I("sysutil", "post_event(status=0x%llx, param=0x%llx, time=%.4fs)", (unsigned long long)status, (unsigned long long)param, log_time());
   std::lock_guard lk(g_cb_mu);
   g_events.push_back({status, param});
 }
