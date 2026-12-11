@@ -1,60 +1,71 @@
-# ARMORED CORE: VERDICT DAY — unofficial PC port (work in progress)
+# ARMORED CORE: VERDICT DAY: unofficial native PC port
 
-An unofficial native Windows version of **ARMORED CORE: VERDICT DAY** (PS3, USA `BLUS31194`;
-EUR `BLES01898` is not tested). The game's PS3 PowerPC (PPU) and SPU code is translated ahead of
-time into C++ and built into a native 64-bit Windows program on your PC, from your own copy of the
-game.
+> **Work in progress: not playable yet.** This repository is for developers and testers.
 
-It is built on the static recompilation runtime of the ARMORED CORE 4 / For Answer native ports
-by SulphurS16 and contributors ([SulphurS16/AC4-Port](https://github.com/SulphurS16/AC4-Port)).
-Verdict Day runs on a newer FromSoftware engine (Dantelion2, FMOD sound, SPURS job queues), so
-much of that runtime had to be adapted; parts of it are still the AC4 port's and not yet checked
-with this game.
+A native 64-bit Windows version of **ARMORED CORE: VERDICT DAY** (PS3). It is made by static
+recompilation: the game's PowerPC (PPU) and SPU code is translated ahead of time into C++ and
+compiled on your PC, from your own copy of the game. Nothing is emulated at run time except the
+SPU code that has not been translated yet.
 
-This repository contains no game data, no game code and no keys.
+| Region | Disc | State |
+| --- | --- | --- |
+| USA | `BLUS31194` | the version this port is developed with |
+| Europe | `BLES01898` | not tested |
 
-Not affiliated with, endorsed or sponsored by FromSoftware, Bandai Namco Entertainment, Sony
-Interactive Entertainment or any other rights holder. ARMORED CORE is a trademark of its owners.
+This repository contains **no game data, no game code and no keys**. Everything taken from the
+game is generated locally from your own dump and is never part of the repository.
 
-## Status (2026-12-11)
+## Status (December 2026)
 
-**Not playable yet.** For developers and testers.
+### What works
 
-Works:
-- Boot, the Setup screen (pilot name with the on-screen keyboard), saves, the World Menu.
-- Workshop, with the garage drawn (~30 fps).
-- Sortie: missions and the AC test start and can be left again.
-- Sound (FMOD).
-- Keyboard, mouse and pad, with Verdict Day's controls (the mouse buttons fire the arm units).
+- Boot, the Setup screen (with the on-screen keyboard for the pilot name), save data.
+- World Menu, Workshop (the garage is drawn at about 30 fps), Sortie.
+- Missions and the AC test: they start, can be played and can be left again.
+- Sound through the game's FMOD.
+- Keyboard, mouse and gamepad, with Verdict Day's control layout. The mouse turns and looks,
+  and the mouse buttons fire the arm units.
 
-Open problems (details by priority in [`notes/findings.md`](notes/findings.md), next steps in
-[`notes/plan.md`](notes/plan.md)):
-- Combat runs at ~8-9 fps (target 30): the SPU work is the bottleneck.
-- In combat the AC is drawn black (some cube maps are not converted right).
-- Parts of the scene or whole objects sometimes vanish (reported, not reproduced yet).
-- There is no launcher and no release: the game is prepared and built by hand (below).
-- Online play (PSN) is not supported: the network and PSN functions are offline stubs.
+### Known problems
+
+| Problem | Details |
+| --- | --- |
+| Combat runs at about 8-9 fps (target 30) | the game's SPU work is the bottleneck |
+| The AC is drawn black in combat | some cube maps are not converted correctly |
+| Parts of the scene or whole objects sometimes vanish | reported, not reproduced yet |
+| No launcher, no release | the game files are prepared and the port is built by hand |
+| No online play | network and PSN functions are offline stubs |
+
+The full list with technical details is in [`notes/findings.md`](notes/findings.md); the next
+steps are in [`notes/plan.md`](notes/plan.md).
 
 ## How it works
 
-- **PPU:** `acvd-recomp` reads the decrypted `EBOOT.elf`, finds its functions and translates each
-  into C++ (95,176 functions, 0 unresolved indirect branches). `llvm-mingw` compiles them with the
-  runtime into `acvd.exe`.
-- **SPU:** SPU programs are translated ahead of time as well (`acvd-spurecomp`, code collected from
-  runs with `--spu-collect` and `tools\spu_aot.ps1`); code not collected yet runs in an
-  interpreter.
-- **Graphics:** the RSX command stream is drawn with Direct3D 11; the game's vertex and fragment
+- **PPU code.** `acvd-recomp` reads the decrypted `EBOOT.elf`, finds every function (95,176 of
+  them, with no unresolved indirect branches) and translates each one into C++. The runtime and
+  the generated code are compiled together into `acvd.exe` with `llvm-mingw`.
+- **SPU code.** `acvd-spurecomp` translates the game's SPU programs ahead of time. The code is
+  collected from test runs (`--spu-collect`, then `tools\spu_aot.ps1`); anything not collected yet
+  runs in an SPU interpreter.
+- **Graphics.** The RSX command stream is drawn with Direct3D 11. The game's vertex and fragment
   programs are converted to HLSL.
-- **System:** files, saves, sound output, input, threads and synchronisation are reimplemented in
-  C++ (HLE). Some firmware libraries (SPURS, the SPURS job queue, video decoding) run as recompiled
-  code from your own PS3 system software files.
+- **System.** Files, saves, audio output, input, threads and synchronisation are reimplemented
+  in C++ (HLE). Some firmware libraries (SPURS, the SPURS job queue, video decoding) run as
+  recompiled code taken from your own PS3 system software files.
 
-## Building (developers)
+## Building
 
-Needs: your decrypted `EBOOT.elf` and game files, PS3 system software files including
-`dev_flash/sys/external/flashATRAC.pic` **and** `flashMP3.pic` (FMOD's MP3 decoder: without it the
-game has no sound system and stops before the tutorial question; the log names the file), and the
-toolchain from `data/toolchain.txt` (`tools\bootstrap.ps1` downloads it).
+### What you need
+
+- A decrypted `EBOOT.elf` and the game files from your own copy of the game.
+- PS3 system software files, including both
+  `dev_flash/sys/external/flashATRAC.pic` and `dev_flash/sys/external/flashMP3.pic`.
+  `flashMP3.pic` is FMOD's MP3 decoder: without it the game has no sound system and stops before
+  the tutorial question. The log names the missing file.
+- The toolchain listed in [`data/toolchain.txt`](data/toolchain.txt) (llvm-mingw, CMake, Ninja).
+  `tools\bootstrap.ps1` downloads it and checks every archive's SHA-256.
+
+### Build
 
 ```powershell
 .\tools\build.ps1 -Target acvd-recomp
@@ -62,10 +73,17 @@ toolchain from `data/toolchain.txt` (`tools\bootstrap.ps1` downloads it).
 .\tools\build.ps1
 ```
 
-The generated code goes to `local\gen`, the build to `local\build`, run logs to `local\runs`.
+| Folder | Contents |
+| --- | --- |
+| `local\gen` | the generated C++ code |
+| `local\build` | the build, including `acvd.exe` |
+| `local\runs` | a log for every run |
 
-Test runs: `tools\ctl.ps1` starts the game on the test profile (`local\testuser`) and drives it
-through a control file (`press`, `shot`, `quit`). Analysis scripts are in `acvd-recomp\`:
+### Testing and analysis
+
+- `tools\ctl.ps1` starts the game on the test profile (`local\testuser`) and drives it through a
+  control file: `press` (pad buttons), `shot` (save a screenshot), `quit`.
+- Analysis scripts are in `acvd-recomp\`, for example:
 
 ```powershell
 .\acvd-recomp\diag.ps1 -Elf D:\ACVD_dec\EBOOT.elf
@@ -73,6 +91,25 @@ through a control file (`press`, `shot`, `quit`). Analysis scripts are in `acvd-
 
 ## Inherited from the AC4 / For Answer ports
 
-These exist in the code but are not checked with Verdict Day yet: render scale, the frame rate
-setting, the in-game PC SETTINGS screen, key bindings, community mods (files in
-`Saved Games\ARMORED CORE VERDICT DAY\mods` replace the game's) and `--regulation` files.
+These features are in the code but have not been checked with Verdict Day yet:
+
+- render scale and the frame rate setting;
+- the in-game PC SETTINGS screen and key bindings;
+- community mods: files in `Saved Games\ARMORED CORE VERDICT DAY\mods` replace the game's files;
+- `--regulation` files.
+
+## Credits
+
+This port is built on the static recompilation runtime of the ARMORED CORE 4 and ARMORED CORE:
+For Answer native ports by SulphurS16 and contributors
+([SulphurS16/AC4-Port](https://github.com/SulphurS16/AC4-Port)). Verdict Day runs on a newer
+FromSoftware engine (Dantelion2, FMOD sound, SPURS job queues), so much of that runtime had to be
+adapted. Some parts are still the AC4 port's code and have not been checked with this game.
+
+## License and legal
+
+The source code is under the MIT license ([`LICENSE`](LICENSE)); third-party components are listed
+in [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+Not affiliated with, endorsed or sponsored by FromSoftware, Bandai Namco Entertainment, Sony
+Interactive Entertainment or any other rights holder. ARMORED CORE is a trademark of its owners.
