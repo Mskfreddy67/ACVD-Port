@@ -2,7 +2,7 @@
 
 An unofficial native Windows version of **ARMORED CORE: VERDICT DAY** (PS3, USA `BLUS31194` / EUR `BLES01898`), built on top of the static recompilation runtime from [SulphurS16/AC4-Port](https://github.com/SulphurS16/AC4-Port) (Project Glintburn). The game's own PS3 PowerPC & SPU code is translated into a native 64-bit Windows executable, built on your PC from your own copy of the game.
 
-> **Status:** Stage 2.2 Complete (Static Recompilation & HLE Bring-up). Native Windows execution in Direct3D 11 Strict Mode running at stable 30 FPS (`acvd.exe`).
+> **Status (2026-12-11):** work in progress, not playable yet. The game boots, the Setup screen, saves, the World Menu, the Workshop (garage at ~30 fps) and Sortie work, with sound (FMOD). Missions and the AC test start and can be left again, with keyboard, mouse and pad (Verdict Day's controls). Combat runs at only ~8-9 fps (the SPU pipeline is the bottleneck), the AC is still drawn black in combat, and some textures or objects may vanish. Details and the open problems by priority: [`notes/findings.md`](notes/findings.md).
 
 This project contains no game data, no game code and no keys, and it decrypts nothing.
 
@@ -35,6 +35,10 @@ Build all ACVD targets using the project's build tool:
 .\tools\build.ps1 -Target acvd-spurecomp
 .\tools\build.ps1 -Target acvd
 ```
+
+The game needs `dev_flash/sys/external/flashATRAC.pic` **and** `flashMP3.pic` from PS3 system software (FMOD's MP3 decoder): without `flashMP3.pic` the game has no sound system and stops before the tutorial question (the log names the file).
+
+Test runs: `tools\ctl.ps1` starts the game on the test profile (`local\testuser`) and drives it through a control file (`press`, `shot`, `quit`).
 
 Diagnostic and analysis scripts are located in `acvd-recomp/`:
 ```powershell
