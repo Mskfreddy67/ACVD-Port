@@ -9,6 +9,7 @@
 
 #include "common/file.h"
 #include "runtime/config.h"
+#include "runtime/fmod_memory.h"
 #include "runtime/log.h"
 #include "runtime/memory.h"
 #include "runtime/ppu_thread.h"
@@ -304,7 +305,7 @@ using namespace rt;
 
 void icall(Ctx& ctx, u32 target) {
   if (Fn f = find_function(target)) {
-    f(ctx);
+    if (!fmod_memory_call(ctx, target, f)) f(ctx);
     return;
   }
   if (target >= kHleCodeBase && target < kHleOpdBase && !(target & 3)) {
