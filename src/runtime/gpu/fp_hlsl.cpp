@@ -78,6 +78,7 @@ class Emitter {
         const_index_[u32(i)] = u32(info->const_offsets.size());
         info->const_offsets.push_back(slots[i].offset);
       }
+    if (info->const_offsets.size() > kFpConstSlots) fail("more inline constants than the constant buffer holds");
   }
 
   void fail(const std::string& e) {
@@ -512,7 +513,7 @@ std::string fp_to_hlsl(const u8* ucode, u32 max_bytes, const FpEnv& env, FpInfo*
 
   std::string s;
   s += "cbuffer FpState : register(b2) { float4 fp_wpos; uint4 fp_flags; float4 fp_alpha; float4 fp_fog; float4 tex_scale[16]; };\n";
-  s += "cbuffer FpConst : register(b3) { float4 fc[256]; };\n";
+  s += "cbuffer FpConst : register(b3) { float4 fc[" + std::to_string(kFpConstSlots) + "]; };\n";
   for (u32 u = 0; u < 16; ++u) {
     if (!((info->tex_mask >> u) & 1) || env.tex_dim[u] == 0) continue;
     const char* type = env.tex_dim[u] == 3 ? "Texture3D" : env.tex_dim[u] == 4 ? "TextureCube" : "Texture2D";
@@ -523,8 +524,16 @@ std::string fp_to_hlsl(const u8* ucode, u32 max_bytes, const FpEnv& env, FpInfo*
   s += "struct PsIn { float4 pos : SV_Position;";
   for (int i = 0; i < 16; ++i) s += " float4 o" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";";
   s += " };\n";
-  s += "struct Regs { float4 r[" + std::to_string(em.max_r() + 1) + "]; float4 h[" + std::to_string(em.max_h() + 1) +
-       "]; float4 cc[2]; };\n";
+  static const int kOut32[4] = {0, 2, 3, 4}, kOut16[4] = {0, 4, 6, 8};
+  // The exported registers are read even when the program never writes them (an MRT output it
+  // leaves alone, the depth in r1): the arrays must hold them.
+  u32 nr = em.max_r() + 1, nh = em.max_h() + 1;
+  for (u32 c = 0; c < env.mrt_count; ++c) {
+    if (env.fp32_exports) nr = std::max(nr, u32(kOut32[c]) + 1);
+    else nh = std::max(nh, u32(kOut16[c]) + 1);
+  }
+  if (env.depth_export) nr = std::max(nr, 2u);
+  s += "struct Regs { float4 r[" + std::to_string(nr) + "]; float4 h[" + std::to_string(nh) + "]; float4 cc[2]; };\n";
   s += "static float4 wpos, col0, col1, fogc, ssa, hpos; static float4 tc[10]; static float4 inv_w; static int lc;\n";
   s += kHelpers;
   s += "void prog(inout Regs R) {\n" + body + "}\n";
@@ -547,7 +556,6 @@ std::string fp_to_hlsl(const u8* ucode, u32 max_bytes, const FpEnv& env, FpInfo*
   s += "  [unroll] for (int k = 0; k < 10; ++k) if ((fp_flags.x >> k) & 1) tc[k] = float4(tc[k].xy, 0, hpos.w);\n";
   s += "  ssa = front ? float4(1, 1, 1, 1) : float4(-1, -1, -1, -1);\n";
   s += "  Regs R = (Regs)0;\n  prog(R);\n  PsOut o;\n";
-  static const int kOut32[4] = {0, 2, 3, 4}, kOut16[4] = {0, 4, 6, 8};
   for (u32 c = 0; c < env.mrt_count; ++c)
     s += "  o.c" + std::to_string(c) + " = " +
          (env.fp32_exports ? "R.r[" + std::to_string(kOut32[c]) + "]" : "R.h[" + std::to_string(kOut16[c]) + "]") + ";\n";

@@ -113,8 +113,9 @@ std::string emit_insn(const Chunk& c, u32 pc, u32 w) {
       u32 de = (w >> 18) & 3;
       body = "{ const bool take_ = " + cond + "; const u32 target_ = " + target + " & 0x3fffc; ";
       if (op == Op::BISL || op == Op::BISLED) body += "g[rt] = ::spu::ops::scalar(pc + 4); ";
-      if (de == 1) body += "t.int_enabled = true; ";
-      if (de == 2) body += "t.int_enabled = false; ";
+      // E/D change the interrupt state only when the branch is taken (as the interpreter does).
+      if (de == 1) body += "if (take_) t.int_enabled = true; ";
+      if (de == 2) body += "if (take_) t.int_enabled = false; ";
       std::string next = de == 1 ? "R::check_interrupt(t, take_ ? target_ : pc + 4)" : "(take_ ? target_ : pc + 4)";
       bool cond_op = op == Op::BIZ || op == Op::BINZ || op == Op::BIHZ || op == Op::BIHNZ;
       if (cond_op && de != 1)

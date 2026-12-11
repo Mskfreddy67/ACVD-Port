@@ -1,12 +1,10 @@
 // Keyboard and mouse bindings onto the emulated pad (port 0), kept in the [keyboard], [menu] and
-// [mouse] sections of the shared settings file (common/settings_file.h; defaults: the user's layout
-// on the game's TYPE A: WASD move, the mouse turns and looks, left / right click left / right arm
-// weapon, Space / Shift / Ctrl boost / quick boost / over boost, Escape pause). In missions a
-// button's keys do that button's TYPE A action and press the button the game's key type gives it
-// (game/key_assign.h), and key-only controls press the controller's button combinations (the
-// purges). In the game's menus the [menu] keys come first (Enter choose, Escape back;
-// game/menu_mouse.h decides where the input goes). The PC SETTINGS screen changes them while the
-// game runs.
+// [mouse] sections of the shared settings file (common/settings_file.h; defaults on Verdict Day's
+// default controls: WASD move, the mouse turns and looks, left / right click left / right arm unit
+// (L2 / R2), E shoulder unit, Space jump, Shift high boost, Q boost on / off, Ctrl glide boost,
+// Escape pause). A control's keys press that controller button; key-only controls press button
+// combinations. In the game's menus the [menu] keys come first (Enter choose, Escape back). The PC
+// SETTINGS screen changes them while the game runs.
 #pragma once
 #include <string>
 #include <vector>

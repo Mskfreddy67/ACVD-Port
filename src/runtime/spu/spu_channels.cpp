@@ -112,8 +112,17 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     note_ls_write(t, lsa, size);
   } else {
     if (other) note_ls_write(*other, off, size);  // PUT into a sibling SPU's local store
-    std::memcpy(mem, t.ls + lsa, first);
-    if (first < size) std::memcpy(mem + first, t.ls, size - first);
+    if (first == size && size > 16) {
+      // The first quadword last: SPURS jobs put a command block over a jump-to-self the RSX is
+      // waiting on, and the RSX must not see the new first command before the rest of the block
+      // (an SPU thread preempted mid-copy let it run into unwritten commands).
+      std::memcpy(mem + 16, t.ls + lsa + 16, size - 16);
+      std::atomic_thread_fence(std::memory_order_release);
+      std::memcpy(mem, t.ls + lsa, 16);
+    } else {
+      std::memcpy(mem, t.ls + lsa, first);
+      if (first < size) std::memcpy(mem + first, t.ls, size - first);
+    }
   }
 }
 
@@ -399,7 +408,9 @@ void prepare_start(Thread& t) {
       for (u32 o = 0; o + 4 <= s.size && ls + o + 4 <= kLsSize; o += 4) std::memcpy(t.ls + ls + o, &v, 4);
     }
   }
-  ++t.code_gen;  // the LS contents changed
+  ++t.code_gen;  // the LS contents changed: no cached chunk stays valid
+  ++t.write_seq;
+  std::fill(std::begin(t.line_seq), std::end(t.line_seq), t.write_seq);
   // Reset (step 2).
   for (auto& r : t.gpr) r = ppu::v128{};
   {
@@ -483,7 +494,10 @@ u32 read_channel(Thread& t, u32 ch) {
   t.last_ch_op = ch;
   t.last_ch_is_write = false;
   ++t.ch_reads;
-  if (ch < 32) t.ch_stat[ch].reads.fetch_add(1, std::memory_order_relaxed);
+  if (ch < 32) {  // written by this SPU's thread only: a plain add, not a locked one
+    auto& r = t.ch_stat[ch].reads;
+    r.store(r.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
   u32 v = read_channel_impl(t, ch);
   if (ch < 32) t.ch_stat[ch].last_val.store(v, std::memory_order_relaxed);
   if (t.traced && ch != SPU_RdDec && ch != MFC_RdTagStat && ch != MFC_RdAtomicStat && trace_on(t, ch == SPU_RdInMbox ? 4 : 2))
@@ -582,7 +596,8 @@ void write_channel(Thread& t, u32 ch, u32 v) {
   t.last_ch_is_write = true;
   ++t.ch_writes;
   if (ch < 32) {
-    t.ch_stat[ch].writes.fetch_add(1, std::memory_order_relaxed);
+    auto& w = t.ch_stat[ch].writes;  // written by this SPU's thread only: a plain add
+    w.store(w.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     t.ch_stat[ch].last_val.store(v, std::memory_order_relaxed);
   }
   if (t.traced && (ch == SPU_WrEventMask || ch == SPU_WrEventAck || ch == SPU_WrOutMbox || ch == SPU_WrOutIntrMbox ||

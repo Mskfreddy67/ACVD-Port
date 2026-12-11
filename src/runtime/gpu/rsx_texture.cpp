@@ -264,6 +264,14 @@ u32 layout(const TexDesc& t, std::vector<LevelLayout>* out) {
 
 u32 texture_size(const TexDesc& t) { return layout(t, nullptr); }
 
+std::vector<u32> texture_level_offsets(const TexDesc& t) {
+  std::vector<LevelLayout> levels;
+  layout(t, &levels);
+  std::vector<u32> out;
+  for (const auto& l : levels) out.push_back(l.offset);
+  return out;
+}
+
 bool g_texture_fast_paths = true;
 bool g_texture_bc = true;
 

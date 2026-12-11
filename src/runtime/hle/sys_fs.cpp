@@ -1,9 +1,13 @@
 ﻿// HLE: sys_fs (cellFs*) and LV2 file syscalls 801-834, both on top of rt::vfs.
 #include <atomic>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 
+#include "runtime/config.h"
 #include "runtime/hle.h"
 #include "runtime/ppu_thread.h"
+#include "runtime/sdata.h"
 #include "runtime/vfs.h"
 
 namespace rt {
@@ -105,11 +109,60 @@ bool is_disc(const std::string& p) {
   return vfs::resolve(p, r) && !r.writable;
 }
 
+// cellFsSdataOpen, or an open whose 8-byte argument asks for SDATA ({0x180, 0x10}): LV2 serves the
+// decrypted contents of an SDATA file (sdata.h). The decrypted copy is written once to
+// <prepared>/sdata/<name>.<encrypted size>.dec and opened read-only; a file that is not SDATA
+// opens as it is.
+std::mutex g_sdata_mu;
+s32 sdata_open(const std::string& p, s32 flags, u32* fd) {
+  namespace fs = std::filesystem;
+  if ((flags & 3) != 0) return CELL_EINVAL;  // read-only
+  vfs::Resolved r;
+  if (!vfs::resolve(p, r)) return CELL_ENOENT;
+  std::ifstream in(r.host, std::ios::binary);
+  if (!in) return vfs::open(p, flags, fd);
+  std::vector<u8> enc((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (!sdata::is_sdata(enc.data(), enc.size())) return vfs::open(p, flags, fd);
+  fs::path dir = fs::path(cfg().prepared) / "sdata";
+  fs::path dec = dir / (r.host.filename().string() + "." + std::to_string(enc.size()) + ".dec");
+  {
+    std::lock_guard lk(g_sdata_mu);
+    std::error_code ec;
+    if (!fs::exists(dec, ec)) {
+      std::vector<u8> plain;
+      std::string err;
+      if (!sdata::decrypt(enc, plain, err)) {
+        LOG_E("fs", "SDATA %s: %s", p.c_str(), err.c_str());
+        return CELL_EIO;
+      }
+      fs::create_directories(dir, ec);
+      fs::path tmp = dec;
+      tmp += ".tmp";
+      {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(plain.data()), std::streamsize(plain.size()));
+        if (!o) {
+          LOG_E("fs", "SDATA %s: cannot write %s", p.c_str(), tmp.string().c_str());
+          return CELL_EIO;
+        }
+      }
+      fs::rename(tmp, dec, ec);
+      if (ec) {
+        LOG_E("fs", "SDATA %s: cannot write %s", p.c_str(), dec.string().c_str());
+        return CELL_EIO;
+      }
+      LOG_I("fs", "SDATA %s: decrypted 0x%llx bytes to %s", p.c_str(), (unsigned long long)plain.size(), dec.string().c_str());
+    }
+  }
+  return vfs::open_host(p, dec, fd);
+}
+bool sdata_arg(u32 arg, u64 size) { return arg && size == 8 && gp<be32>(arg)[0] == 0x180u; }
+
 s32 cellFsOpen(u32 path, s32 flags, Ptr<be32> fd, u32 arg, u64 size) {
   if (!path || !fd) return CELL_EFAULT;
   std::string p = read_cstr(path);
   u32 f = 0;
-  s32 r = vfs::open(p, flags, &f);
+  s32 r = sdata_arg(arg, size) ? sdata_open(p, flags, &f) : vfs::open(p, flags, &f);
   if (r == CELL_OK) *fd = f;
   LOG_I("fs", "cellFsOpen('%s', 0x%x) -> 0x%x fd %u", p.c_str(), flags, u32(r), f);
   return r;
@@ -206,7 +259,13 @@ s32 cellFsGetFreeSize(u32 path, Ptr<be32> blockSize, Ptr<be64> freeBlocks) {
   return CELL_OK;
 }
 s32 cellFsSdataOpen(u32 path, s32 flags, Ptr<be32> fd, u32 arg, u64 size) {
-  return cellFsOpen(path, flags, fd, arg, size);
+  if (!path || !fd) return CELL_EFAULT;
+  std::string p = read_cstr(path);
+  u32 f = 0;
+  s32 r = sdata_open(p, flags, &f);
+  if (r == CELL_OK) *fd = f;
+  LOG_I("fs", "cellFsSdataOpen('%s', 0x%x) -> 0x%x fd %u", p.c_str(), flags, u32(r), f);
+  return r;
 }
 s32 cellFsSdataOpenByFd(u32 existingFd, Ptr<be32> fd) {
   if (fd) *fd = existingFd;

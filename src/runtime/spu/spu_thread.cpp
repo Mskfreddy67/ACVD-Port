@@ -93,13 +93,6 @@ void write_out_intr_mbox(Thread& t, u32 value) {
     u32 q = lv2::spu_port_queue(t.id, spup);
     s32 r = q ? lv2::event_queue_send(q, SYS_SPU_THREAD_EVENT_USER_KEY, t.id, (u64(spup) << 32) | (value & 0x00ffffff), data)
               : CELL_ENOTCONN;
-    if (t.group && (t.group->id == 0x4000100 || t.group->name == "DLSpursManagerCellSpursKernelGroup")) {
-      LOG_I("spu", "SPU %s (group 0x%x): %s port 0x%02x (spup=%u, data0=0x%06x, data1=0x%08x) -> queue 0x%x, accepted=%s (ret=0x%x)",
-            t.name.c_str(), t.group->id,
-            code < 64 ? "sys_spu_thread_send_event" : "sys_spu_thread_throw_event",
-            spup, spup, value & 0x00ffffff, data, q,
-            (r == CELL_OK ? "YES" : "NO"), u32(r));
-    }
     t.last_event_str = ac4::strprintf("%s port 0x%x (d0=0x%x, d1=0x%x) -> q 0x%x (%s)",
                                        code < 64 ? "send_event" : "throw_event", spup, value & 0x00ffffff, data, q,
                                        r == CELL_OK ? "OK" : "ERR");

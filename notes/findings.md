@@ -1,0 +1,773 @@
+# Setup screen: rows dimmed after Pilot Name, FINISH dead
+
+## Status (2026-12-08)
+Not fixed yet. Diagnostic probe built; waiting for a run that reproduces the bug.
+
+## What the log of run 20261207-111357 shows
+- OSK: 0x502 → input ' msifreddy' (10 chars, note the leading space) → 0x503 → in its callback the
+  game calls cellOskDialogUnloadAsync (result 0, cap 18) → 0x504. All delivered to slot 3.
+- After that, on the main thread:
+  `PILOT_NAME_C5F0` (f_0050c5f0 accepts the name, sets +348 = 0, calls vtable+68 of the parent)
+  → `f_0049d274(setup=0x30637500, 1)` → `f_0049d0f8` → top of the focus stack == setup+728
+  (the Pilot Name widget 0x30974c40) → pop → `f_0049ccf0` → EARLY_EXIT.
+- f_0049ccf0 also exits early at 10.55 s, 13.25 s, 13.99 s, 21.36 s (before the OSK), always with
+  "list +692 not in the stack" and an empty deferred queue.
+
+## Setup screen object (this = 0x30637500)
+- +28   message sink (vtable+12 gets 0x8031xxxx / 0x800exxxx codes)
+- +32   focus manager M (see below)
+- +692  the list widget (0x309529e0); +700, +712 other child widgets; +728 Pilot Name widget
+- +752  deferred request queue: 8 × 20-byte entries, count at +912 (= 752+160)
+- +916  second queue: 1560-byte entries, count at +916+6240
+- +7156 flag also checked before running a request directly
+- constructor: f_0049c220; reset: f_004988a4 (zeroes +912 and +7156)
+
+## Focus manager M = setup+32 (f_0047c0a8, f_0047d300, f_0047d3e8, f_0047d778)
+- M+4 stack[32] of widgets, count at M+132; M+136 second stack, count at M+264
+- M+268 table of {state, widget}, count at M+524; states 1/2/3
+- f_0047c0a8(M, w): 1 if w is in the stack
+- f_0047d3e8(M, a, b): pop; popped widget → state 2 (vtable+80 or +76); new top → state 3
+  (vtable+80 or +72) unless its state is 1
+- f_0047d300(M, w, a): if w's state is 1 or 3 → state 2 (vtable+80 / +76)
+- f_0047d778(M, a): pop until empty
+
+## Request flow
+- f_0049ca40(setup, req): open a child. If the list (+692) is in the stack, or vtable+36 says
+  busy, or +7156 != 0 → append req to the +752 queue; else run it now (f_0049c670).
+- f_0049ccf0(setup): run deferred requests. Exits at once while the list is in the stack;
+  otherwise drains +916 then +752. With both empty it returns 0 (this is the "+912 = 0" exit).
+- f_0049d288(setup, msg, param): message handler; removes queued entries with id `msg`, may pop
+  the top if it matches, then calls f_0049ccf0.
+
+So f_0049ccf0 exiting is a symptom: it only runs queued requests. The open question is what is on
+the focus stack before and after the OSK, and which widget should be on top (state 3) after
+f_0049d0f8 pops the Pilot Name widget.
+
+## Diagnostics in place
+- `tools/probe_focus.py` → `local/gen/ppu/ppu_gen_051.cpp`: `FM@…` dumps of the stack and the
+  state table at f_0049ccf0, f_0049d0f8, f_0049ca40, f_0049d288; entry probes for f_0049c670.
+  Backup of the file before: `local/backup/ppu_gen_051.cpp.before_fm`.
+
+## Run 20261208-160824 (with FM probes): what it changed in our understanding
+- The focus stack is consistent and NOT the cause. +692 (0x309529e0) is not the menu list: it is
+  the message/dialog window. Every request pushes it (state 1); f_0049d288(msg == its id) pops it
+  (state 2). Stack is empty between requests. f_0049ccf0 exiting early is normal.
+- Pad buttons (btn2 0x40 = CROSS, btn1 0x40 Down / 0x20 Right / 0x80 Left) line up with requests:
+  - 122.99 CROSS → request 0x2ced = text 11501 (f_008ad068, Pilot Name help, flags 1)
+    → 123.22 CROSS closes it, param 1 → 124.54 OSK opens. Works.
+  - after OSK ('MISKFREDDY'): Down, Right, 128.24 CROSS → request 0x2d50 = text 11600
+    (f_008aa8e8, flags 257 = yes/no). Its check passed (11203 would be the "incomplete" error),
+    so the game sees all fields as set. 128.79 Left, 128.90 CROSS → f_0049d288(0x2d50, param 1).
+    After that: nothing. No savedata, no transition.
+- f_01a4b364 → f_00277074 posts 0x800B0000 {id, text, flags} on the global message bus;
+  f_0049d288 replies through setup+28 vtable+12 with (param, 0x800e0000|id). No code compares the
+  full 0x800e constant, so the receiver matches on the id.
+- **0x305ffad0 is NOT the FINISH button.** It ticks on DrawThread and its methods
+  (f_016490b0, f_01649370, f_0164a710, …) sit next to the cellSail calls (lr 0x0164eaf8): most
+  likely the background movie player. f_00f7b84c never running and +300 = 0 are unrelated to
+  FINISH. The real FINISH path is f_008aa8e8 → dialog 11600 → (lost reply).
+
+## Open question
+Who should receive the reply to dialog 0x2d50, and does param 1 mean YES? (Left before CROSS may
+have moved the cursor from YES to NO, or the other way.)
+
+## Run 20261208-162007 (with ARM_GTRACE)
+- The user saw NOTHING after pressing FINISH, but the game did open dialog 0x2d50 (text 11600,
+  flags 0x101 = yes/no; c670 r6 = 0x101): it took Left + CROSS and closed with param 1.
+  For 0x2ced (Pilot Name help) the flags are 0x1. => the yes/no dialog is not drawn (or drawn
+  invisibly). Possibly the "dimmed rows" are the modal dim of an invisible dialog. To confirm.
+- The reply IS delivered: bus 0x002777f4 → setup f_0049dd58(setup, 1, 0x800e2d50) →
+  0x006c7edc(0x3080bb10) → 0x0091e028 → f_008aab04 (FINISH row). f_008aab04 does not test
+  yes/no: it builds a chain of task nodes (f_0091870c / f_009183b8 / f_0091963c) and the game then
+  posts 0x80100000 and 0x83ec0000. So FINISH is accepted.
+- After that, no savedata, no scene change. The only new activity: thread 'NexusRevolution
+  Surveillance' calls sceNpManagerGetStatus every second (only 2 calls in the 80 s before).
+  Our HLE answers OFFLINE (-1), which matches a PS3 that is not signed in to PSN.
+- 4000-line trace limit was hit in 56 ms (per-frame UI calls): next trace must filter.
+
+## Changes log (one at a time)
+1. Diagnostic only: focus-manager probes (above). No behaviour change.
+2. Diagnostic only: `ARM_GTRACE`. `src/runtime/ppu_runtime.cpp` logs guest→guest indirect calls
+   (`gtrace` lines) on main_thread for 3 s / max 4000 lines. It is armed by a probe at the
+   entry of f_0049d288 when msg == 0x2d50 (tools/probe_focus.py). Shows where the reply goes.
+
+## Root cause (runs 20261208-17xx): FMOD sound init fails, missing flashMP3.pic
+- Settled earlier: grey rows offline are normal (this+940 == 0 skips Operation Base / Language /
+  Play Type); the emblem is required ("Settings incomplete" without it); the 11600 dialog opens
+  with Cancel selected.
+- After OK, the FINISH task chain (f_008aab04) waits in f_008aa128 -> f_008aa1d4 ->
+  f_011524c4(task+908): resource "00020303" (handle 0x00220023) must appear in the resource
+  manager X = 0x219e8df0. It never does.
+- The request goes into X+272, a ring buffer with no signal. It is drained by f_0115e220 in
+  f_0115e708 on 'MOWrapperThread', which waits on event X+152 (cond 0x8600001a). Only the
+  callbacks f_0115f18c / f_0115f158 set it. f_0115f650 registers them in the sound singleton
+  obj 0x21945040 (+1892/+1900, +1896/+1904).
+- They are called only from that singleton's frame loop f_014b66f8 (vtbl 0x1cef6d0 slot 0), which
+  runs on 'MOMainThread'. The loop first calls its init, vtbl+28 = f_014c7070 (FMOD setup). The
+  init returned 0, so the loop exited at once and MOMainThread ended (1.55 s). Nothing ever kicks
+  the resource worker.
+- Why the init fails (HLE trace inside f_014c7070): cellAudioInit/PortOpen are OK, then
+  f_000c7b48 does cellFsOpen('/dev_flash/sys/external/flashMP3.pic') -> 0x80010006 (ENOENT).
+  The tty shows "Multistream: mp3 failed to load MP3 codec" and "cellMP3Decoder: Error loading
+  MP3 codec, -1". FMOD then tears down (cellAudioPortClose, cellAudioQuit) and returns failure.
+- local/game/dev_flash has only flashATRAC.pic. src/common/known_inputs.h says flashATRAC.pic is
+  "the only dev_flash file the game opens". That was true for AC4 and is wrong for ACVD.
+  No flashMP3.pic exists on C: or D: (no RPCS3 install either).
+- Fix: provide dev_flash/sys/external/flashMP3.pic from PS3 system software (RPCS3: install
+  PS3UPDAT.PUP, then copy from RPCS3's dev_flash\sys\external) into
+  local\game\dev_flash\sys\external\. Then add it to the imported inputs next to kFlashAtrac.
+  Expected consequence: game sound comes back too (FMOD was down for the whole session).
+
+## Changes log (continued)
+3. Fix: screenshot readback moved into present_texture (gpu::request_shot). Intel driver crashes
+   while taking shots are gone.
+4. Diagnostic only: icall logs for callback registration, kick candidates, the resource worker,
+   the frame loop f_014b66f8 and its gate, plus an HLE trace while inside the gate (t_in_gate).
+
+## No RPCS3 on this PC: what was tried (20261208-18xx)
+- Experiment (reverted): the VFS served a port-made minimal SPU ELF ("il $3,0; bi $lr") when
+  flashMP3.pic was missing. FMOD accepted it, and that exposed a second bug (below). With both
+  in place the sound init returned 1, MOMainThread's frame loop ran, the +1892/+1896 callbacks
+  fired every frame and the resource worker woke up.
+  Then at 16.4 s: "SPU CellSpursKernel0 halted (heqi) at pc 0x11130" in FMOD's SPURS group, at
+  the first scene change.
+- Why a stand-in cannot work: a scan of dvdbnd_layer0.bdt found 100 FSB headers. About 2/3 of
+  the FSB4 banks have sample mode bit 0x200 (FSOUND_MPEG). The game's sound is mostly MP3, so FMOD
+  must run the real SPU decoder. flashMP3.pic from PS3 system software is required.
+- Second bug, FIXED (kept): cellAudioCreateNotifyEventQueue was a stub. It returned queue 1 and
+  key 0x1000 without creating a queue, so cellAudioSetNotifyEventQueue failed with 0x8031070d
+  (ERR_EVENT_QUEUE). FMOD then shut down even with the codec present. It now creates a real PPU
+  event queue (32 entries) under key 0x80004d494f323221+n (lv2::event_queue_create_host).
+- vfs.cpp now logs one clear error when flashMP3.pic is missing. The known_inputs.h comment
+  ("the only dev_flash file the game opens") is corrected.
+- Still to do: get flashMP3.pic into local/game/dev_flash/sys/external, then rerun the ctl
+  scenario to FINISH -> OK.
+
+## Changes log (continued)
+5. Fix: cellAudioCreateNotifyEventQueue creates a real event queue (cellAudio.cpp, lv2/sync.*).
+6. Diagnostics: LOG_E for a missing flashMP3.pic (vfs.cpp); comment fix in known_inputs.h.
+
+## FIXED (run 20261208-18xx, test profile local/testuser)
+- flashMP3.pic (69695 bytes) copied from the user's RPCS3 v0.0.44
+  (Downloads\rpcs3-...\dev_flash\sys\external) to local/game/dev_flash/sys/external.
+- Together with the cellAudioCreateNotifyEventQueue fix: the sound init (f_014c7070) returns 1 and
+  the MOMainThread frame loop runs. FINISH -> OK now shows the loading indicator, then
+  "Making operation file data" with a progress bar. All saves are written (DESIGN2, CUSMAP, VSLOG,
+  SSIMAGE, UNAC, ... committed) and the game moves on to "View a tutorial on basic controls?".
+  No fatal errors, no SPU halt.
+- Both are needed: without the codec FMOD stops at the MP3 load, and without the queue fix it stops
+  at cellAudioSetNotifyEventQueue.
+- Still open: the launcher / Prepare files must import flashMP3.pic next to flashATRAC.pic. The
+  diagnostic logging in ppu_runtime.cpp (gtrace, t_in_gate) can be removed.
+
+## 2026-12-09: sound hiss fixed, hang after "Yes" narrowed down
+
+### Sound (FIXED, no code change)
+- Cause: FMOD's mixer SPU code (CellSpursKernel0, group 0x4000101) had no compiled version and ran
+  in the SPU interpreter; it was too slow for real time. The log showed port 0 "late ~920,
+  missed ~910" every 5 s, which means stale/empty blocks were mixed, heard as distortion and hiss.
+- Fix: record the code with `--spu-collect` (ctl: `.\tools\ctl.ps1 start TESTPILOT --spu-collect`,
+  561 -> 1737 records in local\spu_cache), then `.\tools\spu_aot.ps1`.
+  After that late/missed = 0. The user confirmed: the sound is clean.
+- To do: one more SPU code path (DLSpursManagerCellSpursKernel0 from 0x09850, after "Yes") is
+  still interpreted; collect it as well.
+
+### Hang after "View a tutorial... Yes"
+Reproduced on testuser (runs 20261209-071735, 20261209-072851, and the verbose one after them).
+The chain of waits:
+1. main_thread in f_00f5b228 (lr 0x00f5b390): puts command 24 (arg = counter obj+2768) into a
+   command ring, then waits `while (label[255] < counter) usleep(30)`. label[255] comes from
+   f_01a6b768(255) = cellGcmGetLabelAddress(255). main_thread holds lwmutex 0x021bdcc8 (count 4);
+   KeepPresentScreenThread waits on that lwmutex.
+2. RSX: get 0x00032880, put 0x00033910. The command at get is a **jump to itself**
+   (gdb: fifo_thread -> flow('J', 0x32880 -> 0x32880)). This is a placeholder that something
+   should overwrite (typically an SPU job that writes the generated commands and then replaces the
+   jump). The RSX is not in a semaphore acquire.
+3. SPU DLSpursManagerCellSpursKernel0 (group 0x4000100): pc 0x060c0, spins on GETLLAR at
+   0x021be700 (3.4 M/s, AOT chunk loop, no PUTLLC). Memory there:
+   `36e3eed0 00000000 00000000 021be700 ...` (it looks like a list head with a self-pointer at +0xc).
+   Kernels 1..3 are idle (blocked on ch 0).
+- So: the SPU waits for 0x021be700 to change -> it never writes the RSX jump -> RSX never reaches
+  label 255 -> main_thread never leaves f_00f5b228 (and keeps the lwmutex).
+- Next: find who writes 0x021be700 (a PPU writer: KeepPresentScreenThread is blocked on the lwmutex
+  held by main_thread, so a lock-order cycle is possible) and what the SPU code at 0x060c0
+  compares (the spurec for that pc in local\spu_cache / local\gen\spu).
+
+### Diagnostics changes
+- main.cpp: the 5 s black-screen watchdog dump now also calls rsx::dump() (shown only with
+  --verbose-diag, like every "dump" channel).
+- tools\ctl.ps1: `start NAME [extra args]` passes extra arguments to acvd.exe; start removes a
+  stale control file (an old "quit" stopped the next run at 0.6 s).
+## 2026-12-09: hang on entering the first 3D scene (after "Yes" and "No")
+The hang is the same for both tutorial answers, so it is the general transition into a 3D scene.
+Repro: test profile with a saved team (backup in scratchpad save_3d_repro), title -> CAUTION
+"not signed in" -> Cancel -> load. Hang at ~95-130 s; 0 frames/s afterwards.
+
+### 1. SPU collection (--spu-collect + tools\spu_aot.ps1)
+- 1741 -> 1754 -> 1794 records; after the last AOT the transition produced no new records and no
+  "runs code without a compiled version". The hang stays: not caused by missing SPU code.
+
+### 2. --spu-interp vs AOT
+- Same hang, same chain of waits (run 20261209-153012 interp). AOT code is not the cause.
+
+### 3. What 0x021be700 is (not a cellGcm label)
+- Labels are at 0x40300000 + 16*i (label 255 = 0x40300ff0); the FIFO io map is 0x38700000 (3 MiB).
+- 0x021be700 is the PRODUCER pointer of the game's PPU -> SPU render-command ring.
+  Ring control at 0x021be680 (TOC 0x01daf800, slot toc-28488): +0x00 consumer, +0x10 begin,
+  +0x14 end (ring 0x36e12980..0x36f12980, 1 MiB), +0x80 producer (= 0x021be700). Queue id slot
+  toc-28484 -> 0x021be790 (event queue 0x8d000005).
+- PPU threads write the ring (e.g. TexCreateThread in f_00f5b228: cmd 24 "label 255 = counter",
+  then cmd 2 + sys_event_queue_receive). The consumer is the DLSpursManager job (SPURS wkl 1) on
+  DLSpursManagerCellSpursKernel0: it polls the producer line with GETLLAR and translates commands
+  into the GCM FIFO. At the hang consumer == producer: the ring is EMPTY, the SPU has consumed
+  everything; its GETLLAR spin is its normal idle poll.
+- Label 255 is written by the RSX: the SPU emitted the back-end semaphore release with 15050
+  (swizzled 0x00ca3a00) at io 0x8778c, right before put. Label 255 = 15049; TexCreateThread waits
+  for >= 15050.
+
+### 4. GETLLAR/PUTLLC and lost reservation
+- Lost reservation is detected by memcmp of the reserved line (poll_locked, at most 1 ms in a wait),
+  so plain PPU stores are seen. PUTLLC is per-doubleword CAS against the reserved data.
+- At the hang Kernel0's PUTLLC and EV_LR counters are frozen (756028 / 36911); it never reads the
+  event channel in its loop (0x05454..0x060cc: GETLLAR + atomic status only). Kernels 1-3 wait on
+  SPU_RdEventStat with nothing to do: CellSpurs 0x02202500 wklReadyCount1 = 0 for every workload
+  except wkl1 (the running job). No sign that LR handling is involved.
+
+### Actual chain of the hang
+1. At the transition Kernel0 (job wkl1) for the first time in the run puts jump-to-self
+   placeholder slots into the FIFO: 7 slots 0x80 apart + 2 (e.g. io 0xd6200..0xd6500, 0xd6b80,
+   0xd7100), then the rest of the stream including the label 255 write; put is set past it.
+2. Nothing ever overwrites those slots (no SPU DMA/PUTLLC/PUTLLUC writes them), so RSX sits on
+   the first slot (get = slot, 0 frames).
+3. TexCreateThread took the GPU lwmutex 0x021bdcc8 on purpose (f_00f5b458 -> f_00f63428, before
+   calling f_00f5b228) and waits for label 255 while holding it.
+4. DrawThread and KeepPresentScreenThread wait for that lwmutex; DrawThread is the thread that posts
+   the frame's ring commands, so no new commands reach the SPU.
+- SPUJobKickThread (semaphore 0x9600001a) is idle the whole run (no posts at all): unrelated.
+
+### Open question / next step
+Who fills the placeholder slots? Not an SPU in our runs. Candidates: ring commands that DrawThread
+would post after the lock (then the game relies on an ordering we break: TexCreateThread must not
+get the lock between the slot reservation and the fill), or SPURS sub-jobs (workloads 0, 2-5 are
+RUNNABLE with ready count 0) that should have been made ready. Next: find which ring command makes
+the job reserve slots and which PPU thread posted it (log ring writes from f_00f5b228-like
+producers with thread name), or compare with RPCS3.
+
+### Diagnostics
+- Temporary: SPU DMA/PUTLLC/PUTLLUC logging of self-jumps in the FIFO ("fifo-slot"); removed.
+- rsx::dump() in the watchdog; removed.
+
+## 2026-12-09 (cont.): FIXED - hang entering the first 3D scene (run 20261209-173253)
+Answer to the open question: the placeholder slots are filled by **SPURS job-queue jobs**, and two
+port bugs stopped them.
+
+### Who fills the slots
+- Right before the slots, the render ring carries cmd 0x2b {0x021be800, 0xc, 0x08010000} with a
+  payload naming a cellSpursJq job queue (jq 0x36f15480 in the LLE layout; 0x36f1a080 holds its job
+  descriptors). For each slot line the render job (Kernel0, pc 0x0b594) writes
+  `jump-to-self + record` (record = input ptr, 0x350019xx, sizes) and then pushes a job into that
+  queue itself (SPU side: PUTLLC on jq/port 0x36f15480, descriptor at 0x36f1a180 + n*0x100).
+  The PPU never pushes; that is why `_cellSpursJobQueuePort2*Push*` never appeared in the logs.
+- The job binary is at 0x01b7fc00 (size 0xaca0, loaded to LS 0x7c00). It allocates space in RSX
+  local memory through the 0x021be900/980/a00 rings (labels 0x40300870/880/890 mark free space),
+  writes index data there and then patches the slot.
+- Note: f_00f5ef68 (called by TexCreateThread) does NOT post cmd 13: its loop posts cmd 8
+  {8, i, 9, 13}. The earlier "cmd 13" guess was wrong.
+
+### Bug 1: cellSpursJq was HLE stubs
+- cellSpursJq.cpp only logged and returned CELL_OK: no queue existed (its memory stayed zero), no
+  job-queue workload was added to SPURS, so the pushed jobs never ran.
+- Fix: run libspurs_jq natively, like libsre. Module id 0x0050 -> libspurs_jq.sprx /
+  "cellSpursJq_Library" (dep 0x000a) in cellSysmodule.cpp. Image prepared by hand:
+  decrypted with RPCS3 (`rpcs3.exe --decrypt libspurs_jq.sprx`, 4.93; prx sha256 dfe0a5b8...),
+  relocated with tools/prx_reloc.py to base 0x0c800000 (checked: the same script reproduces
+  acvd-prep's libpamf.elf byte for byte), put into local/game/BLUS31194/lle (+ manifest line).
+  PPU code: `acvd-recomp emit eboot.elf <tmp> --module ... --module libspurs_jq.elf`; copied only
+  libspurs_jq_gen_000.cpp, ppu_functab.cpp, gen_info.txt into local/gen/ppu. The other
+  ppu_gen_*.cpp were NOT replaced: 11 of them carry hand edits (probes, trophy check bypass in
+  ppu_gen_026.cpp), so a full re-emit would drop those.
+- After that SPURS shows 6 job-queue workloads (policy module 0x0c807200) and Kernels 1-3 run the
+  jobs. acvd-prep (no source in this repo) does not know libspurs_jq: if the lle folder is
+  regenerated, redo the steps above.
+- libspurs_jq imports cellFiber::cellFiberPpuSelf (0x5d9a7034) to choose fiber vs thread waits;
+  it was unknown -> fatal when the game started. New HLE cellFiber.cpp: cellFiberPpuSelf returns 0
+  (the game runs no fibers). cellFiberPpuWaitSignal (0x6c164b3b) is only used when Self != 0.
+
+### Bug 2: SPU conditional indirect branch applied E/D even when not taken
+- Every job died with "unhandled stop code 0x0 at pc 0x00000" right after writing its index data.
+  The job's DMA helper (LS 0x8f50..) saves SPU_RdMachStat, disables interrupts (bid), issues the
+  DMA, then restores with `bihz rMask, r2` + E bit, where rMask = all-ones if interrupts were
+  OFF. Not taken = keep them off. The interpreter (and the AOT emitter) set int_enabled before
+  testing the condition, so a pending interrupt sent the job to LS 0.
+- Fix: spu_interp.cpp applies E/D only when the branch is taken (SPU ISA; RPCS3 does the same);
+  spurecomp emits `if (take_)` for it. Current local/gen/spu has no conditional E/D branches, so
+  it needed no regeneration.
+
+### Result
+Repro (save_3d_repro, TESTPILOT, cross/cross/right/cross/cross): loading screen "Basic Guide" ->
+Start Game -> World Menu, steady 60 fps, no fatal, no SPU stops.
+Still open: the World Menu globe (3D background) is not drawn: only menus and the emblem.
+
+### Diagnostics
+- DIAG(slot) in spu_channels.cpp and DIAG(jq) (branch ring + register dump at an unhandled stop)
+  in spu.h/spu_interp.cpp/spu_thread.cpp: removed.
+- gdb tips: `gdb -batch -p <pid>`; use `hbreak` (software breakpoints give stray SIGTRAPs);
+  `handle SIGTRAP nostop noprint nopass`; detaching kills nothing, but killing gdb kills acvd.
+
+## 2026-12-09: open bugs after the 3D-scene fix (reported by the user, World Menu)
+1. World map not drawn. The World Menu background should show the world map / globe (the
+   tutorial "World Menu Viewpoint" image shows it with the mission icon over Africa). In the
+   game only the menus, "Team Information" and the SIGNS emblem are drawn on a dark-blue
+   background. Seen in runs 20261209-173253 (TESTPILOT) and on the user's own profile.
+2. Workshop: the game crashes (closes) when entering Workshop. Not reproduced yet: get the
+   fatal line / crash report from the log of such a run.
+3. Sortie: a mission cannot be selected. The user thinks missions are chosen by moving over the
+   map (unconfirmed how it should work). Probably tied to bug 1: the mission icons are on the
+   map, so with no map there may be nothing to select.
+Next step: find why the map's draw calls are missing (render path of the World Menu 3D scene;
+compare with the loading screen, which draws fine).
+
+## 2026-12-09/10: Workshop crash (FIXED on entry, run 20261210-075615)
+- Repro: World Menu -> Workshop (cross). New thread 'Garage/GarageSelectScene' dies: host access
+  violation, guest read at 0 in f_0145a6d0 (Lua lexer). Chain: f_007bb270 (scene script loader)
+  -> f_01358ff8 -> f_01357c44 (luaL_loadbuffer, chunk "(compiled)") -> parser.
+- The scene's script buffer (vtable 0x01c63e20, made by f_007d2128 on main_thread) has
+  data/size = 0, so Lua gets a 1-byte "" buffer and raises
+  `[string "(compiled)"]:1: invalid control char near 'char(0)'`; then main_thread gets
+  `attempt to call a nil value` (the scene's functions never got defined).
+- Real bug: luaD_throw (f_0136bc64) longjmps to L->errorJmp, but this port's generated code had
+  no guest setjmp/longjmp support wired in (runtime has it: src/runtime/guest_setjmp.cpp), so
+  longjmp just returned and parsing went on with a dead state -> crash.
+- ACVD addresses: setjmp 0x0018f708 (stubs 0x01a54c54, 0x01a57e04, 0x01a667e4 branch to it),
+  longjmp 0x0018f82c (stubs 0x01a3e084, 0x01a47704, 0x01a57de4, 0x01a643d4).
+- Change: emitter accepts several "setjmp" entries (EmitOptions::setjmp_addrs);
+  data/ppu_hooks.txt lists them + longjmp. Re-emit: `acvd-recomp emit eboot.elf <tmp> --hooks
+  data/ppu_hooks.txt --module ...(11 modules incl. libspurs_jq)`; 48 changed files merged into
+  local/gen/ppu (46 copied, ppu_gen_100/251 patched to keep hand edits).
+- Verified: with the hooks, `guest longjmp` lines appear and the Lua errors no longer crash
+  the Lua state, but main_thread still crashed after the second error (f_0048b978, null object
+  from the missing scene script).
+- ROOT CAUSE: the Lua scripts live in bind/script.bhd.sdat + script.bdt.sdat (BHF3/BDF3 archive,
+  e.g. garage\garageselectscene.lc). They are SDATA (NPD header, flags 0x0100003C: SDAT,
+  encrypted block keys, 0x20 metadata before each 0x4000 block). LV2 decrypts them for
+  cellFsSdataOpen; our HLE opened them raw, so every scene script lookup found nothing.
+- FIX: src/runtime/sdata.{h,cpp} (SDAT decryption, AES via CNG in common/crypto),
+  cellFsSdataOpen (and an open with the 8-byte {0x180,0x10} argument) decrypts once into
+  <prepared>/sdata/<name>.<size>.dec and opens it with vfs::open_host. cellFsStat still reports
+  the encrypted size, as on the console.
+- Result: entering Workshop works (menu Assembly/Paint/... shown, no Lua errors, no longjmp).
+- NEW (open): entering Assembly -> crash inside the Intel driver (igc64.dll, non-guest thread)
+  after ~5 s at 3 fps; working set 2.7 GiB, 335k page faults/s, 76 surfaces created EVERY frame
+  (AC model view). Looks like render-target churn / GPU memory exhaustion in our D3D11 backend.
+  User note (2026-12-10): the test machine runs on integrated Intel graphics only (discrete GPU
+  disabled), so the driver crash may be hardware-specific; the per-frame surface churn is still ours.
+- World Menu map still not drawn after the SDATA fix (separate bug).
+- gdb: host frames of recompiled code have symbols (f_xxxxxxxx), `bt` works; r[n] in ctx at
+  offset 8*n; map host rip -> guest by disassembling acvd.exe near it (movq $lr, 0x400(%rsi)).
+
+### Reference: expected Sortie "Select Mission" screen (user screenshot of in-game manual, 2026-12-10)
+- Full-screen world map (satellite style) with area list on the left (thumbnails), mission icons
+  on the map ("NEW"/"NEXT" tags), a popup with mission name/difficulty/enemy info.
+- Controls: L stick picks an area, then L stick moves a cursor over the map to pick a mission.
+  Triangle/Square zoom. Story missions: black-white icon = main story; crown = all subquests done.
+- So bugs "World Menu map not drawn" and "Sortie: can't pick a mission" are likely the same
+  issue: the map layer (and its mission icons) is not rendered/created.
+
+## 2026-12-10: discrete GPU + Workshop rendering (run 20261210-081741)
+- The port created its D3D11 device on the default adapter = Intel iGPU on this laptop (RTX 4050
+  present). Now picks DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE (falls back to default on failure).
+  Log: "D3D11 device on 'NVIDIA GeForce RTX 4050 Laptop GPU' (5920 MB VRAM)".
+- On the RTX the problem is the same, so it is OURS, not the iGPU:
+  * entering Workshop (garage view with AC model): ~1 fps. Per frame "methods ~1300 ms" on the
+    FIFO thread, 74 surfaces created every frame, 350 draws / 231k vertices.
+  * 2 fragment programs fail HLSL compile: X3504 array index out of bounds (lines 540/543).
+  * ~25 s later: access violation in d3d11.dll (read at -1) on thread 14364, the thread that
+    also logs "pixel count report" and control shots (not the rsx-submit thread) -> suspect
+    D3D11 immediate context used from two threads (occlusion query readback?). Same pattern as
+    the earlier igc64.dll crash on the Intel GPU.
+- FIXED (run after 20261210-081741): the d3d11.dll crash was a use-after-free in
+  bind_targets. In the garage the game binds color A and the zeta buffer at the same address
+  (local 0x01170000, 1280x1280, shadow map). get_surface for the depth found the color surface,
+  "recreated" it (destroy + delete) -> t.color[0] dangling -> OMSetRenderTargets with a released
+  RTV on rsx-submit (submit.cpp:221). Now only the half the pass writes is bound (depth when the
+  color target is masked off / depth-only clear, else color). Surfaces created per frame in the
+  garage: 74 -> 4. Workshop and Assembly stay up (80+ s), no crash.
+- Still open: garage/Assembly ~2 fps (FIFO "methods" ~500-1300 ms per frame), AC model not shown
+  in ASSEMBLY VIEW, 2 fragment programs fail HLSL compile (X3504 array index out of bounds).
+
+## 2026-12-10: stability crawl (RTX 4050, runs 20261210-090434 .. 092426)
+- Workshop submenus: Paint, Name AC, AC Data, Shop, AC Test, Workshop Cust., Settings all open
+  and close without crash (presses must be held ~700 ms at 2 fps).
+- Intermittent fatal once, leaving Shop back to the garage: "RSX FIFO fetch from unmapped io
+  offset 0xa3ed5d3c". FIFO was spinning on a jump-to-self placeholder at io 0x35000
+  (ea 0x38735000) when that word became garbage. gdb watch: an SPU job on
+  DLSpursManagerCellSpursKernel0 DMA-PUTs 7168 bytes of float data over io 0x35000 -> the game
+  reuses that memory believing the RSX is past it while our FIFO still sits there. Not
+  reproduced on the second try. Suspect: how the game learns RSX progress (get/ref/labels) vs our
+  FIFO position. OPEN.
+- GAMEPLAY REACHED via Workshop > AC Test > Start Test (no map needed): 'Ac4SortieScene' loads,
+  HUD + level shown, no crash for 2+ min. But 0.2 fps: FIFO "methods" 4.8 s per frame (1436
+  draws, everything else ~0). Picture washed out / geometry partly missing.
+  Lead: FIFO time spent in methods = spinning on SPU-filled slots; SPU jobs run through
+  rt::spu::interpret (seen in gdb backtrace) -> check SPU AOT coverage (tools/spu_aot.ps1,
+  --spu-collect) for the libspurs_jq / render jobs.
+
+## 2026-12-10: SPU AOT coverage -> big FPS gain (runs 20261210-094559, 100436)
+- The SPURS kernels (DLSpursManagerCellSpursKernel0-3) ran render/job code in the interpreter
+  ("runs code without a compiled version" from 0x00a00, 0x05f98, 0x09c74, 0x05f68).
+- Two --spu-collect passes (menus + garage; then AC Test sortie): local/spu_cache 1794 -> 4010
+  records, tools/spu_aot.ps1 -> local/gen/spu (54 files). No "without a compiled version" warning
+  left on the route.
+- Garage/Workshop: ~2 fps -> 30 fps. AC Test sortie: 0.2 fps -> ~6 fps; picture no longer
+  washed out (it was a symptom of the slowness). Sortie frame (~165 ms): FIFO idle 50 ms,
+  methods 108 ms -> next: find what the remaining "methods" time is (SPU slot waits vs our method
+  handling), and why the game gives 30 fps (not 60) in the garage.
+- Collection runs are slow and hit the intermittent "RSX FIFO fetch from unmapped io offset"
+  once more (run with --spu-collect): the race gets likelier when RSX lags behind.
+- Note: local/spu_cache and local/gen/spu are not in git; rerun the collection after SPU changes.
+
+## 2026-12-10: sortie profile and SPU dispatch cost (run after 100436)
+- Per-thread CPU in the AC Test sortie: the 4 DLSpursManagerCellSpursKernel threads 100% each,
+  rsx-fifo 78% (spinning on SPU-filled jump-to-self slots), PPU threads <10%. The game is
+  SPU-bound in our runtime.
+- 100 SPU stack samples: ~20% in the dispatcher (lookup: unordered_map find + memcmp chunk
+  revalidation). Cause: any write into a line that held validated code bumped code_gen and
+  forced a full revalidation of every chunk; SPURS jobs DMA code/data into LS all the time.
+- FIX: per-128-byte-line write sequence numbers (Thread::line_seq/write_seq). A cached chunk
+  none of whose lines was written since its validation is confirmed without memcmp. Code-line
+  marks are no longer cleared. Sortie 5.5 -> 6.5 fps, picture unchanged.
+- Tried and reverted: refreshing last_exec_time_us every 256 chunks instead of every chunk
+  (no measurable change).
+- Next big lever: SPU codegen keeps every GPR in memory (g = t.gpr, -fno-strict-aliasing, LS
+  stores may alias) -> no register allocation inside chunks. Copying used GPRs into a local
+  array at chunk entry (constant indices -> SROA to registers) and back at exits/calls could
+  give a multiple; needs care at channel ops / stops / interrupts that read t.gpr.
+- FIX: CFLTS/CFLTU/CSFLT/CUFLT called std::ldexp (a libm call) for the scale on every use; 14%
+  of SPURS kernel samples were in ldexp. Replaced with a power of two built from its bits
+  (spu::ops::pow2), which folds to a constant in recompiled code. Sortie 6.5 -> 10.2 fps.
+- Tried and dropped: recompiled chunks working on local register copies (load used GPRs at
+  entry, store at a shared exit block). Measured 9.0 fps with it vs 10.2 without: chunks are
+  short, so the copies cost more than the register allocation gains.
+- SPU kernel time after this: ~50% in chunk code, ~20% in channel reads/writes, rest dispatcher.
+
+## 2026-12-10: fragment programs with more than 256 inline constants
+- The two "X3504 array index out of bounds" fragment programs (garage, ~200 s into the route)
+  are large cube-map programs with 392 and 854 inline constants; FpConst held fc[256].
+  FIX: kFpConstSlots = 1024 (fp_hlsl.h) for the HLSL cbuffer, the D3D buffer and the upload;
+  the translator fails cleanly above it. Also sized Regs.r/h to cover the exported registers
+  (MRT outputs, depth) the program may not write. No shader failures left on the route.
+- Not the cause of the missing objects: the garage AC model and the sortie map (mountains,
+  containers, trains on the preview) are still not drawn; sortie shows flat ground and
+  black-striped building fragments.
+- SPU channel samples (sortie): channel 0 (SPU_RdEventStat) waits are real idle of the SPURS
+  kernels; MFC parameter writes (ch 16-22) spend ~7% in diagnostic atomic counters (ch_stat).
+
+## 2026-12-10: why the scene objects are missing (garage AC model, sortie map)
+Tools: a one-frame dump (draw list with targets/state, clears, FIFO jumps, methods after the
+G-buffer clear, SPU DMA from RSX local memory, NV0039/NV3089 copies, render-target PNGs);
+kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/dumpframe).
+- Garage frame: clear, 29 shadow-map draws (1280x1280 depth at local 0x1170000, includes the
+  15422-vertex AC mesh), clear of the G-buffer (color 0x2c50000 + depth 0xdd0000, mask f1),
+  then NO draws into it; ~120 blended light/effect draws into 0xa30000; 12 opaque draws into
+  the fp16 HDR target 0x1ee0000 (black afterwards); bloom/tonemap chain; UI.
+- Between the G-buffer clear and the next draw the FIFO runs ~65 KiB of SPU-built command
+  blocks (chains of short forward jumps). They hold state, constants, textures and vertex
+  arrays, but every draw is replaced by NO_OPERATION (0x0100) headers whose arguments are the
+  index pairs (ARRAY_ELEMENT16-style) and SET_BEGIN_END appears as a 1-word NOP: the SPU
+  culling job decided every object is invisible. Shadow casters are not culled.
+- Same with --spu-interp (not a recompiler bug: shared SPU semantics, inputs, or game state).
+- Not the cause: pixel-count reports (one per frame, the sun glare; modelled), zcull reports
+  (none), conditional rendering (none), RSX copies to main memory (none in the frame), SPU
+  reads of RSX local memory (only small command-block traffic, no depth reads).
+- Next: find the SPU culling job (who writes the 0x0100 headers) and what it tests: frustum
+  planes / bounding volumes (float semantics: SPU has no Inf/NaN, frest/frsqest estimates),
+  or visibility data produced elsewhere. Compare its inputs with expected camera values.
+
+## 2026-12-10: FIX for the missing objects: SPU float semantics (no Inf/NaN)
+- The culling job (SPURS kernels, LS code around 0xc5c0..0xd700 when dumped) tests each
+  triangle (loop 0xc960..0xcba4: snap to integer coords with cflts, area sign with fcgt,
+  degenerate/equal-vertex compares, gb of the reject masks). The reject mask came from
+  `fnms r90 = r3 - r8*r70` with r70 = 0xffffffff and r8 = 0: on the SPU 0xffffffff is an
+  ordinary huge negative number, so 0*r70 = 0 and r90 = r3; on SSE it is NaN, so r90 was
+  NaN (all bits set) and every triangle was rejected. Shadow casters use another path.
+- FIX (spu_ops.h): single-precision FA/FS/FM/FMA/FMS/FNMS keep the SSE result unless an
+  input or the result has exponent 255; those lanes are redone in double from the SPU
+  encoding (exponent 255 is a number, denormals are zero) and saturate to +/-0x7fffffff.
+  FCEQ/FCGT/FCMEQ/FCMGT compare integer keys (magnitude, denormals as zero) instead of SSE
+  float compares. Garage AC model, floor, fences, the World Menu map and the sortie map
+  (mountains, buildings, containers, trucks) are drawn now.
+- Exposed next: with real draws the SPU command blocks are larger and the RSX crashed within
+  seconds ("unknown FIFO command" with index data, then "fetch from unmapped io"). The RSX
+  waits on a jump-to-self that a job's DMA put overwrites with a new block; our put was one
+  memcpy from the start, so the RSX saw the new first command while the rest of the block
+  was still being copied (SPU thread preempted). FIX (spu_channels.cpp dma): a put copies
+  bytes 16.. first, then a release fence, then the first quadword. No FIFO errors since.
+  Probably also the old intermittent "RSX FIFO fetch from unmapped io offset" crash.
+- Still open: the player's AC is a black silhouette (lighting/material, not culling).
+- Diagnostics kept: local/diag/spu_cull_trace.patch (interpreter hooks: triangle test
+  registers, allocator/emit calls), local/diag/spu_dma_nopdraw_and_put.patch.
+- Clean build: garage ~27 fps, sortie ~5 fps (was 10 with the scene culled away; the FIFO
+  thread now spends ~108 ms per frame in methods: the next FPS target).
+
+## 2026-12-10: mouse look; sortie speed with the scene drawn
+- Mouse: raw movement was collected (input.cpp) but nothing passed it to the pad. bindings::sample
+  now deflects the right stick by the mouse speed since the game's last read (full deflection at
+  1500 counts/s x sensitivity, 0.2 minimum against the dead zone; invert settings apply; keys
+  bound to the right stick win). The user confirmed the camera turns with the mouse.
+- FIFO: SPU jobs put command blocks over a jump-to-self; the FIFO spun on that jump at full speed
+  and read QueryPerformanceCounter per jump for the flow history (half the FIFO thread's samples,
+  shown as "methods"). FIX: wait like an empty FIFO (pause, then renderer_idle + 20 us sleeps),
+  flow timestamps from rdtsc. Sortie 5.1 -> 7.7 fps; machine CPU 80% -> 50%.
+- Now: the FIFO idles ~95 ms per frame waiting for the SPU jobs; the four SPURS kernel threads are
+  at 100% each (one host core each; the game decides how many). Tried: plain stores instead of
+  locked adds for the channel statistics (no change, reverted).
+- SPU kernel samples (132): ~55% recompiled chunks, ~10% dispatcher lookup/unchanged_since, ~5%
+  xf_slow (the culling loop's fnms with 0xffffffff runs it per triangle), ~5% system_time_us per
+  dispatch, the rest channels/DMA/atomics. Next gains need SPU codegen work: chunk chaining
+  (direct jumps between chunks without lookup), a cheaper exponent-255 path, fewer clock reads.
+- Tried and dropped: chunk-to-chunk dispatch (a fast loop in rt::spu::interpret running the next
+  chunk straight from the dispatch cache while no stop/interrupt is pending, no clock read or
+  locked add per chunk). A/B in sortie under the same machine load: 6.3 vs 6.2 fps. The SPU
+  dispatch overhead seen in samples is not what bounds the frame.
+- Run-to-run noise is large: the same build gave 7.7 fps (machine CPU 50%) and 6.2 fps (machine
+  CPU 70%, other processes busy). Compare builds back to back only.
+- SPU kernel samples are ~94% executing, but part of that is the SPURS kernels polling (mfc_atomic,
+  LineLock, getllar/putllc loops); no thread but the four kernels is saturated (FIFO ~35%, busiest
+  PPU thread ~35% of a core). The frame is likely bound by a wait chain between PPU, SPU jobs and
+  the RSX, not by raw SPU speed. Next: measure per frame who waits on whom (PPU waits on SPURS
+  job completion / event queues / lwcond, their wake-up latency, the order jobs are submitted).
+
+### Sortie wait chain measured (2026-12-11)
+
+- Per-PPU-thread wait accounting (patch kept in local/diag/ppu_wait_accounting.patch; it wraps
+  lv2 `wait_us` and `sys_timer_usleep`): in sortie every PPU thread is blocked 90–100% of the time.
+  main_thread sits in sys_cond_wait ~81 ms at ~11/s, DrawThread in sys_event_queue_receive
+  ~165 ms per wait (once per frame), and the worker threads (RAYCAST, AI and PATH, CollisionSystem,
+  ActivateGraphics, SmallJobRunner) in sys_semaphore_wait. The PPU is not the bottleneck; it
+  waits for SPURS.
+- SPURS with 5 SPUs instead of 4 (experiment: nSpus raised in _cellSpursAttributeInitialize):
+  6.5 fps vs 6.3 with 4, back to back. More SPU throughput does not help: the chain is serial.
+- Per-SPU-thread gdb samples (40 rounds): three kernels spread over kernel code and many jobs;
+  one kernel spends ~2/3 of its samples in a job at LS 0x13138..0x13368. That code is a lock-line
+  loop: GETLLAR 0x80 bytes into LS 0x80, test a byte at 0x93, PUTLLC (cmd 0xb4), repeat. One job
+  spins on a sync word in main memory (a mutex/semaphore/barrier), so one SPU is busy waiting
+  while the others finish their work. That is the likely serial point of the frame.
+- Next: log the EA that loop polls (ch17/ch18 for cmd 0xd0 at pc 0x131d4) and who writes that
+  line (PPU, another SPU job, or the RSX through a semaphore release), and how late it comes.
+
+### The line the SPU job spins on: a 43-job fork/join (2026-12-11)
+
+- Polled lines counted per (pc, line) (patch: local/diag/spu_llpoll_watch.patch; with
+  ACVD_WATCH_LINE=<hex> it also records every PUTLLC and every GETLLAR that sees a change).
+  Line 0x36f1a080 (same address every run) is read ~900k times/s from pc 13278, 131d4, 13b64.
+- Layout seen: +0x00 u32 completed count; +0x10/+0x12 u16 issued counts; +0x16 byte lock/busy
+  flag; +0x08/+0x20 pointer 0x36f15480 (a second line polled by the kernels), +0x18 0x36f1a180.
+- Protocol: SPU0 (kernel 0) resets the counts, raises the issued count 0 -> 0x2b (43 items, one
+  every ~30 us, 1-2 ms for all), and then sets/clears the byte at +0x16 in a tight loop (~1 us per
+  round) until the completed count reaches 43. SPU1-3 take the items and raise the completed
+  count (~14 each per batch, ~200 us of work per item). SPU0 never runs an item itself.
+- Batches run back to back: ~3 ms each (one stall of 16 ms in 1.26 s), ~256 batches/s, not tied to
+  the frame. Nobody outside the SPUs (PPU, RSX) writes the line: the release is the last worker
+  finishing. Nothing on our side is late; the wait is worker job time plus SPU0 spinning.
+- With 5 SPUs the frame rate did not change, so this chain alone is not what bounds the frame, or
+  the fifth SPU was not added to it. Next candidates: what these 43-item batches are (the second
+  line 0x36f15480 and the job code they run), and whether the RSX FIFO's ~115 ms idle per frame
+  waits for command blocks those batches produce.
+
+### Who the RSX waits for in a sortie (2026-12-11)
+
+- FIFO idle split, and for each jump-to-self wait the SPU put that ended it (patch with the
+  attribution and the wake-on-put attempt: local/diag/fifo_wait_attribution_and_wake_on_put.patch):
+  per second ~220 ms empty FIFO (get == put, ~270 waits: the PPU has not flushed) and ~500 ms on
+  jumps to themselves (~920 waits, ~540 us each). The blocks come from SPURS kernels 1-3, job code
+  at LS pc 097e8 and 35ee8, the same three SPUs that run the 43-item batches (kernel 0 only
+  hands out and spins). Kernel 0 never writes a block.
+- Of the ~540 us, ~390 us was the FIFO noticing late (64 pauses, then sleep_us(20), which sleeps
+  ~0.4 ms). Tried: the SPU put wakes the FIFO (WaitOnAddress / WakeByAddressSingle on a counter,
+  the awaited EA published before re-reading the word). Noticed in 16 us, but the FIFO then just
+  waits on the next block: ~2100 shorter waits per second, the same total, 6.5-6.8 fps vs 7.1-7.3
+  (noise; machine busier). Reverted: no gain. Worth re-applying once the SPUs produce faster.
+- So the frame is bound by how fast SPU1-3 run the command-block jobs (~200 us per item), plus
+  ~220 ms/s where the PPU has not put anything (who and why is still open).
+
+### SPU job code cost and the frame timeline (2026-12-11)
+
+- Build: generated SPU code is -O2 -march=haswell (AVX2, FMA); ops are SSE/AVX intrinsics on
+  v128 (vector, not scalar loops), except a few (MPYA etc.) written as 4-lane loops.
+- SPU samples in sortie (60 gdb rounds, 251 SPU samples): ~46% inside chunk code, spread thin
+  over many chunks (no single hot spot; chunks are 20-50 KB of x86 each). Outside the chunks:
+  ~9% the dispatcher's own bookkeeping (interpret() calls system_time_us() -> QPC and a locked
+  total_inst_count add on every chunk dispatch, only for the watchdog), ~6% lookup /
+  unchanged_since (job code changes every job), ~6% float fix-up slow path (xf_slow/xf_dec/
+  xf_enc: an input or result lane with exponent 255, scalar double per lane), ~8% write_channel
+  (locked ch_stat add, ch mutexes), the rest waits on channels.
+- Codegen: GPRs live in t.gpr (g = t.gpr). An LS store (vpshufb + store + code_lines bit test)
+  may alias them for the compiler, so GPRs are reloaded from memory after every STQ* and every
+  write to g[] is a store. ~10 x86 instructions per STQD.
+- Frame timeline (patch local/diag/frame_timeline.patch, ACVD_FRAMELOG=<s>): per frame (~130 ms)
+  DrawThread waits ~125-135 ms in sys_event_queue_receive for an event sent by SPU 0x2000000
+  (kernel 0, sys_spu_thread_send_event); within ~1 ms main_thread flips. The PPU works ~5-10 ms
+  per frame. The FIFO PUT is written by SPURS kernel 0 itself (DMA put of 4 bytes to 0x40100040,
+  job pc 03a7c / 0323c / 0429c), ~700 times in 1.5 s. So the "empty FIFO" time (~220 ms/s) is
+  also the SPU pipeline: nothing waits on the PPU. The frame is the SPU pipeline end to end.
+
+### SPU speed-ups A / B / C, measured (2026-12-11)
+
+Method: sortie, same spot, FPS averaged 75..115 s after Ac4SortieScene starts; two builds run
+alternately (base, X, base, X, ...) so the background load hits both. The load from other
+programs explains most of the spread (~-0.07 fps per % of machine CPU they take; 5% -> ~7.9 fps,
+25% -> ~6.2 fps), so close other programs first. Tools: local/diag/perf_tools (measure_ab.ps1
+copies local\build\release\acvd_<name>.exe over acvd.exe; crawl.ps1 + save_3d_repro reach the
+sortie; measure_results.txt has every run).
+
+- A (local/diag/A_bookkeeping.patch): the dispatcher's per-chunk QueryPerformanceCounter and
+  locked total_inst_count add, and the locked ch_stat adds, made plain / once per 1024 runs.
+  Alternating 3 pairs: base 7.03 (6.58, 7.28, 7.24), A 7.47 (7.91, 7.61, 6.88) = +6.3%; adjusted
+  for the background load +3.9% +- 1.8% (1 sigma). Below the 5-10% noise band: reverted. Real but
+  small; candidate to re-apply together with other changes.
+- B (local/diag/B_restrict_gpr.patch, spurecomp + a text conversion of local/gen/spu): chunk body
+  takes ppu::v128* __restrict g as a parameter. Audit first: nothing but the chunk touches
+  t.gpr while it runs (prepare_start before start, interpret_block from the dispatcher only;
+  the runtime calls made from chunks read/write no GPR). Result: the generated x86 is the same
+  (hot chunk: loads 962 -> 959, stores 1368 -> 1367). Aliasing is not why GPRs go through memory:
+  LLVM does not promote memory behind a pointer to registers across the chunk's many labels at
+  all. Not built or measured (identical code); reverted. What would work (B'): copy the used
+  GPRs into local v128 variables at chunk entry and write the changed ones back at every exit
+  (SPU_EXIT, return false paths); SROA then keeps them in registers. Bigger, riskier change.
+- C (local/diag/C_xf_slow_avx2.patch; test local/diag/perf_tools/xf_test.cpp): the float fix-up
+  slow path for all four lanes at once in AVX2 doubles. Bit-identical to the per-lane version on
+  24M cases (6 ops x 4M: random, exponent 255 / NaN / Inf patterns, denormals, +-0, near
+  overflow and underflow) under the SPU MXCSR (FTZ, DAZ, RZ). Slow path alone 118 -> 104 cycles
+  per call: little to gain. Alternating measurement stopped after 2.5 pairs: base 6.59, 6.34,
+  6.74 (mean 6.56), C 7.04, 6.59 (mean 6.82, +4%): not conclusive. Measured again with 3 fresh
+  alternating pairs (other programs closed): base 7.03 (7.20, 7.19, 6.69), C 7.02 (7.18, 6.93,
+  6.96). No gain: dropped (patch kept).
+
+### A re-applied, B' measured (2026-12-11)
+- A is committed (8cf9805) at the user's request: small but real, and the clock read / locked
+  adds were diagnostics only. It is the new baseline.
+- B' (branch perf/spu-gpr-locals, commit aaa5180; local/diag/Bprime_gpr_locals.patch): spurecomp
+  emits `ppu::v128 g[128]` local to the chunk, copies in every register named by any field of
+  the chunk's instructions, writes back the rt / rrr_t ones at a single exit label (SPU_EXIT is
+  now a goto). The regenerated code with the old spurecomp is byte-identical to local/gen/spu,
+  so the generator is the only source. Checked before measuring: World Menu map, Workshop and the
+  test arena load and draw, no fatal, no SPU stop; audio 0 underruns (late/missed periods only
+  during loading, as in base runs).
+- Codegen (hot chunk eb47f3c968db2768): instructions 10863 -> 10641, but memory operands
+  4284 -> 6126; operands on rsp/rbp 1826 -> 5149. The array does not become registers: a chunk
+  has far more live values than 16 ymm registers, so clang keeps the copy on the stack and adds
+  the entry/exit copies (2957 copy-ins in one unit of 47 chunks).
+- Test arena (Workshop > AC Test > Start Test), 3 alternating pairs, other programs 2.7-4.6% CPU:
+  A 8.74 (8.89, 8.46, 8.86), B' 8.58 (8.28, 8.80, 8.68) = -1.8%. Criterion was >= +8%: dropped.
+  The branch is kept as a record, not merged; local/gen/spu is back to the main-line generator.
+- Lesson: per-register memory traffic is not fixed by moving the array. It needs per-instruction
+  values with liveness in spurecomp (emit SSA temporaries, store only what is live at an exit),
+  which is a generator rewrite, not a tweak.
+
+## Remaining problems, by priority (2026-12-11)
+1. Combat speed: test arena ~8.7 fps (target 30). The frame is the SPU pipeline end to end (four
+   SPURS kernels at 100% of a core each; kernel 0 hands out work and writes the RSX put; the PPU
+   idles ~120 ms per frame). Tried and dropped: chunk chaining, restrict, registers in locals,
+   AVX2 float slow path. What is left needs bigger work: liveness-based SPU codegen (see above),
+   or cheaper waiting in kernel 0's lock-line spin. Highest priority: the game is not playable.
+2. Black AC: FIXED in the garage (6bc523d), STILL BLACK in the test arena and in mission 01 (seen
+   2026-12-11 after the fix). In combat the AC samples other cube maps: 128x128 DXT1 (0x86) cubes
+   at 0x3c87280 / 0x6ea6580 that are not render targets ("surface none" in the cube log), i.e.
+   uploaded from guest memory. Next: probe fp 0x03b33f01 in the arena the same way (cube sample
+   alpha 0?), and check DXT cube conversion (6 faces, block alignment of the small levels).
+2a. FIXED (19670e2): the game quit after a mission / the AC test (FMOD heap panic, below).
+2b. Textures sometimes disappear (user report 2026-12-11: in the arena, parts of objects or whole
+   objects; not seen in my arena captures: static view stable, turning and moving looked whole). Suspects:
+   texture cache eviction / surface trimming (surface_trim, 60 s unused), dynamic texture updates,
+   DXT aliasing of rendered surfaces. Ask the user where it happens; then a frame dump there.
+3. Launcher / Prepare files must import /dev_flash/sys/external/flashMP3.pic next to
+   flashATRAC.pic. Without it FMOD init fails and the game stops before the tutorial question.
+   Affects every new install; only the test profile has the file.
+4. FIXED (1b25a7f, see below): a Sortie mission could not be picked with the keyboard (and W/A/S/D
+   did not move the AC in missions).
+5. Assembly view: the AC model was missing and the Intel iGPU driver crashed there (surfaces per
+   frame 74 -> 4 since). Recheck on the user's integrated GPU; the RTX 4050 runs are fine.
+6. Intermittent "RSX FIFO fetch from unmapped io offset": not seen since the DMA put ordering fix
+   (2026-12-10). Watch for it; reopen with the jump-to-self overwrite as the first suspect.
+7. DONE (a90f2ce..e20072d, 2026-12-11): the user's uncommitted changes were committed in four
+   groups (sound, OSK, tracing only with --trace-hle, the ACVD_CTRL test driver). The one-off
+   analysis scripts and patches from the repo root are in local/diag/root_scripts.
+
+## 2026-12-11: keyboard stick, black AC fixed; how to raise the frame rate
+### Mission map cursor and movement (1b25a7f)
+- W/A/S/D are both MOVE (left stick, [keyboard]) and the menu d-pad ([menu]); menu keys took
+  precedence, so the keyboard never deflected the left stick: the Sortie map cursor (left stick
+  only) did not move and W did not move the AC in missions (checked with a temporary ctl
+  keydown/keyup command, removed; local/diag/ctl_keydown_keyup.diff).
+- First try: stick and d-pad together -> menus moved two steps per press. Kept: keys bound to a
+  stick direction drive only the stick (menus accept it, one step per press); arrows stay d-pad.
+- Checked: World Menu one step per press, area list, cursor onto mission 01 "Dirty Worker",
+  briefing OK/Cancel, the mission starts, W moves the AC (954 m -> 841 m to the target).
+### Black AC (6bc523d)
+- Frame structure (frame dump, local/diag/frame_dump.patch): light pre-pass. Normals into the
+  G-buffer, ~120 light quads into 0xa30000 (the AC is lit there), then the material pass into the
+  fp16 target 0x1ee0000, where the AC turned black; fence and ground with the same pass were fine.
+- Shader probe (temporary: stripes of intermediate values in program 0x03b33f01;
+  local/diag/fp_probe_cube_log_frame_dump.patch): the output was large and negative; traced back
+  to h5 = cube / cube.alpha with the cube sample (tex8, lod ~5) all zero: 0/0 = NaN, and the
+  half-precision clamp turns NaN into -65504 on D3D.
+- The cube maps (128x128 fp16 0x9a and ARGB8 0x85, mips 5) are rendered by the game: every face
+  and level is a render target at the layout's address. texture_surface bound the first face's
+  2D surface as the cube; a 2D view in a cube slot reads zeros.
+- FIX: such cubes are assembled from the face surfaces (all 30 levels found for the ARGB8 cube;
+  the fp16 one has level 0 of each face, the rest generated) and re-copied when a face is
+  rendered again. Garage and arena show the AC with paint, metal and reflections.
+- The user once saw the AC drawn right in an earlier run: plausible when the face surface had
+  been trimmed and the texture read guest memory instead.
+### How to raise the frame rate (proposals, not done)
+Facts: arena ~8.7 fps, ~115-130 ms per frame, all SPU pipeline (4 SPURS kernels at 100% of a host
+thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms/frame; FIFO idle
+~93 ms/frame). The CPU is a Core 5 210H: 4 P-cores with HT (8 threads) + 4 E-cores.
+1. Thread placement (small, first): the four kernel threads may land on E-cores or share a P-core
+   with HT. Put them on separate P-cores (SetThreadSelectedCpuSets), no power throttling
+   (ThreadPowerThrottling off), other threads elsewhere. Measure per-thread core first (ETW or
+   GetCurrentProcessorNumber sampling). Expected: large if they sit on E-cores today.
+2. Kernel 0's lock-line spin (medium): it burns a P-core polling GETLLAR on 0x36f1a080. Detect a
+   getllar loop on an unchanged line and wait for a write to it (WaitOnAddress / short pause)
+   instead; frees a core for workers and the HT sibling.
+3. Profile-guided optimisation of the generated SPU code and the runtime (small-medium): clang
+   -fprofile-generate run in the arena, then -fprofile-use; branchy chunk code usually gains 5-15%.
+4. Liveness-based SPU codegen (large): spurecomp keeps every SPU register in memory (B' showed
+   moving the array does not help); emit per-instruction values and store only registers live at
+   exits. Chunk code is ~46% of SPU time; 15-30% of that could go.
+5. Smaller: write_channel / MFC command path (~8%), xf slow path (~6%, culling fnms with
+   0xffffffff runs it per triangle: a cheaper exponent-255 test).
+
+## 2026-12-11: mouse fire; Verdict Day controls (d493652)
+- The keyboard defaults were For Answer's layout (Mouse1 Square, Mouse2 Cross, Space L2, Shift R2,
+  Ctrl Triangle). In Verdict Day (Workshop > Settings > Controls, read from the game's screen):
+  L1 boost on/off, Cross jump / boost drive, Square high boost / boost charge, L3 glide boost,
+  R2 / L2 use right / left arm unit (scan mode: scan / spot), R1 shoulder unit, Circle recon unit,
+  R3 change mode (scan), Triangle bay shift / ultimate weapon, D-pad down purge arm unit, left
+  buzzer, right text chat. So a right click jumped and a left click high-boosted.
+- New defaults: clicks L2 / R2, E R1, C Triangle, Q L1, Space Cross, Shift Square, Ctrl and
+  middle click L3, F Circle, V R3. Files still at the For Answer defaults migrate (the test
+  profile did: "keyboard bindings were the earlier defaults"). PC SETTINGS names follow VD.
+- Even with R2 pressed, the arm units did not fire (ammo 420 / 90 unchanged, arena and mission
+  01). The game calls cellPadSetPortSetting(port, 0x6: PRESS_ON | SENSOR_ON) and reads the
+  triggers' pressure; the HLE ignored the call, so the data stayed 8 halfwords (digital only)
+  and L2 / R2 read 0. Honouring it: right arm 420 -> 415, left 90 -> 88, tracers visible. This
+  also affected a real controller.
+- Checked with temporary ctl commands mousedown/mouseup and keydown/keyup (removed;
+  local/diag/ctl_mouse_key_and_portsetting.diff).
+
+## 2026-12-11: game quits after a mission / the AC test (19670e2)
+- The user's runs 20261211-164541 (mission) and -152758 (AC test quit) and 20261210-195913 ended
+  in "[Dantelion2 Panic] MOFmodCallback.cpp(800)": FMOD alloc of sample data (type 0x400004)
+  failed in heap 4124 (allocSize 29432 / 96824, FreeSize ~480 KB, MaxFree 27904 / 16096), then
+  the game's intentional crash. Reproduced: Workshop > AC Test > Start, SELECT, Quit, OK.
+- Not the audio dropouts (my repro had none). Traced the game's FMOD memory callbacks
+  (alloc 0x015054c0, realloc 0x01505130, free 0x01504f80, called through function pointers):
+  frees run on MOMainThread (polls every 16.7 ms), loads on the scene thread. Entering the
+  sortie the frees happened to come first; leaving it, main_thread allocated the menu banks
+  within 9 ms, with the sortie's 4.6 MB still live (~10 MB live at the failure): heap full.
+- A 200 ms wait before the first allocation proved it (548 frees instead of 158, no panic). Kept
+  as src/runtime/fmod_memory.cpp: the first sample-data allocation after 2 s without any waits
+  for releases (200 ms, longer while frees continue, at most 1 s). AC test quit twice: fine.
+- Watch: a sample allocation in the middle of a mission after a quiet spell would also wait
+  200 ms (none seen in the traces: allocations come in bursts at scene loads).

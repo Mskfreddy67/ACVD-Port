@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
         }
       }
     }
+    if (std::string req; input_take_shot_request(&req)) gpu::request_shot(req);  // DIAG: ACVD_CTRL "shot <path>"
     if (!s_shot_taken && !c.shot_path.empty() && el >= 10.0) {
       s_shot_taken = true;
       std::vector<u8> rgba;

@@ -16,6 +16,8 @@ void input_taps_take(std::array<bool, 256>* keys, u32* mouse_buttons);
 void input_thread_started(const std::string& name);
 // "quit" was written to the --control file.
 bool input_quit_requested();
+// DIAG: a "shot <path>" line from the ACVD_CTRL control file (sys_io.cpp), taken once.
+bool input_take_shot_request(std::string* path);
 
 // Mouse, while the window has captured it (click into the window; F1 or focus loss releases it).
 // Movement is raw input: device counts, unaffected by the Windows pointer speed and acceleration.

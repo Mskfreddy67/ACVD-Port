@@ -68,6 +68,91 @@ u32 g_seen_release[kPorts] = {};    // sysdlg::released_count() at the previous 
 
 u8 axis(SHORT v) { return u8(std::clamp((int(v) + 32768) >> 8, 0, 255)); }
 
+// DIAG control file (env ACVD_CTRL=<path>): a test driver writes commands there, the runtime
+// takes the file (deletes it) every 100 ms. Lines:
+//   press <button>[+<button>...] [ms]   queue a press (default 150 ms; 150 ms released after)
+//   shot <path>                         save the last frame as PNG (main loop)
+//   quit                                stop the run
+// Buttons: cross circle square triangle start select up down left right l1 r1 l2 r2.
+namespace ctl {
+struct Step { u16 d1, d2; double dur; };
+std::mutex mu;
+std::vector<Step> queue;
+size_t head = 0;
+double step_end = 0, gap_end = 0, next_poll = 0;
+bool active = false;
+Step cur{};
+std::string shot_req;
+std::atomic<bool> quit{false};
+
+bool button(const std::string& n, u16* d1, u16* d2) {
+  static const struct { const char* n; u16 d1, d2; } k[] = {
+      {"cross", 0, CROSS}, {"circle", 0, CIRCLE}, {"square", 0, SQUARE}, {"triangle", 0, TRIANGLE},
+      {"start", START, 0}, {"select", SELECT, 0}, {"up", UP, 0},          {"down", DOWN, 0},
+      {"left", LEFT, 0},   {"right", RIGHT, 0},   {"l1", 0, L1},          {"r1", 0, R1},
+      {"l2", 0, L2},       {"r2", 0, R2}};
+  for (auto& e : k)
+    if (n == e.n) { *d1 |= e.d1; *d2 |= e.d2; return true; }
+  return false;
+}
+
+void poll(double now) {
+  static const char* path = std::getenv("ACVD_CTRL");
+  if (!path || now < next_poll) return;
+  next_poll = now + 0.1;
+  FILE* f = std::fopen(path, "rb");
+  if (!f) return;
+  std::string all;
+  char buf[512];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) all.append(buf, n);
+  std::fclose(f);
+  std::remove(path);
+  std::istringstream in(all);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream ls(line);
+    std::string cmd, arg;
+    ls >> cmd;
+    if (cmd == "press") {
+      std::string names;
+      double ms = 150;
+      ls >> names >> ms;
+      Step s{0, 0, ms / 1000.0};
+      size_t p = 0;
+      bool ok = true;
+      while (p <= names.size()) {
+        size_t q = names.find('+', p);
+        if (q == std::string::npos) q = names.size();
+        ok &= button(names.substr(p, q - p), &s.d1, &s.d2);
+        p = q + 1;
+      }
+      if (ok) queue.push_back(s);
+      LOG_I("ctl", "press %s %.0f ms%s", names.c_str(), ms, ok ? "" : " (unknown button, ignored)");
+    } else if (cmd == "shot") {
+      std::getline(ls >> std::ws, arg);
+      shot_req = arg;
+    } else if (cmd == "quit") {
+      quit = true;
+    }
+  }
+}
+
+// Applied to port 0 on every read.
+void apply(double now, u16* d1, u16* d2) {
+  std::lock_guard lk(mu);
+  poll(now);
+  if (active && now >= step_end) { active = false; gap_end = now + 0.15; }
+  if (!active && now >= gap_end && head < queue.size()) {
+    cur = queue[head++];
+    active = true;
+    step_end = now + cur.dur;
+    LOG_I("ctl", "pressing d1=0x%02x d2=0x%02x for %.0f ms", cur.d1, cur.d2, cur.dur * 1000);
+  }
+  if (active) { *d1 |= cur.d1; *d2 |= cur.d2; }
+}
+}  // namespace ctl
+
 PadState read_port(u32 port, bool deliver = false) {
   PadState s;
   XINPUT_STATE xs{};  // the controllers for this port, in XInput's layout (gamepads.h)
@@ -145,6 +230,7 @@ PadState read_port(u32 port, bool deliver = false) {
         s.d2 |= CROSS; // confirm secondary prompt
       }
     }
+    ctl::apply(cur_t, &s.d1, &s.d2);
   }
   auto pr = [](bool on, u8 cur) { return on ? std::max<u8>(cur, 255) : cur; };
   s.press[0] = pr(s.d1 & RIGHT, s.press[0]);
@@ -303,7 +389,16 @@ s32 cellPadGetInfo2(Ptr<PadInfo2> info) {
   info->system_info = sysdlg::active() ? 1 : 0;
   return CELL_OK;
 }
+// CELL_PAD_SETTING_PRESS_ON (2) / SENSOR_ON (4): the game asks for the pressure / motion data this
+// way as well as with cellPadSetPressMode; without it the triggers read as not pressed.
 s32 cellPadSetPortSetting(u32 port, u32 setting) {
+  std::lock_guard lk(g_mu);
+  if (!g_init) return PAD_ERR_UNINITIALIZED;
+  if (port >= g_max) return PAD_ERR_INVALID_PARAMETER;
+  g_press_mode[port] = (setting >> 1) & 1;
+  g_sensor_mode[port] = (setting >> 2) & 1;
+  g_have_last[port] = false;
+  LOG_I("pad", "cellPadSetPortSetting(%u, 0x%x)", port, setting);
   return CELL_OK;
 }
 s32 cellPadGetCapabilityInfo(u32 port, Ptr<be32> info) {
@@ -409,7 +504,14 @@ s32 cellMouseClearBuf(u32 port) { return MOUSE_ERR_NO_DEVICE; }
 
 }  // namespace
 
-bool input_quit_requested() { return false; }
+bool input_quit_requested() { return ctl::quit.load(); }
+bool input_take_shot_request(std::string* path) {
+  std::lock_guard lk(ctl::mu);
+  if (ctl::shot_req.empty()) return false;
+  *path = std::move(ctl::shot_req);
+  ctl::shot_req.clear();
+  return true;
+}
 void input_thread_started(const std::string&) {}
 
 static hle::Module s_module("sys_io", {
