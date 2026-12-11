@@ -639,7 +639,9 @@ sortie; measure_results.txt has every run).
   24M cases (6 ops x 4M: random, exponent 255 / NaN / Inf patterns, denormals, +-0, near
   overflow and underflow) under the SPU MXCSR (FTZ, DAZ, RZ). Slow path alone 118 -> 104 cycles
   per call: little to gain. Alternating measurement stopped after 2.5 pairs: base 6.59, 6.34,
-  6.74 (mean 6.56), C 7.04, 6.59 (mean 6.82, +4%): not conclusive. Reverted for now.
+  6.74 (mean 6.56), C 7.04, 6.59 (mean 6.82, +4%): not conclusive. Measured again with 3 fresh
+  alternating pairs (other programs closed): base 7.03 (7.20, 7.19, 6.69), C 7.02 (7.18, 6.93,
+  6.96). No gain: dropped (patch kept).
 
-Where to continue: finish C's measurement (third pair) or drop it; decide on A (+3.9% adjusted)
-and B' (registers in locals). Full rebuild of the generated SPU code takes ~9 min.
+Where to continue: C is settled (no gain). Open: decide on A (+3.9% adjusted) and B' (registers
+in locals). Full rebuild of the generated SPU code takes ~9 min.
