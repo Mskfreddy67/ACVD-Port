@@ -165,12 +165,17 @@ bool self_branch(const Thread& t, u32 pc) {
 // ---- interpreter ----
 // Executes from t.pc until control leaves straight-line flow (taken branch, call, indirect
 // branch, resumed stop) or `budget` instructions have run. Returns false if the thread stops.
+// Diagnostic counters written only by the SPU's own thread (others just read them): a plain
+// add, not a locked one, on every chunk run.
+inline void bump(std::atomic<uint64_t>& c, u64 n) {
+  c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+
 bool interpret_block(Thread& t, u32 budget) {
   v128* g = t.gpr;
   for (u32 n = 0; n < budget; ++n) {
     if (t.stop_request.load(std::memory_order_relaxed)) return false;
-    t.total_inst_count.fetch_add(1, std::memory_order_relaxed);
-    t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+    bump(t.total_inst_count, 1);
     const u32 pc = t.pc;
     const u32 w = __builtin_bswap32(*reinterpret_cast<const u32*>(t.ls + (pc & 0x3fffc)));
     const Op op = ::spu::decode(w);
@@ -277,6 +282,10 @@ void interpret(Thread& t) {
   _mm_setcsr(_mm_getcsr() | 0xE040);
   if (!t.dcache) t.dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
   const auto parking = [] { return true; };
+  // last_exec_time_us is for the watchdog dump only: a clock read (QueryPerformanceCounter) on
+  // every chunk run took ~7% of the SPU threads' time in a sortie (run 20261211); once every
+  // 1024 runs is still far below the watchdog's resolution.
+  u32 runs = 0;
   for (;;) {
     if (t.stop_request.load(std::memory_order_relaxed)) return;
     if (t.int_enabled) {
@@ -300,10 +309,10 @@ void interpret(Thread& t) {
       continue;
     }
     const spu_gen::Chunk* c = lookup(t, t.pc);
-    t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+    if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
     if (c) {
       ++t.compiled_runs;
-      t.total_inst_count.fetch_add(100, std::memory_order_relaxed);
+      bump(t.total_inst_count, 100);
       if (!c->fn(t)) return;
     } else {
       ++t.interp_blocks;
