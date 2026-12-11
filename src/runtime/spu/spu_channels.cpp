@@ -494,7 +494,10 @@ u32 read_channel(Thread& t, u32 ch) {
   t.last_ch_op = ch;
   t.last_ch_is_write = false;
   ++t.ch_reads;
-  if (ch < 32) t.ch_stat[ch].reads.fetch_add(1, std::memory_order_relaxed);
+  if (ch < 32) {  // written by this SPU's thread only: a plain add, not a locked one
+    auto& r = t.ch_stat[ch].reads;
+    r.store(r.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
   u32 v = read_channel_impl(t, ch);
   if (ch < 32) t.ch_stat[ch].last_val.store(v, std::memory_order_relaxed);
   if (t.traced && ch != SPU_RdDec && ch != MFC_RdTagStat && ch != MFC_RdAtomicStat && trace_on(t, ch == SPU_RdInMbox ? 4 : 2))
@@ -593,7 +596,8 @@ void write_channel(Thread& t, u32 ch, u32 v) {
   t.last_ch_is_write = true;
   ++t.ch_writes;
   if (ch < 32) {
-    t.ch_stat[ch].writes.fetch_add(1, std::memory_order_relaxed);
+    auto& w = t.ch_stat[ch].writes;  // written by this SPU's thread only: a plain add
+    w.store(w.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     t.ch_stat[ch].last_val.store(v, std::memory_order_relaxed);
   }
   if (t.traced && (ch == SPU_WrEventMask || ch == SPU_WrEventAck || ch == SPU_WrOutMbox || ch == SPU_WrOutIntrMbox ||
