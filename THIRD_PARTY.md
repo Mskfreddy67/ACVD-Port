@@ -2,9 +2,10 @@
 
 ## This repository's license
 
-The port's own code is under the MIT license (`LICENSE`). It includes code from the ACFA native
-port by the same author, under the same license. The license covers the source code in this
-repository only. It grants nothing for Armored Core 4 or any other game data, keys or system
+The port's own code is under the MIT license (`LICENSE`). Most of the runtime comes from the
+ARMORED CORE 4 / For Answer native ports by SulphurS16 and contributors, under the same license;
+the Verdict Day changes are under it too. The license covers the source code in this repository
+only. It grants nothing for ARMORED CORE: VERDICT DAY or any other game data, keys or system
 software, which users must supply themselves.
 
 ## In this repository
@@ -13,10 +14,10 @@ software, which users must supply themselves.
 | --- | --- | --- |
 | zlib 1.3.1 (Jean-loup Gailly, Mark Adler), `third_party/zlib`, unmodified | decompression of the game's containers | zlib license (`third_party/zlib/LICENSE`) |
 
-## Build tools (downloaded by the launcher, not included)
+## Build tools (downloaded by `tools\bootstrap.ps1`, not included)
 
-The launcher downloads these from their official release pages and checks each archive against
-the SHA-256 listed in `data/toolchain.txt`:
+`tools\bootstrap.ps1` downloads these from their official release pages and checks each archive
+against the SHA-256 listed in `data/toolchain.txt`:
 
 | Tool | Version | License |
 | --- | --- | --- |
@@ -26,20 +27,19 @@ the SHA-256 listed in `data/toolchain.txt`:
 
 ## In the programs built from this repository
 
-`AC4-Launcher.exe` (prebuilt on the release page) and the game executable built on your PC are
-linked statically. They contain parts of LLVM's libc++, libunwind and compiler-rt (Apache-2.0 WITH
+The game executable built on your PC (`acvd.exe`) is linked statically. It contains parts of LLVM's libc++, libunwind and compiler-rt (Apache-2.0 WITH
 LLVM-exception, `licenses/LLVM-LICENSE.txt`), the mingw-w64 runtime, among it gdtoa by David M. Gay
 (its copyright and license notices, which binary distributions must carry, are in
-`licenses/COPYING.MinGW-w64-runtime.txt` and at the end of the release zip's `README.txt`), and
-zlib (above).
+`licenses/COPYING.MinGW-w64-runtime.txt`; a binary distribution must carry them), and zlib
+(above). There is no release of this port yet.
 
 ## Used from Windows at run time (not redistributed)
 
 Direct3D 11, DXGI, the HLSL compiler (d3dcompiler_47), Direct2D, DirectWrite and the system fonts
-(Times New Roman, Bahnschrift or Segoe UI), XInput, WASAPI, WinHTTP, Windows CNG, the Universal
-C Runtime and the common controls.
+(Times New Roman, Bahnschrift or Segoe UI), XInput, WASAPI, Windows CNG and the Universal
+C Runtime.
 
 ## The game
 
-ARMORED CORE 4 is © FromSoftware, Inc. The port contains none of its data or code; each
-player provides their own copy, which is prepared and built on their PC.
+ARMORED CORE: VERDICT DAY is © FromSoftware, Inc. The port contains none of its data or code;
+each player provides their own copy, which is prepared and built on their PC.
