@@ -26,6 +26,8 @@ TexDesc decode_texture(const u32* regs, u32 unit);
 
 // Bytes needed by the texture in guest memory (all faces and levels), 0 if unsupported.
 u32 texture_size(const TexDesc& t);
+// Offset of every level in guest memory, face by face (6 faces for a cube map), as laid out there.
+std::vector<u32> texture_level_offsets(const TexDesc& t);
 
 struct TexData {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
