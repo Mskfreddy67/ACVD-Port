@@ -89,15 +89,6 @@ steps are in [`notes/plan.md`](notes/plan.md).
 .\acvd-recomp\diag.ps1 -Elf D:\ACVD_dec\EBOOT.elf
 ```
 
-## Inherited from the AC4 / For Answer ports
-
-These features are in the code but have not been checked with Verdict Day yet:
-
-- render scale and the frame rate setting;
-- the in-game PC SETTINGS screen and key bindings;
-- community mods: files in `Saved Games\ARMORED CORE VERDICT DAY\mods` replace the game's files;
-- `--regulation` files.
-
 ## Credits
 
 This port is built on the static recompilation runtime of the ARMORED CORE 4 and ARMORED CORE:
