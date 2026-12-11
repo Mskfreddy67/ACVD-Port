@@ -34,12 +34,14 @@ constexpr s32 RESULT_OK = 0, RESULT_CANCELED = 1, RESULT_ABORT = 2, RESULT_NO_IN
 constexpr u32 kStringSize = 512;  // CELL_OSKDIALOG_STRING_SIZE
 
 struct InputFieldInfo { be32 message, init_text, limit_length; };
+// CellOskDialogCallbackReturnParam is 12 bytes in the PS3 SDK (result, numCharsResultString,
+// pResultString). No trailing field: the guest's buffer ends there, anything past it is not ours.
 struct CallbackReturnParam {
   bes32 result;
   bes32 numCharsResultString;
   be32 pResultString;
-  bes32 reserved;
 };
+static_assert(sizeof(CallbackReturnParam) == 12, "guest layout");
 
 std::mutex g_mu;
 bool g_open = false, g_finished = false, g_aborted = false;
@@ -107,7 +109,7 @@ s32 cellOskDialogLoadAsync(ppu::Ctx& ctx, u32 container, u32 dialog_param, Ptr<I
   g_worker = std::thread([prompt8, initial, limit] {
     std::u16string text;
     bool ok = false;
-    if (cfg().auto_confirm && !cfg().auto_name.empty()) {
+    if (!cfg().auto_name.empty()) {  // --auto-name: scripted runs (with or without --auto-confirm)
       for (char c : cfg().auto_name) text.push_back(char16_t(static_cast<unsigned char>(c)));
       ok = true;
     } else {
@@ -143,17 +145,18 @@ s32 cellOskDialogUnloadAsync(Ptr<CallbackReturnParam> out) {
   join_worker();
   std::lock_guard lk(g_mu);
   out->result = g_result;
-  out->reserved = 0;
+  u32 n = 0;
   if (out->pResultString && (g_result == RESULT_OK || g_result == RESULT_NO_INPUT_TEXT)) {
     u32 cap = u32(s32(out->numCharsResultString));
-    u32 n = 0;
     for (; n < g_text.size() && n + 1 < cap && n < kStringSize - 1; ++n) ppu::w16(out->pResultString + 2 * n, u16(g_text[n]));
     if (cap) ppu::w16(out->pResultString + 2 * n, 0);
-    out->numCharsResultString = s32(n);
+    // Note: Do not overwrite out->numCharsResultString; in PS3 SDK / RPCS3 it remains the buffer capacity.
   }
   g_open = false;
   rt::g_osk_unloaded.store(true, std::memory_order_release);
-  LOG_I("osk", "cellOskDialogUnloadAsync: result %d, numChars %d (CROSS trigger armed for HLE diagnostics)", g_result, s32(out->numCharsResultString));
+  rt::g_cross_after_osk_time_us.store(lv2::system_time_us(), std::memory_order_release);
+  LOG_I("osk", "cellOskDialogUnloadAsync: result %d, cap %d, wrote %u chars (CROSS trigger armed for HLE diagnostics)",
+        g_result, s32(out->numCharsResultString), n);
   sysutil::post_event(EV_UNLOADED, 0);
   return CELL_OK;
 }
