@@ -589,3 +589,24 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   (noise; machine busier). Reverted: no gain. Worth re-applying once the SPUs produce faster.
 - So the frame is bound by how fast SPU1-3 run the command-block jobs (~200 us per item), plus
   ~220 ms/s where the PPU has not put anything (who and why is still open).
+
+### SPU job code cost and the frame timeline (2026-12-11)
+
+- Build: generated SPU code is -O2 -march=haswell (AVX2, FMA); ops are SSE/AVX intrinsics on
+  v128 (vector, not scalar loops), except a few (MPYA etc.) written as 4-lane loops.
+- SPU samples in sortie (60 gdb rounds, 251 SPU samples): ~46% inside chunk code, spread thin
+  over many chunks (no single hot spot; chunks are 20-50 KB of x86 each). Outside the chunks:
+  ~9% the dispatcher's own bookkeeping (interpret() calls system_time_us() -> QPC and a locked
+  total_inst_count add on every chunk dispatch, only for the watchdog), ~6% lookup /
+  unchanged_since (job code changes every job), ~6% float fix-up slow path (xf_slow/xf_dec/
+  xf_enc: an input or result lane with exponent 255, scalar double per lane), ~8% write_channel
+  (locked ch_stat add, ch mutexes), the rest waits on channels.
+- Codegen: GPRs live in t.gpr (g = t.gpr). An LS store (vpshufb + store + code_lines bit test)
+  may alias them for the compiler, so GPRs are reloaded from memory after every STQ* and every
+  write to g[] is a store. ~10 x86 instructions per STQD.
+- Frame timeline (patch local/diag/frame_timeline.patch, ACVD_FRAMELOG=<s>): per frame (~130 ms)
+  DrawThread waits ~125-135 ms in sys_event_queue_receive for an event sent by SPU 0x2000000
+  (kernel 0, sys_spu_thread_send_event); within ~1 ms main_thread flips. The PPU works ~5-10 ms
+  per frame. The FIFO PUT is written by SPURS kernel 0 itself (DMA put of 4 bytes to 0x40100040,
+  job pc 03a7c / 0323c / 0429c), ~700 times in 1.5 s. So the "empty FIFO" time (~220 ms/s) is
+  also the SPU pipeline: nothing waits on the PPU. The frame is the SPU pipeline end to end.
