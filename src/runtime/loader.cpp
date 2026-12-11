@@ -60,7 +60,7 @@ void bind_imports(u32 begin, u32 end, size_t* total, size_t* unimpl, size_t* unk
       u32 fnid = ppu::r32(nids + 4 * k);
       u32 opd = 0;
       if (find_lle_export(mod, fnid, &opd)) {
-        if (trace && mod != "cellSpurs") {  // SPURS calls are too frequent to trace usefully
+        if ((trace || mod == "cellSail") && mod != "cellSpurs") {  // cellSail is always traced: Setup/Finish depends on cellSailPlayerStop's result  // SPURS calls are too frequent to trace usefully
           HleImport imp;
           imp.module = mod;
           imp.fnid = fnid;
