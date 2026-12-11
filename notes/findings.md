@@ -554,3 +554,22 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   while the others finish their work. That is the likely serial point of the frame.
 - Next: log the EA that loop polls (ch17/ch18 for cmd 0xd0 at pc 0x131d4) and who writes that
   line (PPU, another SPU job, or the RSX through a semaphore release), and how late it comes.
+
+### The line the SPU job spins on: a 43-job fork/join (2026-12-11)
+
+- Polled lines counted per (pc, line) (patch: local/diag/spu_llpoll_watch.patch; with
+  ACVD_WATCH_LINE=<hex> it also records every PUTLLC and every GETLLAR that sees a change).
+  Line 0x36f1a080 (same address every run) is read ~900k times/s from pc 13278, 131d4, 13b64.
+- Layout seen: +0x00 u32 completed count; +0x10/+0x12 u16 issued counts; +0x16 byte lock/busy
+  flag; +0x08/+0x20 pointer 0x36f15480 (a second line polled by the kernels), +0x18 0x36f1a180.
+- Protocol: SPU0 (kernel 0) resets the counts, raises the issued count 0 -> 0x2b (43 items, one
+  every ~30 us, 1-2 ms for all), and then sets/clears the byte at +0x16 in a tight loop (~1 us per
+  round) until the completed count reaches 43. SPU1-3 take the items and raise the completed
+  count (~14 each per batch, ~200 us of work per item). SPU0 never runs an item itself.
+- Batches run back to back: ~3 ms each (one stall of 16 ms in 1.26 s), ~256 batches/s, not tied to
+  the frame. Nobody outside the SPUs (PPU, RSX) writes the line: the release is the last worker
+  finishing. Nothing on our side is late; the wait is worker job time plus SPU0 spinning.
+- With 5 SPUs the frame rate did not change, so this chain alone is not what bounds the frame, or
+  the fifth SPU was not added to it. Next candidates: what these 43-item batches are (the second
+  line 0x36f15480 and the job code they run), and whether the RSX FIFO's ~115 ms idle per frame
+  waits for command blocks those batches produce.
