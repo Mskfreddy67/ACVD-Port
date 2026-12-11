@@ -643,5 +643,43 @@ sortie; measure_results.txt has every run).
   alternating pairs (other programs closed): base 7.03 (7.20, 7.19, 6.69), C 7.02 (7.18, 6.93,
   6.96). No gain: dropped (patch kept).
 
-Where to continue: C is settled (no gain). Open: decide on A (+3.9% adjusted) and B' (registers
-in locals). Full rebuild of the generated SPU code takes ~9 min.
+### A re-applied, B' measured (2026-12-11)
+- A is committed (8cf9805) at the user's request: small but real, and the clock read / locked
+  adds were diagnostics only. It is the new baseline.
+- B' (branch perf/spu-gpr-locals, commit aaa5180; local/diag/Bprime_gpr_locals.patch): spurecomp
+  emits `ppu::v128 g[128]` local to the chunk, copies in every register named by any field of
+  the chunk's instructions, writes back the rt / rrr_t ones at a single exit label (SPU_EXIT is
+  now a goto). The regenerated code with the old spurecomp is byte-identical to local/gen/spu,
+  so the generator is the only source. Checked before measuring: World Menu map, Workshop and the
+  test arena load and draw, no fatal, no SPU stop; audio 0 underruns (late/missed periods only
+  during loading, as in base runs).
+- Codegen (hot chunk eb47f3c968db2768): instructions 10863 -> 10641, but memory operands
+  4284 -> 6126; operands on rsp/rbp 1826 -> 5149. The array does not become registers: a chunk
+  has far more live values than 16 ymm registers, so clang keeps the copy on the stack and adds
+  the entry/exit copies (2957 copy-ins in one unit of 47 chunks).
+- Test arena (Workshop > AC Test > Start Test), 3 alternating pairs, other programs 2.7-4.6% CPU:
+  A 8.74 (8.89, 8.46, 8.86), B' 8.58 (8.28, 8.80, 8.68) = -1.8%. Criterion was >= +8%: dropped.
+  The branch is kept as a record, not merged; local/gen/spu is back to the main-line generator.
+- Lesson: per-register memory traffic is not fixed by moving the array. It needs per-instruction
+  values with liveness in spurecomp (emit SSA temporaries, store only what is live at an exit),
+  which is a generator rewrite, not a tweak.
+
+## Remaining problems, by priority (2026-12-11)
+1. Combat speed: test arena ~8.7 fps (target 30). The frame is the SPU pipeline end to end (four
+   SPURS kernels at 100% of a core each; kernel 0 hands out work and writes the RSX put; the PPU
+   idles ~120 ms per frame). Tried and dropped: chunk chaining, restrict, registers in locals,
+   AVX2 float slow path. What is left needs bigger work: liveness-based SPU codegen (see above),
+   or cheaper waiting in kernel 0's lock-line spin. Highest priority: the game is not playable.
+2. The player's AC is a black silhouette in the garage and in combat (lighting / material, not
+   culling). Most visible rendering bug left.
+3. Launcher / Prepare files must import /dev_flash/sys/external/flashMP3.pic next to
+   flashATRAC.pic. Without it FMOD init fails and the game stops before the tutorial question.
+   Affects every new install; only the test profile has the file.
+4. Sortie mission selection: not rechecked since the World Menu map started drawing (the
+   2026-12-09 report was with no map). Check that a mission can be picked and started.
+5. Assembly view: the AC model was missing and the Intel iGPU driver crashed there (surfaces per
+   frame 74 -> 4 since). Recheck on the user's integrated GPU; the RTX 4050 runs are fine.
+6. Intermittent "RSX FIFO fetch from unmapped io offset": not seen since the DMA put ordering fix
+   (2026-12-10). Watch for it; reopen with the jump-to-self overwrite as the first suspect.
+7. Cleanup: diagnostic logging (gtrace, t_in_gate) in ppu_runtime.cpp. That file has the user's
+   uncommitted changes, so remove it together with them, not separately.
