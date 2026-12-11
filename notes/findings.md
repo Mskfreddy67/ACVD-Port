@@ -689,8 +689,9 @@ sortie; measure_results.txt has every run).
    frame 74 -> 4 since). Recheck on the user's integrated GPU; the RTX 4050 runs are fine.
 6. Intermittent "RSX FIFO fetch from unmapped io offset": not seen since the DMA put ordering fix
    (2026-12-10). Watch for it; reopen with the jump-to-self overwrite as the first suspect.
-7. Cleanup: diagnostic logging (gtrace, t_in_gate) in ppu_runtime.cpp. That file has the user's
-   uncommitted changes, so remove it together with them, not separately.
+7. DONE (a90f2ce..e20072d, 2026-12-11): the user's uncommitted changes were committed in four
+   groups (sound, OSK, tracing only with --trace-hle, the ACVD_CTRL test driver). The one-off
+   analysis scripts and patches from the repo root are in local/diag/root_scripts.
 
 ## 2026-12-11: keyboard stick, black AC fixed; how to raise the frame rate
 ### Mission map cursor and movement (1b25a7f)
