@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <atomic>
 #include <cctype>
 #include <map>
 #include <memory>
@@ -157,6 +158,18 @@ s32 win_err(DWORD e) {
   }
 }
 
+// dev_flash/sys/external/flashMP3.pic is FMOD's SPU MP3 decoder (most of the game's sound banks
+// are MP3). FMOD loads it while the sound system starts and gives up on all sound without it; the
+// game's resource loads that wait on the sound thread then never finish (FINISH on the Setup
+// screen hangs). It comes from PS3 system software like flashATRAC.pic: said once, loudly.
+void warn_missing_mp3_codec() {
+  static std::atomic<bool> said{false};
+  if (said.exchange(true)) return;
+  LOG_E("vfs", "dev_flash/sys/external/flashMP3.pic is missing: the game's sound system (FMOD) cannot "
+               "start, and loads that wait for it hang (Setup: FINISH). Copy it from RPCS3's "
+               "dev_flash\\sys\\external (after installing PS3UPDAT.PUP) into the port's dev_flash\\sys\\external.");
+}
+
 }  // namespace
 
 void init(const std::string& disc, const std::string& hdd0, const std::string& hdd1, const std::string& flash,
@@ -247,6 +260,11 @@ static bool resolve_use(const std::string& gp, Resolved& out, ModUse use) {
       if (g_overlaid.insert(o.string()).second) LOG_W("vfs", "TEST OVERLAY: %s read from %s", gp.c_str(), o.string().c_str());
     }
   }
+  if (best->prefix == "/dev_flash" && parts.size() == 4 && _stricmp(parts[1].c_str(), "sys") == 0 &&
+      _stricmp(parts[2].c_str(), "external") == 0 && _stricmp(parts[3].c_str(), "flashMP3.pic") == 0) {
+    std::error_code ec;
+    if (!fs::exists(out.host, ec)) warn_missing_mp3_codec();
+  }
   if (use == ModUse::Read && best->prefix == "/dev_hdd0") {
     std::error_code ec;
     if (!fs::exists(out.host, ec)) {
@@ -260,6 +278,19 @@ static bool resolve_use(const std::string& gp, Resolved& out, ModUse use) {
         if (fs::exists(disc_equiv, ec)) {
           out.host = disc_equiv;
           out.writable = false;
+        }
+      }
+    }
+  }
+  if (use == ModUse::Read && !out.writable) {
+    std::error_code ec;
+    if (!fs::exists(out.host, ec)) {
+      std::string fn = out.host.filename().string();
+      if (fn.size() > 7 && fn.ends_with("_bg.pam")) {
+        fs::path alt = out.host.parent_path() / (fn.substr(0, fn.size() - 7) + ".pam");
+        if (fs::exists(alt, ec)) {
+          out.host = alt;
+          LOG_I("vfs", "pam alias: %s -> %s", fn.c_str(), alt.filename().string().c_str());
         }
       }
     }

@@ -39,7 +39,8 @@ const Known* module(const std::string& name);
 std::string module_other_version(const std::string& name, const std::string& sha256);
 
 // dev_flash/sys/external/flashATRAC.pic: not encrypted, the same in every version; the ATRAC3plus
-// decoder reads it at run time (the only dev_flash file the game opens).
+// decoder reads it at run time. ACVD's FMOD also opens dev_flash/sys/external/flashMP3.pic (its
+// SPU MP3 decoder; most sound banks are MP3) and runs without sound when it is missing (vfs.cpp).
 extern const Known kFlashAtrac;
 
 }  // namespace ac4::inputs
