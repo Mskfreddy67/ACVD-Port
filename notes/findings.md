@@ -771,3 +771,19 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   for releases (200 ms, longer while frees continue, at most 1 s). AC test quit twice: fine.
 - Watch: a sample allocation in the middle of a mission after a quiet spell would also wait
   200 ms (none seen in the traces: allocations come in bursts at scene loads).
+
+## 2026-12-11: objects vanishing in combat (roadmap step 1)
+- After every pixel count report (GET_REPORT type 1, ~130 per frame in the arena) the game
+  releases label 0x520 through NV406E_SEMAPHORE_RELEASE, 3 methods later, with a growing fence
+  value; its PPU code polls the label and reads the report. zpass_report wrote the count only at
+  the frame end, so the game read the previous count for that address (0 for a new one) and
+  culled visible objects for a frame. OveredV (ACV) found the same (patches 0042/0045).
+- Fix (renderer.cpp "Pixel counts", submit.cpp set_idle_poll, rsx_methods.cpp): a label
+  released right after a report, with no draw between, is learned ("label at 0x40300520 is
+  released after pixel count reports" in the log); its releases are held until the counts of
+  every earlier report are in guest memory. The submission thread polls the queries in report
+  order after each chunk and about every 1 ms while idle; semaphore_acquire flushes the recorder
+  before it waits; a label held 200 ms is released without the counts (a warning, once).
+  Only learned labels are held: holding every label stalled ACV's combat for ~150 ms.
+- The user confirmed: objects no longer vanish. Sound (no underruns, mission audio at -7.6 dBFS
+  peak), the menus and the sortie load are fine. FPS within the noise: notes/perf-roadmap.md.

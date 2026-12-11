@@ -89,5 +89,9 @@ void set_kick_batch(u32 draws);
 void submit_stats(double* busy_ms, u64* cpu_cycles);
 // Recorded-call memory (chunks allocated, their capacity, chunks waiting) for the perf lines.
 std::string submit_memory();
+// Work the submission thread does between chunks: while `wanted()` is true it runs `fn` after
+// each chunk and about every millisecond while idle (both run on the submission thread; set
+// before the first frame). Used for pixel count results the game waits for (renderer.cpp).
+void set_idle_poll(bool (*wanted)(), void (*fn)(ID3D11DeviceContext*));
 
 }  // namespace rt::gpu

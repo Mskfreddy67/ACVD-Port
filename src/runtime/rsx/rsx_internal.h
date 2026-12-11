@@ -78,5 +78,10 @@ void renderer_flush();                          // finish pending GPU work befor
 // Value for GET_REPORT of `type` written to guest address `ea` (pixel counts arrive later, see
 // renderer.cpp "Pixel counts").
 u32 renderer_report_value(u32 type, u32 ea);
+// A label release right after a pixel count report is held until the counts are written (the
+// renderer then writes it): true if `value` for `ea` was taken.
+bool renderer_hold_label(u32 ea, u32 value);
+// The RSX is about to wait for the label at `ea`: held labels must not wait for a flush.
+void renderer_before_label_wait(u32 ea);
 
 }  // namespace rt::rsx

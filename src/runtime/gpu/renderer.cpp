@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -93,6 +94,7 @@ void warn_once(const std::string& key, const std::string& msg) {
 
 bool g_have_device = false;
 u64 g_frame = 0;
+bool g_zp_just_reported = false;  // FIFO thread: a pixel count report and no draw since ("Pixel counts")
 
 // Work counters, logged as per-frame averages every 300 frames (perf).
 struct RenderStats {
@@ -2503,6 +2505,7 @@ void flush_draw() {
   if (gpu::timing::per_draw()) gpu::timing::mark(g_rt_label + " between draws");
   gpu::rec().kick();
   ++g_rs.draws;
+  g_zp_just_reported = false;
   ++g_write_serial;
   for (u32 i = 0; i < t.count; ++i) {
     t.color[i]->written = t.color[i]->written_plain = g_write_serial;
@@ -2623,8 +2626,47 @@ std::unordered_map<u32, u32> g_zp_last;  // report address -> last count written
 struct ZpReport {
   u32 ea;
   std::vector<ZpSpan> qs;
+  u64 seq;
 };
 std::vector<ZpReport> g_zp_pending;  // submission thread (recorded calls) only
+
+// Labels released after pixel count reports. The game reports a count and at once releases a
+// label (Verdict Day: 0x520 through NV406E_SEMAPHORE_RELEASE, a growing fence value); its PPU code
+// polls the label and then reads the report. The count reaches guest memory only once the GPU has
+// it, so a release that follows a report is held back until the counts of every report before it
+// are written: otherwise the game read the previous count for that address, or 0 for a new one,
+// and culled visible objects for a frame (objects vanishing every few frames in the arena;
+// OveredV, the ACV port, found the same: patches 0042/0045). Only labels released right after a
+// report (no draw between) are held: holding every label stalled ACV's combat.
+std::atomic<u64> g_zp_issued{0};  // reports issued (FIFO thread writes)
+std::atomic<u64> g_zp_done{0};    // reports whose count is in guest memory, in order (submission thread writes)
+std::vector<u32> g_zp_labels;     // FIFO thread: label addresses released right after a report
+struct HeldLabel {
+  u32 ea, value;
+  u64 seq;  // the reports that must be written first
+  u64 t_us;
+};
+std::mutex g_zl_mu;
+std::deque<HeldLabel> g_zl;           // under g_zl_mu, in release order
+std::atomic<bool> g_zl_any{false};
+constexpr u64 kHoldMaxUs = 200000;    // a label is never held longer (the counts then stay late)
+
+// Any thread: releases the held labels whose reports are written, in order.
+void release_held_labels() {
+  std::lock_guard lk(g_zl_mu);
+  u64 done = g_zp_done.load(std::memory_order_acquire), now = lv2::system_time_us();
+  while (!g_zl.empty()) {
+    const HeldLabel& h = g_zl.front();
+    if (h.seq > done) {
+      if (now - h.t_us < kHoldMaxUs) break;
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true)) LOG_W("gpu", "pixel counting: a label waited 200 ms for pixel counts; released without them");
+    }
+    ppu::w32(h.ea, h.value);
+    g_zl.pop_front();
+  }
+  g_zl_any.store(!g_zl.empty(), std::memory_order_release);
+}
 
 void zpass_begin() {
   D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
@@ -2654,23 +2696,25 @@ void zpass_clear() {
   g_zp_closed.clear();
   if (counting) zpass_begin();  // counting stays enabled across the clear
 }
-// Submission thread: writes the counts of the reports whose queries have finished.
-void zpass_poll(ID3D11DeviceContext* c) {
+// Submission thread: writes the counts of the reports whose queries have finished, in report
+// order, then the labels held for them. `flush`: the first unfinished query flushes the context
+// (polls while the game waits for a held label).
+void zpass_poll_impl(ID3D11DeviceContext* c, bool flush) {
   for (auto it = g_zp_pending.begin(); it != g_zp_pending.end();) {
     double total = 0;
     bool done = true;
     for (const ZpSpan& z : it->qs) {
       UINT64 n = 0;
-      if (c->GetData(z.q, &n, sizeof n, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+      HRESULT hr = c->GetData(z.q, &n, sizeof n, flush ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      flush = false;
+      if (hr == S_FALSE) {
         done = false;
         break;
       }
+      if (hr != S_OK) n = 0;  // device lost: no count, but the report is not waited for forever
       total += double(n) / z.area;
     }
-    if (!done) {
-      ++it;
-      continue;
-    }
+    if (!done) break;
     u32 v = u32(std::min(std::round(total), 4294967295.0));
     static int logged = 0;
     if (logged < 6) {
@@ -2683,9 +2727,14 @@ void zpass_poll(ID3D11DeviceContext* c) {
       g_zp_last[it->ea] = v;
     }
     for (const ZpSpan& z : it->qs) z.q->Release();
+    g_zp_done.store(it->seq, std::memory_order_release);
     it = g_zp_pending.erase(it);
   }
+  if (g_zl_any.load(std::memory_order_acquire)) release_held_labels();
 }
+void zpass_poll(ID3D11DeviceContext* c) { zpass_poll_impl(c, false); }
+bool zpass_poll_wanted() { return !g_zp_pending.empty() || g_zl_any.load(std::memory_order_relaxed); }
+void zpass_poll_flush(ID3D11DeviceContext* c) { zpass_poll_impl(c, true); }
 u32 zpass_report(u32 ea) {
   if (fr_on()) LOG_I("frame", "pixel count report to 0x%08x", ea);
   if (!g_have_device || !g_zp_on) return 0;
@@ -2696,7 +2745,9 @@ u32 zpass_report(u32 ea) {
   }
   std::vector<ZpSpan> qs = g_zp_closed;
   for (const ZpSpan& z : qs) z.q->AddRef();  // the resolver's references
-  gpu::rec().call([qs, ea](ID3D11DeviceContext*) { g_zp_pending.push_back({ea, qs}); });
+  u64 seq = g_zp_issued.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_zp_just_reported = true;
+  gpu::rec().call([qs, ea, seq](ID3D11DeviceContext*) { g_zp_pending.push_back({ea, qs, seq}); });
   std::lock_guard lk(g_zp_mu);
   auto it = g_zp_last.find(ea);
   return it == g_zp_last.end() ? 0 : it->second;
@@ -2716,6 +2767,7 @@ void renderer_thread_init() {
     return;
   }
   gpu::submit_init(cfg().gpu_submit_thread);
+  gpu::set_idle_poll(zpass_poll_wanted, zpass_poll_flush);
   gpu::g_texture_bc = cfg().texture_bc;
   auto* dev = device().dev;
   ID3DBlob* vs = gpu::compile_hlsl(kClearHlsl, "vs_main", "vs_5_0");
@@ -3224,6 +3276,29 @@ void renderer_memory_written(u32 ea, u32 size) {
   for (u32 p = ea >> 12, e = u32(std::min<u64>((u64(ea) + size + 0xfff) >> 12, 1u << 20)); p < e; ++p) g_page_serial[p] = g_mem_serial;
 }
 void renderer_flush() {}
+
+bool renderer_hold_label(u32 ea, u32 value) {
+  if (!g_have_device || !g_zp_on || !gpu::rec().async()) return false;
+  if (g_zp_just_reported) {
+    g_zp_just_reported = false;
+    if (std::find(g_zp_labels.begin(), g_zp_labels.end(), ea) == g_zp_labels.end()) {
+      g_zp_labels.push_back(ea);
+      LOG_I("gpu", "pixel counting: label at 0x%08x is released after pixel count reports; held until the counts are written", ea);
+    }
+  }
+  if (std::find(g_zp_labels.begin(), g_zp_labels.end(), ea) == g_zp_labels.end()) return false;
+  u64 seq = g_zp_issued.load(std::memory_order_relaxed);
+  {
+    std::lock_guard lk(g_zl_mu);
+    if (g_zl.empty() && seq <= g_zp_done.load(std::memory_order_acquire)) return false;
+    g_zl.push_back({ea, value, seq, lv2::system_time_us()});
+    g_zl_any.store(true, std::memory_order_release);
+  }
+  return true;
+}
+void renderer_before_label_wait(u32 ea) {
+  if (g_zl_any.load(std::memory_order_acquire)) gpu::rec().flush();
+}
 
 // Reports (rsx_facts §8): zcull statistics (types 2-4) are not modelled; as RPCS3 they read -1
 // while zcull and its statistics are enabled, else 0 (AC4 requests type 2). Pixel counts (type

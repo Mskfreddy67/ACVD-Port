@@ -40,6 +40,7 @@ void semaphore_acquire(u32 ea, u32 value) {
   struct Clear {
     ~Clear() { g_acquire_ea = 0; }
   } clear;
+  if (ppu::r32(ea) != value) renderer_before_label_wait(ea);
   while (ppu::r32(ea) != value) {
     if (++spins < 256) _mm_pause();
     else lv2::sleep_us(spins < 10000 ? 10 : 100);
@@ -256,12 +257,12 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
       return;
     case m::SEMAPHORE_RELEASE:
       if (sem_offset_406e >= 0x1000) fifo_desync("semaphore offset outside the label area", sem_offset_406e);
-      ppu::w32(kLabelAddr + sem_offset_406e, arg);
+      if (!renderer_hold_label(kLabelAddr + sem_offset_406e, arg)) ppu::w32(kLabelAddr + sem_offset_406e, arg);
       return;
     case m::BACK_END_WRITE_SEMAPHORE_RELEASE: {
       renderer_flush();
       u32 v = (arg & 0xff00ff00) | ((arg & 0xff) << 16) | ((arg >> 16) & 0xff);
-      ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v);
+      if (!renderer_hold_label(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v)) ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v);
       return;
     }
     case m::TEXTURE_READ_SEMAPHORE_RELEASE:

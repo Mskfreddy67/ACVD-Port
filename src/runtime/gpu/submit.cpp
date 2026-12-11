@@ -330,6 +330,9 @@ void execute(Chunk& c, ID3D11DeviceContext* x) {
   }
 }
 
+bool (*g_poll_wanted)() = nullptr;
+void (*g_poll_fn)(ID3D11DeviceContext*) = nullptr;
+
 void submit_thread() {
   SetThreadDescription(GetCurrentThread(), L"rsx-submit");
   g_thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
@@ -340,7 +343,16 @@ void submit_thread() {
     {
       std::unique_lock lk(g_mu);
       g_idle = true;
-      g_cv_work.wait(lk, [] { return !g_queue.empty(); });
+      while (g_queue.empty()) {
+        if (g_poll_wanted && g_poll_wanted()) {
+          lk.unlock();
+          g_poll_fn(ctx());
+          lk.lock();
+          if (g_queue.empty()) g_cv_work.wait_for(lk, std::chrono::milliseconds(1));
+        } else {
+          g_cv_work.wait(lk, [] { return !g_queue.empty(); });
+        }
+      }
       c = std::move(g_queue.front());
       g_queue.pop_front();
       g_queued_bytes -= c->size;
@@ -352,6 +364,7 @@ void submit_thread() {
     execute(*c, ctx());
     QueryPerformanceCounter(&t1);
     g_busy_ticks.fetch_add(u64(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    if (g_poll_wanted && g_poll_wanted()) g_poll_fn(ctx());
     u32 frames = c->frames;
     c->clear();
     {
@@ -651,6 +664,11 @@ void Recorder::finish() {
   flush();
   std::unique_lock lk(g_mu);
   g_cv_done.wait(lk, [] { return g_chunks_done.load(std::memory_order_acquire) == g_chunks_sent; });
+}
+
+void set_idle_poll(bool (*wanted)(), void (*fn)(ID3D11DeviceContext*)) {
+  g_poll_fn = fn;
+  g_poll_wanted = wanted;
 }
 
 void submit_init(bool async) {

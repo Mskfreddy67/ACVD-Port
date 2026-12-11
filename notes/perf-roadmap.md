@@ -42,7 +42,7 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 
 | # | Step | State | FPS before | FPS after | Change | Commit / patch | Conclusion |
 |---|------|-------|-----------:|----------:|-------:|----------------|------------|
-| 1 | ZPASS, label 0x520 deferred | not started | | | | | |
+| 1 | ZPASS, label 0x520 deferred | done | 6.94 | 7.29 | within noise | step 1 commit; local/diag/step1_zpass_hold_label.patch | Objects no longer vanish (user checked). Same-load pairs +0.4%, +2.4%. Kept: a bug fix, criterion "FPS not down more than ~3-5%" |
 | 2 | SPU0 read-only wait | not started | | | | | |
 | 3 | Measure the job cost | not started | | | | | |
 | 4 | SIMD SPU float fast path | not started | | | | | |
@@ -51,3 +51,21 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 | 7 | Native JobQueue runner | not started | | | | | |
 
 Baseline: arena ~8.7 fps (2026-12-11, before step 1).
+
+Step 1 is a bug fix, not an optimization: the user's criterion for it was "commit if FPS is not
+down by more than ~3-5% against the base", not the >=5% gain.
+
+Step 1 measurements (2026-12-11, measure_ab.ps1, fps over 40 s from 75 s into the sortie). Other
+programs used 6-34% CPU (the rule says under 5%), so single runs vary by ~+-20%:
+- The first variant flushed the recorder after every held label: base 7.63 / 7.71 / 7.88, change
+  6.99 / 6.78 / 7.70 (-8%, but the change's runs had ~9% more background load). Dropped for the
+  second variant: the submission thread polls the reports anyway.
+- The kept variant (no flush per label): base 7.55 / 5.78 / 6.70 / 6.26 / 8.43 (mean 6.94),
+  change 7.58 / 2.59 / 6.86 / 6.93 / 8.74 / 6.34 (mean 7.29 without 2.59). The 2.59 run slowed
+  everything on the FIFO thread ~1.5x (draw calls 8.1 ms instead of 1.2, textures 6.8 instead of
+  4.1), not the label waits; a base run hung at 32 s in the menus and was not counted.
+  Pairs with the same background load: 7.55 -> 7.58 (+0.4%), 6.70 -> 6.86 (+2.4%).
+- Labels are held 7-8 ms on average (max ~18 ms), ~950 per second in the arena; none reached the
+  200 ms limit in those runs (one did in the first test run, during the arena's loading).
+- The measure script once copied the build while the previous game still held acvd.exe, so a
+  whole round ran the base build twice; it now waits and checks the copy's hash.
