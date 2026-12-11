@@ -15,6 +15,7 @@
 #include "common/file.h"
 #include "runtime/config.h"
 #include "runtime/gpu/display.h"
+#include "runtime/gpu/png.h"
 #include "runtime/log.h"
 #include "runtime/ui/overlay.h"
 
@@ -29,6 +30,8 @@ ID3D11PixelShader* g_blit_ps = nullptr;
 ID3D11SamplerState* g_linear = nullptr;
 ID3D11Texture2D* g_last = nullptr;  // copy of the last presented frame (for captures)
 u32 g_last_w = 0, g_last_h = 0;
+std::mutex g_shot_mu;  // DIAG: pending ACVD_CTRL shot (request_shot), taken by present_texture
+std::string g_shot_path;
 ID3D11Texture2D* g_ui_copy = nullptr;  // the composed back buffer while PC SETTINGS is open (captures)
 u32 g_ui_w = 0, g_ui_h = 0;
 // Exclusive fullscreen: requested by any thread, carried out on the presenting thread.
@@ -393,6 +396,21 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
   }
   draw_to(last_rtv, src_w, src_h);
   last_rtv->Release();
+  {  // DIAG: ACVD_CTRL "shot <path>", read back here because the immediate context is this thread's
+    std::string path;
+    {
+      std::lock_guard lk(g_shot_mu);
+      path.swap(g_shot_path);
+    }
+    if (!path.empty()) {
+      std::vector<u8> rgba;
+      u32 w = 0, h = 0;
+      if (read_back_texture(g_last, rgba, w, h) && write_png(path, w, h, rgba))
+        LOG_I("gpu", "control shot (%ux%u) to %s", w, h, path.c_str());
+      else
+        LOG_W("gpu", "control shot to %s failed", path.c_str());
+    }
+  }
   if (g_dev.swap) {
     update_exclusive();
     resize_to_window();
@@ -430,6 +448,10 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
 }
 
 bool read_back_last_frame(std::vector<u8>& rgba, u32& w, u32& h) { return read_back_texture(g_last, rgba, w, h); }
+void request_shot(const std::string& path) {
+  std::lock_guard lk(g_shot_mu);
+  g_shot_path = path;
+}
 
 struct PendingCapture {
   ID3D11Texture2D* staging = nullptr;
