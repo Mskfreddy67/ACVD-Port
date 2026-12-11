@@ -670,7 +670,14 @@ sortie; measure_results.txt has every run).
    idles ~120 ms per frame). Tried and dropped: chunk chaining, restrict, registers in locals,
    AVX2 float slow path. What is left needs bigger work: liveness-based SPU codegen (see above),
    or cheaper waiting in kernel 0's lock-line spin. Highest priority: the game is not playable.
-2. FIXED (6bc523d, see below): the player's AC was a black silhouette in the garage and in combat.
+2. Black AC: FIXED in the garage (6bc523d), STILL BLACK in the test arena and in mission 01 (seen
+   2026-12-11 after the fix). In combat the AC samples other cube maps: 128x128 DXT1 (0x86) cubes
+   at 0x3c87280 / 0x6ea6580 that are not render targets ("surface none" in the cube log), i.e.
+   uploaded from guest memory. Next: probe fp 0x03b33f01 in the arena the same way (cube sample
+   alpha 0?), and check DXT cube conversion (6 faces, block alignment of the small levels).
+2b. Textures sometimes disappear (user report 2026-12-11; where and when not known yet). Suspects:
+   texture cache eviction / surface trimming (surface_trim, 60 s unused), dynamic texture updates,
+   DXT aliasing of rendered surfaces. Ask the user where it happens; then a frame dump there.
 3. Launcher / Prepare files must import /dev_flash/sys/external/flashMP3.pic next to
    flashATRAC.pic. Without it FMOD init fails and the game stops before the tutorial question.
    Affects every new install; only the test profile has the file.
@@ -727,3 +734,21 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
    exits. Chunk code is ~46% of SPU time; 15-30% of that could go.
 5. Smaller: write_channel / MFC command path (~8%), xf slow path (~6%, culling fnms with
    0xffffffff runs it per triangle: a cheaper exponent-255 test).
+
+## 2026-12-11: mouse fire; Verdict Day controls (d493652)
+- The keyboard defaults were For Answer's layout (Mouse1 Square, Mouse2 Cross, Space L2, Shift R2,
+  Ctrl Triangle). In Verdict Day (Workshop > Settings > Controls, read from the game's screen):
+  L1 boost on/off, Cross jump / boost drive, Square high boost / boost charge, L3 glide boost,
+  R2 / L2 use right / left arm unit (scan mode: scan / spot), R1 shoulder unit, Circle recon unit,
+  R3 change mode (scan), Triangle bay shift / ultimate weapon, D-pad down purge arm unit, left
+  buzzer, right text chat. So a right click jumped and a left click high-boosted.
+- New defaults: clicks L2 / R2, E R1, C Triangle, Q L1, Space Cross, Shift Square, Ctrl and
+  middle click L3, F Circle, V R3. Files still at the For Answer defaults migrate (the test
+  profile did: "keyboard bindings were the earlier defaults"). PC SETTINGS names follow VD.
+- Even with R2 pressed, the arm units did not fire (ammo 420 / 90 unchanged, arena and mission
+  01). The game calls cellPadSetPortSetting(port, 0x6: PRESS_ON | SENSOR_ON) and reads the
+  triggers' pressure; the HLE ignored the call, so the data stayed 8 halfwords (digital only)
+  and L2 / R2 read 0. Honouring it: right arm 420 -> 415, left 90 -> 88, tracers visible. This
+  also affected a real controller.
+- Checked with temporary ctl commands mousedown/mouseup and keydown/keyup (removed;
+  local/diag/ctl_mouse_key_and_portsetting.diff).
