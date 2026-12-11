@@ -675,7 +675,9 @@ sortie; measure_results.txt has every run).
    at 0x3c87280 / 0x6ea6580 that are not render targets ("surface none" in the cube log), i.e.
    uploaded from guest memory. Next: probe fp 0x03b33f01 in the arena the same way (cube sample
    alpha 0?), and check DXT cube conversion (6 faces, block alignment of the small levels).
-2b. Textures sometimes disappear (user report 2026-12-11; where and when not known yet). Suspects:
+2a. FIXED (19670e2): the game quit after a mission / the AC test (FMOD heap panic, below).
+2b. Textures sometimes disappear (user report 2026-12-11: in the arena, parts of objects or whole
+   objects; not seen in my arena captures: static view stable, turning and moving looked whole). Suspects:
    texture cache eviction / surface trimming (surface_trim, 60 s unused), dynamic texture updates,
    DXT aliasing of rendered surfaces. Ask the user where it happens; then a frame dump there.
 3. Launcher / Prepare files must import /dev_flash/sys/external/flashMP3.pic next to
@@ -752,3 +754,19 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   also affected a real controller.
 - Checked with temporary ctl commands mousedown/mouseup and keydown/keyup (removed;
   local/diag/ctl_mouse_key_and_portsetting.diff).
+
+## 2026-12-11: game quits after a mission / the AC test (19670e2)
+- The user's runs 20261211-164541 (mission) and -152758 (AC test quit) and 20261210-195913 ended
+  in "[Dantelion2 Panic] MOFmodCallback.cpp(800)": FMOD alloc of sample data (type 0x400004)
+  failed in heap 4124 (allocSize 29432 / 96824, FreeSize ~480 KB, MaxFree 27904 / 16096), then
+  the game's intentional crash. Reproduced: Workshop > AC Test > Start, SELECT, Quit, OK.
+- Not the audio dropouts (my repro had none). Traced the game's FMOD memory callbacks
+  (alloc 0x015054c0, realloc 0x01505130, free 0x01504f80, called through function pointers):
+  frees run on MOMainThread (polls every 16.7 ms), loads on the scene thread. Entering the
+  sortie the frees happened to come first; leaving it, main_thread allocated the menu banks
+  within 9 ms, with the sortie's 4.6 MB still live (~10 MB live at the failure): heap full.
+- A 200 ms wait before the first allocation proved it (548 frees instead of 158, no panic). Kept
+  as src/runtime/fmod_memory.cpp: the first sample-data allocation after 2 s without any waits
+  for releases (200 ms, longer while frees continue, at most 1 s). AC test quit twice: fine.
+- Watch: a sample allocation in the middle of a mission after a quiet spell would also wait
+  200 ms (none seen in the traces: allocations come in bursts at scene loads).
