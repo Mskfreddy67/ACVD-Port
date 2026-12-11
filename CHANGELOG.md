@@ -39,28 +39,27 @@ Tools
 - ACVD_CTRL control file and `tools/ctl.ps1` for scripted test runs; HLE/LLE call logs only with
   `--trace-hle`.
 
-## 0.8.0-acvd (2026-11-15) — Stage 2.2: ACVD Bring-up & Strict Execution
+## 0.8.0-acvd (2026-11-15): first Verdict Day bring-up
 
-First end-to-end static recompilation and native execution of **ARMORED CORE: VERDICT DAY** (PS3, BLUS31194 / BLES01898) on 64-bit Windows with Direct3D 11.
+First static recompilation and native run of **ARMORED CORE: VERDICT DAY** (PS3, BLUS31194) on
+64-bit Windows with Direct3D 11, on the runtime of the ARMORED CORE 4 port (0.7.0 below). The
+game reached its title and system screens; it was not playable.
 
-Architecture & Recompiler
-- Complete PPU disassembly, CFG recovery, and AOT translation of `BLUS31194` EBOOT.elf (2,683,189 instructions, 169,451 functions, 0 unresolved indirect branches / bctr).
-- SPU AOT compiler (`acvd-spurecomp`, `acvd_spu_gen` library) translating 708 static SPU code chunks (96,081 instructions) with seamless SPU interpreter fallback for dynamic overlays.
-- Renamed all targets and executable outputs to `acvd`, `acvd-recomp`, `acvd-spurecomp`, `acvd-prep`, and `acvd-launcher` while maintaining compatibility aliases.
+- PPU: the whole `EBOOT.elf` is analysed and translated (today's analysis: 95,176 functions,
+  7.2 million reachable instructions, 0 unresolved indirect branches).
+- SPU: ahead-of-time SPU compiler (`acvd-spurecomp`, library `acvd_spu_gen`) with the SPU
+  interpreter for code not compiled.
+- Targets renamed to `acvd`, `acvd-recomp` and `acvd-spurecomp` (`ac4-*` names kept as aliases).
+- HLE for the game's system calls: cellGame (boot, game data, parameters), cellSaveData (auto and
+  list load/save), cellSysutil callbacks, cellNetCtl / sys_net and sceNp / sceNp2 / sceNpTrophy as
+  offline stubs, cellPadGetInfo2.
+- RSX: `NV4097_GET_REPORT` type 5 (ZCULL stats); `--shot <path>` frame captures.
 
-HLE Modules & PS3 Runtime
-- `cellGame`: Implemented `cellGameBootCheck`, `cellGamePatchCheck`, `cellGameDataCheck`, `cellGameContentPermit`, `cellGameGetSizeKB`, `cellGameGetParamString`, `cellGameGetParamInt`, `cellGameSetParamString`, `cellGameCreateGameData`, `cellGameContentErrorDialog`.
-- `cellSaveData`: Added full support for Dantelion2 fixed and automatic save flows (`cellSaveDataAutoLoad2`, `cellSaveDataAutoSave2`, `cellSaveDataListLoad2`, `cellSaveDataListSave2`).
-- `cellSysutil`: Added system utility hooks (`cellSysutilRegisterCallback`, `cellSysutilUnregisterCallback`, `cellSysutilCheckCallback`).
-- `cellNetCtl` / `sys_net`: Implemented offline local network stack stubs for ACVD title loops.
-- `sceNp` / `sceNp2` / `sceNpTrophy`: Offline PSN stubs and trophy registration context handling.
-- `sys_io`: Fixed PS3 `CellPadInfo2` memory structure alignment to prevent memory corruption in pad loops.
+---
 
-Graphics & Presentation
-- Direct3D 11 backend running in Strict Mode at solid 30.0 FPS.
-- Handled `NV4097_GET_REPORT` type 5 (`CELL_GCM_ZCULL_STATS3`).
-- Added native GPU staging texture readback `--shot <path>` for pixel-perfect frame captures.
-- Verified in-engine Dantelion2 rendering (font rendering, 3D UI, and system dialogs).
+Everything below is the history of the **ARMORED CORE 4** native port (SulphurS16/AC4-Port), whose
+runtime this port started from. It describes that game and its releases (launcher, Prepare files,
+SIMULATOR, split-screen), not Verdict Day.
 
 ## 0.7.0 (2026-11-14)
 
