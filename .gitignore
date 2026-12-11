@@ -16,6 +16,9 @@ setup_debug*
 setup_clean*
 tail_*
 
+# Claude Code session data
+.claude/
+
 # IDE & OS
 .vs/
 .vscode/

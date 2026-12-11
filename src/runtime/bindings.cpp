@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -96,6 +97,19 @@ std::atomic<double> g_sensitivity_x{1.0}, g_sensitivity_y{1.0};
 std::atomic<bool> g_invert_x{false}, g_invert_y{false};
 std::atomic<MouseMode> g_mouse_mode{MouseMode::Stick};
 std::chrono::steady_clock::time_point g_wheel_up_until, g_wheel_down_until;
+// The mouse as the right stick: the deflection the game's last read got (-1..1 per axis), and when.
+double g_mouse_rx = 0, g_mouse_ry = 0;
+std::chrono::steady_clock::time_point g_mouse_read;
+// Counts per second (times the sensitivity) that deflect the stick fully, and the deflection the
+// slowest movement gets (the game's dead zone swallows less).
+constexpr double kMouseFullSpeed = 1500.0, kMouseMinDeflect = 0.2;
+
+double mouse_deflect(double counts_per_s, double sensitivity) {
+  const double m = std::min(1.0, std::abs(counts_per_s) * sensitivity / kMouseFullSpeed);
+  if (m < 1e-3) return 0.0;
+  const double d = kMouseMinDeflect + (1.0 - kMouseMinDeflect) * m;
+  return counts_per_s < 0 ? -d : d;
+}
 
 std::string trim(std::string s) {
   while (!s.empty() && std::isspace(u8(s.back()))) s.pop_back();
@@ -286,7 +300,18 @@ PadOut sample(bool deliver) {
     bool on = false;
     // Menu shortcuts take precedence globally. Otherwise a key such as Enter, bound to menu
     // CROSS and keyboard SELECT, emits both pad bits in menus (and the game can reject the chord).
+    // Stick directions are the exception: a key bound to a stick direction (W: MOVE forward, also
+    // menu UP) moves the stick, and only the stick. The Sortie mission map's cursor and movement
+    // in missions read only the left stick; the menus take the stick as well, and the stick and
+    // the d-pad together move a menu two steps per press. The arrow keys stay the d-pad.
+    auto stick_key = [&](u32 code) {
+      for (size_t a = 0; a < kControlCount; ++a)
+        if (kControls[a].kind == Kind::Axis && std::find(g_bind[a].begin(), g_bind[a].end(), code) != g_bind[a].end())
+          return true;
+      return false;
+    };
     auto menu_key = [&](u32 code) {
+      if (k.kind == Kind::Axis) return false;
       for (const auto& menu_control : g_menu)
         if (std::find(menu_control.begin(), menu_control.end(), code) != menu_control.end()) return true;
       return false;
@@ -296,6 +321,7 @@ PadOut sample(bool deliver) {
     }
     if (!on) {
       for (u32 code : g_menu[c]) {
+        if (k.kind == Kind::D1 && (k.bit & (UP | DOWN | LEFT | RIGHT)) && stick_key(code)) continue;
         if (down(code)) { on = true; break; }
       }
     }
@@ -306,6 +332,27 @@ PadOut sample(bool deliver) {
   int* axes[4] = {&o.lx, &o.ly, &o.rx, &o.ry};
   for (int a = 0; a < 4; ++a)
     if (neg[a] || pos[a]) *axes[a] = neg[a] && pos[a] ? 128 : neg[a] ? 0 : 255;
+
+  // The mouse turns and looks as the right stick, deflected by its speed since the game's previous
+  // read (the game reads once per frame). Only the delivering read takes the movement; other reads
+  // see the same deflection. Bound keys on the right stick win.
+  if (deliver) {
+    s64 dx = 0, dy = 0;
+    input_mouse_take(&dx, &dy);
+    const double dt = std::clamp(std::chrono::duration<double>(now - g_mouse_read).count(), 0.004, 0.25);
+    g_mouse_read = now;
+    if (input_mouse_captured()) {
+      g_mouse_rx = mouse_deflect(double(dx) / dt, g_sensitivity_x.load(std::memory_order_relaxed));
+      g_mouse_ry = mouse_deflect(double(dy) / dt, g_sensitivity_y.load(std::memory_order_relaxed));
+      if (g_invert_x.load(std::memory_order_relaxed)) g_mouse_rx = -g_mouse_rx;
+      if (g_invert_y.load(std::memory_order_relaxed)) g_mouse_ry = -g_mouse_ry;
+    } else {
+      g_mouse_rx = g_mouse_ry = 0;
+    }
+  }
+  auto stick = [](double d) { return std::clamp(int(128.0 + d * 127.5), 0, 255); };
+  if (o.rx < 0 && g_mouse_rx != 0) o.rx = stick(g_mouse_rx);
+  if (o.ry < 0 && g_mouse_ry != 0) o.ry = stick(g_mouse_ry);
   return o;
 }
 

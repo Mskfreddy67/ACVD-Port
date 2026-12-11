@@ -23,16 +23,16 @@ struct FnEmitter {
   const Function& f;
   std::set<u32>& refs;
   bool comments;
-  u32 setjmp_addr;  // EmitOptions::setjmp_addr for this unit (0: none)
+  const std::set<u32>* setjmp_addrs;  // EmitOptions::setjmp_addrs for this unit (nullptr: none)
   std::string out;
 
   bool is_func(u32 a) const { return an.functions().count(a) != 0; }
   // A call to the guest setjmp: it may return twice (ppu_recomp.h).
   bool is_setjmp_call(u32 pc, u32 w) const {
-    if (!setjmp_addr) return false;
+    if (!setjmp_addrs || setjmp_addrs->empty()) return false;
     u32 op = w >> 26;
-    if (op == 18 && (w & 1)) return (((w & 2) ? 0 : pc) + u32(li(w))) == setjmp_addr;  // bl
-    if (op == 16 && (w & 1)) return (((w & 2) ? 0 : pc) + u32(bd(w))) == setjmp_addr;  // bcl
+    if (op == 18 && (w & 1)) return setjmp_addrs->count(((w & 2) ? 0 : pc) + u32(li(w))) != 0;  // bl
+    if (op == 16 && (w & 1)) return setjmp_addrs->count(((w & 2) ? 0 : pc) + u32(bd(w))) != 0;  // bcl
     return false;
   }
   std::string setjmp_call(u32 t) {
@@ -785,7 +785,7 @@ void emit_all(const std::vector<Unit>& units, const std::string& out_dir, const 
       in_file = 0;
     };
     for (const auto& [e, f] : u.an->functions()) {
-      FnEmitter fe{*u.img, *u.an, f, refs, opt.comments, u.prefix == "ppu" ? opt.setjmp_addr : 0u, {}};
+      FnEmitter fe{*u.img, *u.an, f, refs, opt.comments, u.prefix == "ppu" ? &opt.setjmp_addrs : nullptr, {}};
       auto hk = opt.hooks.find(e);
       fe.body(hk == opt.hooks.end() ? std::string() : hk->second);
       bodies += fe.out;

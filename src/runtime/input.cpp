@@ -76,7 +76,11 @@ void input_mouse_capture(bool captured) {
 }
 }  // namespace gpu
 
-bool input_isolated() { return cfg().isolate_input; }
+// DIAG: runs driven by the ACVD_CTRL control file (tools/ctl.ps1) take no window or pad input.
+bool input_isolated() {
+  static const bool ctl_driven = std::getenv("ACVD_CTRL") != nullptr;
+  return cfg().isolate_input || ctl_driven;
+}
 void input_key_inject(u32 vk, bool down) {
   if (vk < 256) set_key(vk, down);
 }

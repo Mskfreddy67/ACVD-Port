@@ -53,26 +53,26 @@ struct Row {
 const char* const kPages[] = {"DISPLAY", "KEYBOARD / MOUSE", "MENU KEYS"};
 constexpr int kPageCount = 3;
 
-// Action names of the pad controls under the game's control TYPE A (GAME_NOTES "Controls"), and
-// the control.
+// Action names of the pad controls under Verdict Day's default controls (Workshop > Settings >
+// Controls), and the control.
 struct ControlText {
   const char* control;
   const char* action;
   const char* pad;
 };
 const ControlText kControlText[] = {
-    {"lstick_up", "MOVE FORWARD", "L STICK UP"},     {"lstick_down", "MOVE BACK", "L STICK DOWN"},
+    {"lstick_up", "FORWARD", "L STICK UP"},          {"lstick_down", "BACKWARD", "L STICK DOWN"},
     {"lstick_left", "MOVE LEFT", "L STICK LEFT"},    {"lstick_right", "MOVE RIGHT", "L STICK RIGHT"},
     {"rstick_up", "LOOK UP", "R STICK UP"},          {"rstick_down", "LOOK DOWN", "R STICK DOWN"},
-    {"rstick_left", "TURN LEFT", "R STICK LEFT"},    {"rstick_right", "TURN RIGHT", "R STICK RIGHT"},
-    {"cross", "RIGHT WEAPON", "CROSS"},              {"square", "LEFT WEAPON", "SQUARE"},
-    {"circle", "SHOULDER WEAPON", "CIRCLE"},         {"r1", "SWITCH RIGHT WEAPON", "R1"},
-    {"l1", "SWITCH LEFT WEAPON", "L1"},              {"l2", "BOOST", "L2"},
-    {"r2", "QUICK BOOST", "R2"},                     {"triangle", "OVER BOOST", "TRIANGLE"},
-    {"r3", "RESET VIEW", "R3"},                      {"l3", "LOCK ON TARGET", "L3"},
+    {"rstick_left", "ROTATE LEFT", "R STICK LEFT"},  {"rstick_right", "ROTATE RIGHT", "R STICK RIGHT"},
+    {"l2", "USE L ARM UNIT / SPOT", "L2"},           {"r2", "USE R ARM UNIT / SCAN", "R2"},
+    {"r1", "USE SHOULDER UNIT", "R1"},               {"triangle", "BAY SHIFT / ULTIMATE WEAPON", "TRIANGLE"},
+    {"l1", "BOOST ON / OFF", "L1"},                  {"cross", "JUMP / BOOST DRIVE", "CROSS"},
+    {"square", "HIGH BOOST / BOOST CHARGE", "SQUARE"}, {"l3", "GLIDE BOOST", "L3"},
+    {"circle", "USE RECON UNIT", "CIRCLE"},          {"r3", "CHANGE MODE (SCAN)", "R3"},
     {"start", "PAUSE", "START"},                     {"select", "SELECT BUTTON", "SELECT"},
-    {"up", "MENU UP", "D-PAD UP"},                   {"down", "MENU DOWN", "D-PAD DOWN"},
-    {"left", "MENU LEFT", "D-PAD LEFT"},             {"right", "MENU RIGHT", "D-PAD RIGHT"},
+    {"up", "D-PAD UP", "D-PAD UP"},                  {"down", "PURGE ARM UNIT", "D-PAD DOWN"},
+    {"left", "USE BUZZER", "D-PAD LEFT"},            {"right", "TEXT CHAT", "D-PAD RIGHT"},
     {"purge_right_weapon", "PURGE RIGHT WEAPON", "R1 + L1 + CROSS"},
     {"purge_left_weapon", "PURGE LEFT WEAPON", "R1 + L1 + SQUARE"},
     {"purge_shoulder_weapon", "PURGE SHOULDER WEAPON", "R1 + L1 + CIRCLE"},

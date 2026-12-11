@@ -1,7 +1,7 @@
 #include "runtime/gpu/d3d11_device.h"
 
 #include <d3dcompiler.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +15,7 @@
 #include "common/file.h"
 #include "runtime/config.h"
 #include "runtime/gpu/display.h"
+#include "runtime/gpu/png.h"
 #include "runtime/log.h"
 #include "runtime/ui/overlay.h"
 
@@ -29,6 +30,8 @@ ID3D11PixelShader* g_blit_ps = nullptr;
 ID3D11SamplerState* g_linear = nullptr;
 ID3D11Texture2D* g_last = nullptr;  // copy of the last presented frame (for captures)
 u32 g_last_w = 0, g_last_h = 0;
+std::mutex g_shot_mu;  // DIAG: pending ACVD_CTRL shot (request_shot), taken by present_texture
+std::string g_shot_path;
 ID3D11Texture2D* g_ui_copy = nullptr;  // the composed back buffer while PC SETTINGS is open (captures)
 u32 g_ui_w = 0, g_ui_h = 0;
 // Exclusive fullscreen: requested by any thread, carried out on the presenting thread.
@@ -117,10 +120,35 @@ void shader_stats(u32* compiled, u32* cached, double* seconds) {
   *seconds = g_compile_us.load() / 1e6;
 }
 
+// The high-performance GPU (DXGI 1.6): on laptops with integrated and discrete graphics the
+// default adapter is the integrated one. nullptr: the default adapter.
+IDXGIAdapter1* high_performance_adapter() {
+  IDXGIFactory6* f6 = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6)))) return nullptr;
+  IDXGIAdapter1* a = nullptr;
+  if (FAILED(f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
+                                            reinterpret_cast<void**>(&a))))
+    a = nullptr;
+  f6->Release();
+  if (a) {
+    DXGI_ADAPTER_DESC1 d{};
+    a->GetDesc1(&d);
+    if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) a->Release(), a = nullptr;
+  }
+  return a;
+}
+
 bool device_init(void* hwnd) {
   D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0, got;
-  HRESULT hr = D3D11CreateDevice(nullptr, cfg().warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  IDXGIAdapter1* pick = cfg().warp ? nullptr : high_performance_adapter();
+  HRESULT hr = D3D11CreateDevice(pick, pick ? D3D_DRIVER_TYPE_UNKNOWN : cfg().warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
+                                 nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  if (FAILED(hr) && pick) {
+    LOG_W("gpu", "D3D11CreateDevice on the high-performance GPU failed 0x%08lx; using the default adapter", hr);
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+                           D3D11_SDK_VERSION, &g_dev.dev, &got, &g_dev.ctx);
+  }
+  if (pick) pick->Release();
   if (FAILED(hr)) {
     LOG_E("gpu", "D3D11CreateDevice failed 0x%08lx", hr);
     return false;
@@ -368,6 +396,21 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
   }
   draw_to(last_rtv, src_w, src_h);
   last_rtv->Release();
+  {  // DIAG: ACVD_CTRL "shot <path>", read back here because the immediate context is this thread's
+    std::string path;
+    {
+      std::lock_guard lk(g_shot_mu);
+      path.swap(g_shot_path);
+    }
+    if (!path.empty()) {
+      std::vector<u8> rgba;
+      u32 w = 0, h = 0;
+      if (read_back_texture(g_last, rgba, w, h) && write_png(path, w, h, rgba))
+        LOG_I("gpu", "control shot (%ux%u) to %s", w, h, path.c_str());
+      else
+        LOG_W("gpu", "control shot to %s failed", path.c_str());
+    }
+  }
   if (g_dev.swap) {
     update_exclusive();
     resize_to_window();
@@ -405,6 +448,10 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
 }
 
 bool read_back_last_frame(std::vector<u8>& rgba, u32& w, u32& h) { return read_back_texture(g_last, rgba, w, h); }
+void request_shot(const std::string& path) {
+  std::lock_guard lk(g_shot_mu);
+  g_shot_path = path;
+}
 
 struct PendingCapture {
   ID3D11Texture2D* staging = nullptr;

@@ -1,0 +1,9 @@
+# acvd-recomp emit --hooks data/ppu_hooks.txt: lines "0xADDR name [# comment]".
+# The guest setjmp/longjmp (Lua 5.0 error handling, libc). setjmp lines mark call sites that may
+# return twice (the function itself and the TOC-switching stubs that branch to it); longjmp is
+# routed to the runtime hook (src/runtime/guest_setjmp.cpp).
+0x0018f708 setjmp
+0x01a54c54 setjmp   # stub -> 0x0018f708
+0x01a57e04 setjmp   # stub -> 0x0018f708
+0x01a667e4 setjmp   # stub -> 0x0018f708
+0x0018f82c longjmp

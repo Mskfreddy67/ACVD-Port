@@ -366,7 +366,14 @@ struct Targets {
   bool valid = false;
 };
 
-Targets bind_targets(bool want_depth) {
+// Whether a draw writes color target `rt` (SET_COLOR_MASK for target 0, SET_COLOR_MASK_MRT for 1-3).
+bool color_target_written(u32 rt) {
+  if (rt == 0) return (reg(m::SET_COLOR_MASK) & 0x01010101u) != 0;
+  return ((reg(m::SET_COLOR_MASK_MRT) >> (4 * rt)) & 15) != 0;
+}
+
+// clear_mask: the CLEAR_SURFACE mask for a clear, -1 for a draw.
+Targets bind_targets(bool want_depth, int clear_mask) {
   Targets t;
   u32 sf = reg(m::SET_SURFACE_FORMAT);
   t.color_format = sf & 0x1f;
@@ -394,9 +401,25 @@ Targets bind_targets(bool want_depth) {
     default: break;
   }
   if ((sf >> 8 & 15) == 2) warn_once("swizzled-rt", "swizzled render targets are rendered as linear surfaces");
+  // A color target at the depth buffer's address (ACVD's depth-only passes, e.g. the garage's
+  // shadow map, leave color A there): one surface cannot be both, and getting one would destroy
+  // the other. The half the pass writes is bound: the depth buffer when the color target is not
+  // written (masked draw, depth-only clear), else the color target.
+  bool depth_on = want_depth && t.depth_format;
+  if (depth_on) {
+    const u32 zl = dma_location(reg(m::SET_CONTEXT_DMA_ZETA)), zo = reg(m::SET_SURFACE_ZETA_OFFSET);
+    for (u32 i = 0; i < n; ++i) {
+      if (dma_location(reg(kDmaReg[idx[i]])) != zl || reg(kOffsetReg[idx[i]]) != zo) continue;
+      warn_once("rt-zeta-alias", "a color target shares the depth buffer's address; only one of them is bound");
+      bool color = clear_mask >= 0 ? (clear_mask & 0xf0) != 0 : color_target_written(idx[i]);
+      if (color || n > 1) depth_on = false;  // several targets: keep their slots, drop the depth buffer
+      else n = 0;                             // depth-only pass on a single target
+      break;
+    }
+  }
   for (u32 i = 0; i < n; ++i)
     t.color[t.count++] = get_surface(dma_location(reg(kDmaReg[idx[i]])), reg(kOffsetReg[idx[i]]), t.color_format, gsw, gsh, false);
-  if (want_depth && t.depth_format)
+  if (depth_on)
     t.depth = get_surface(dma_location(reg(m::SET_CONTEXT_DMA_ZETA)), reg(m::SET_SURFACE_ZETA_OFFSET), t.depth_format, gsw, gsh, true);
   const Surface* first = t.count ? t.color[0] : t.depth;
   const u32 sw = first ? first->width : gsw, shh = first ? first->height : gsh;
@@ -475,7 +498,7 @@ ID3D11RasterizerState* raster_state(const D3D11_RASTERIZER_DESC& d);
 void fr_clear(const Targets& t, u32 mask);
 void clear_surface(u32 mask) {
   PhaseScope phase_scope(kPhSurfaces);
-  Targets t = bind_targets(mask & 3);
+  Targets t = bind_targets(mask & 3, int(mask));
   if (!t.valid) return;
   fr_clear(t, mask);
   auto* c = &gpu::rec();
@@ -1232,13 +1255,84 @@ Surface* texture_surface(const gpu::TexDesc& t) {
   return t.width <= s->gw && t.height <= s->gh ? s : nullptr;
 }
 
+// Cube maps the game renders itself (the AC's environment maps: each face and level a render
+// target at the address the texture's layout gives it). Here every face is its own surface, and a
+// face's 2D surface bound as a cube reads zeros (the AC material divides by the cube's alpha and
+// went black), so the cube is assembled from the faces' surfaces, again whenever one is rendered.
+// Levels the game did not render are generated from the top level.
+struct CubeEntry {
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  u32 size = 0, mips = 0;
+  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  std::vector<u64> written;  // per face and level: the surface serial copied last
+};
+std::unordered_map<u64, CubeEntry> g_cubes;
+
+ID3D11ShaderResourceView* cube_from_surfaces(const gpu::TexDesc& t) {
+  Surface* s0 = find_surface(t.location, t.offset);
+  if (!s0 || s0->depth || !s0->tex || !t.mips) return nullptr;
+  std::vector<u32> offs = gpu::texture_level_offsets(t);
+  if (offs.size() != 6u * t.mips) return nullptr;
+  const u32 size = std::min(s0->width, s0->height);
+  u32 mips = 1;
+  while (mips < t.mips && (size >> mips) > 0) ++mips;
+  CubeEntry& e = g_cubes[fnv(&t.format, 4, fnv(&t.width, 4, fnv(&t.mips, 4, (u64(t.location) << 32) | t.offset)))];
+  if (!e.tex || e.size != size || e.mips != mips || e.fmt != s0->dxgi) {
+    release(e.srv);
+    release(e.tex);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = size;
+    td.MipLevels = mips;
+    td.ArraySize = 6;
+    td.Format = s0->dxgi;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (FAILED(device().dev->CreateTexture2D(&td, nullptr, &e.tex)) ||
+        FAILED(device().dev->CreateShaderResourceView(e.tex, nullptr, &e.srv))) {
+      release(e.tex);
+      warn_once("cube-create", ac4::strprintf("rendered cube map %ux%u (format %d) could not be created", size, size, int(s0->dxgi)));
+      return nullptr;
+    }
+    e.size = size;
+    e.mips = mips;
+    e.fmt = s0->dxgi;
+    e.written.assign(6u * mips, ~0ull);
+  }
+  bool copied = false, missing = false;
+  for (u32 f = 0; f < 6; ++f)
+    for (u32 m = 0; m < mips; ++m) {
+      Surface* s = find_surface(t.location, t.offset + offs[f * t.mips + m]);
+      if (!s || s->depth || !s->tex || s->dxgi != e.fmt) {
+        missing = true;
+        continue;
+      }
+      s->last_frame = g_frame;  // in use (surface trimming)
+      u64& w = e.written[f * mips + m];
+      if (w == s->written) continue;
+      w = s->written;
+      const u32 lw = std::max(size >> m, 1u);
+      D3D11_BOX box{0, 0, 0, std::min(s->width, lw), std::min(s->height, lw), 1};
+      gpu::rec().call([dst = e.tex, src = s->tex, sub = D3D11CalcSubresource(m, f, mips), box](ID3D11DeviceContext* c) {
+        c->CopySubresourceRegion(dst, sub, 0, 0, 0, src, 0, &box);
+      });
+      copied = true;
+    }
+  if (copied && missing) gpu::rec().call([srv = e.srv](ID3D11DeviceContext* c) { c->GenerateMips(srv); });
+  return e.srv;
+}
+
 ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale) {
   scale[0] = t.width ? 1.0f / float(t.width) : 1;
   scale[1] = t.height ? 1.0f / float(t.height) : 1;
   scale[2] = t.depth ? 1.0f / float(t.depth) : 1;
   scale[3] = t.unnormalized ? 1.0f : 0.0f;
+  if (t.cubemap)
+    if (ID3D11ShaderResourceView* v = cube_from_surfaces(t)) return v;
   // Render-to-texture: a surface at the same address.
-  if (Surface* s = texture_surface(t)) {
+  if (Surface* s = t.cubemap ? nullptr : texture_surface(t)) {
     s->last_frame = g_frame;  // in use (surface trimming)
     if (s->depth && (t.format == 0x85 || t.format == 0x9e)) return depth_as_color(s);
     return s->srv;
@@ -2189,7 +2283,7 @@ void flush_draw() {
   }
   // With depth and stencil tests disabled a draw neither reads nor writes the depth buffer (GL
   // semantics): it is not bound, so passes with other clip sizes leave the depth surface alone.
-  Targets t = bind_targets(reg(m::SET_DEPTH_TEST_ENABLE) || reg(m::SET_STENCIL_TEST_ENABLE));
+  Targets t = bind_targets(reg(m::SET_DEPTH_TEST_ENABLE) || reg(m::SET_STENCIL_TEST_ENABLE), -1);
   if (!t.valid) return fr_drop("no valid render target");
   phase_switch(kPhShaders);
   const VsEntry* vs = vertex_shader();
@@ -2351,9 +2445,9 @@ void flush_draw() {
     fst_valid = true;
   }
   // Fragment constants from the ucode (patched by games in memory).
-  static float fc[256 * 4];
+  static float fc[gpu::kFpConstSlots * 4];
   if (!const_offsets.empty()) {
-    u32 n = std::min<u32>(u32(const_offsets.size()), 256);
+    u32 n = std::min<u32>(u32(const_offsets.size()), gpu::kFpConstSlots);
     u32 base = 0;  // offsets are relative to the first non-NOP instruction: find it again
     for (; base + 16 <= max_bytes && ((gpu::fp_word(::ppu::mem() + fp_ea + base) >> 24) & 0x3f) == 0; base += 16) {
     }
@@ -2362,7 +2456,7 @@ void flush_draw() {
         u32 wv = gpu::fp_word(::ppu::mem() + fp_ea + base + const_offsets[i] + 4 * k);
         fc[4 * i + k] = f32_of(wv);
       }
-    static float fc_last[256 * 4];
+    static float fc_last[gpu::kFpConstSlots * 4];
     if (!fc_valid || std::memcmp(fc, fc_last, size_t(n) * 16)) {
       if (fc_valid && (patch & 2)) {  // the program reads c[0..n-1]; fc_last mirrors the buffer
         c->UpdateConstants(g_fp_const, 0, fc, n * 16, sizeof fc);
@@ -2639,7 +2733,7 @@ void renderer_thread_init() {
   cb(sizeof(VsState), &g_vs_state);
   cb(sizeof(gpu::VtxFmt), &g_vtx_fmt);
   cb(sizeof(FpState), &g_fp_state);
-  cb(256 * 16, &g_fp_const);
+  cb(gpu::kFpConstSlots * 16, &g_fp_const);
   shadow_reset();
   for (auto& v : g_imm) {
     v[0] = v[1] = v[2] = 0;

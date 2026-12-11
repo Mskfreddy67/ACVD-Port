@@ -121,12 +121,20 @@ void note_interpreted(const Thread& t, u32 pc) {
         "--spu-collect and compile it with tools/spu_aot.ps1", t.name.c_str(), pc);
 }
 
+// A validated chunk none of whose LS lines was written since (Thread::line_seq) is still valid.
+bool unchanged_since(const Thread& t, const spu_gen::Chunk& c, u64 seq) {
+  for (u32 i = 0; i < c.nranges; ++i)
+    for (u32 l = c.ranges[2 * i] >> 7; l <= (c.ranges[2 * i + 1] - 1) >> 7; ++l)
+      if (t.line_seq[l] > seq) return false;
+  return true;
+}
+
 const spu_gen::Chunk* lookup(Thread& t, u32 pc) {
   Thread::CacheEnt& e = t.dcache[pc >> 2];
   if (e.gen == t.code_gen) return static_cast<const spu_gen::Chunk*>(e.fn);
-  if (t.lines_gen != t.code_gen) {  // validations are stale: start marking afresh
-    std::memset(t.code_lines, 0, sizeof(t.code_lines));
-    t.lines_gen = t.code_gen;
+  if (e.fn && unchanged_since(t, *static_cast<const spu_gen::Chunk*>(e.fn), e.seq)) {
+    e.gen = t.code_gen;
+    return static_cast<const spu_gen::Chunk*>(e.fn);
   }
   const spu_gen::Chunk* found = nullptr;
   auto it = registry().by_entry.find(pc);
@@ -141,6 +149,7 @@ const spu_gen::Chunk* lookup(Thread& t, u32 pc) {
   else if (!found && !cfg().spu_interp) note_interpreted(t, pc);
   e.gen = t.code_gen;
   e.fn = found;
+  e.seq = t.write_seq;
   return found;
 }
 
@@ -156,12 +165,17 @@ bool self_branch(const Thread& t, u32 pc) {
 // ---- interpreter ----
 // Executes from t.pc until control leaves straight-line flow (taken branch, call, indirect
 // branch, resumed stop) or `budget` instructions have run. Returns false if the thread stops.
+// Diagnostic counters written only by the SPU's own thread (others just read them): a plain
+// add, not a locked one, on every chunk run.
+inline void bump(std::atomic<uint64_t>& c, u64 n) {
+  c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+
 bool interpret_block(Thread& t, u32 budget) {
   v128* g = t.gpr;
   for (u32 n = 0; n < budget; ++n) {
     if (t.stop_request.load(std::memory_order_relaxed)) return false;
-    t.total_inst_count.fetch_add(1, std::memory_order_relaxed);
-    t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+    bump(t.total_inst_count, 1);
     const u32 pc = t.pc;
     const u32 w = __builtin_bswap32(*reinterpret_cast<const u32*>(t.ls + (pc & 0x3fffc)));
     const Op op = ::spu::decode(w);
@@ -209,7 +223,11 @@ bool interpret_block(Thread& t, u32 budget) {
         if (op == Op::BIHNZ) take = (SPU_PREF(rt) & 0xffff) != 0;
         u32 target = op == Op::IRET ? t.srr0 : SPU_PREF(ra);
         if (op == Op::BISL || op == Op::BISLED) g[rt] = ::spu::ops::scalar(pc + 4);
-        u32 de = (w >> 18) & 3;  // E (bit 13) enables, D (bit 12) disables interrupts
+        // E (bit 13) enables, D (bit 12) disables interrupts, only when the branch is taken: a
+        // conditional branch that falls through leaves the interrupt state alone (SPU ISA;
+        // libspurs_jq's DMA helper re-enables interrupts with "bihz rSaved, ..., E" only if they
+        // were enabled before).
+        u32 de = take ? (w >> 18) & 3 : 0;
         if (de == 1) t.int_enabled = true;
         if (de == 2) t.int_enabled = false;
         if (take) next = target & 0x3fffc;
@@ -264,6 +282,10 @@ void interpret(Thread& t) {
   _mm_setcsr(_mm_getcsr() | 0xE040);
   if (!t.dcache) t.dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
   const auto parking = [] { return true; };
+  // last_exec_time_us is for the watchdog dump only: a clock read (QueryPerformanceCounter) on
+  // every chunk run took ~7% of the SPU threads' time in a sortie (run 20261211); once every
+  // 1024 runs is still far below the watchdog's resolution.
+  u32 runs = 0;
   for (;;) {
     if (t.stop_request.load(std::memory_order_relaxed)) return;
     if (t.int_enabled) {
@@ -287,10 +309,10 @@ void interpret(Thread& t) {
       continue;
     }
     const spu_gen::Chunk* c = lookup(t, t.pc);
-    t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+    if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
     if (c) {
       ++t.compiled_runs;
-      t.total_inst_count.fetch_add(100, std::memory_order_relaxed);
+      bump(t.total_inst_count, 100);
       if (!c->fn(t)) return;
     } else {
       ++t.interp_blocks;
