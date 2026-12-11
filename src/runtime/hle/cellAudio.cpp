@@ -387,9 +387,17 @@ s32 cellAudioRemoveNotifyEventQueue(u64 key) {
   return ERR_PARAM;
 }
 
+// Creates a real PPU event queue (32 entries) under a fresh IPC key, as libaudio does, so that
+// cellAudioSetNotifyEventQueue(key) finds it. (It used to hand out queue 1 / key 0x1000 without a
+// queue: FMOD's setup then failed with ERR_EVENT_QUEUE and the game ran without its sound thread.)
 s32 cellAudioCreateNotifyEventQueue(Ptr<be32> queue, Ptr<be64> key) {
-  if (queue) *queue = 1;
-  if (key) *key = 0x1000;
+  if (!queue || !key) return ERR_PARAM;
+  u64 k = 0x80004d494f323221ull;  // "\x80\x00MIO2!!" + n
+  while (lv2::event_queue_find_by_key(k)) ++k;
+  u32 id = lv2::event_queue_create_host(k, 32, "audio_notify");
+  *queue = id;
+  *key = k;
+  LOG_I("audio", "cellAudioCreateNotifyEventQueue -> queue 0x%x key 0x%llx", id, (unsigned long long)k);
   return CELL_OK;
 }
 
