@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased (since 0.8.0-acvd, to 2026-12-11)
+
+The game now gets past Setup into the World Menu, Workshop and Sortie, plays missions and the AC
+test, and returns from them. Not playable yet: combat runs at ~8-9 fps.
+
+Boot and menus
+- Sound: cellAudioCreateNotifyEventQueue creates a real event queue; FMOD starts (it needs
+  `dev_flash/sys/external/flashMP3.pic`, a missing file is reported once in the log).
+- On-screen keyboard: the result parameter is 12 bytes as in the SDK; the pilot name is accepted
+  and FINISH on the Setup screen works.
+- libspurs_jq runs natively; guest setjmp hooks; the first 3D scene no longer hangs.
+- SDATA files are decrypted for cellFsSdataOpen (the Workshop no longer crashes on entry).
+- Leaving a sortie (mission end, quitting the AC test) no longer ends in an FMOD heap panic: a
+  scene's first sound-bank allocation waits for the previous scene's banks to be released.
+
+SPU
+- No Inf/NaN in single precision (the SPU has none): scene objects culled by mistake are drawn.
+- Conditional indirect branches apply E/D only when taken; cached chunks are revalidated per
+  written LS line; the float conversion scale is folded; no clock read or locked add per chunk.
+- AOT coverage of the sortie's SPU code: garage ~30 fps, sortie from ~0.2 to ~8-9 fps.
+
+Graphics
+- The D3D11 device is created on the high-performance GPU.
+- Only one of a color target and a depth buffer sharing an address is bound.
+- Up to 1024 inline fragment constants.
+- The RSX waits on a jump to itself instead of spinning.
+- Cube maps the game renders are assembled from their face surfaces (the AC is lit in the garage).
+
+Input
+- Verdict Day's controls for the keyboard defaults (old For Answer defaults are migrated);
+  cellPadSetPortSetting is honoured, so L2/R2 pressure reaches the game: the mouse buttons fire
+  the arm units.
+- The mouse turns and looks as the right stick; keys bound to a stick direction move the stick,
+  also in menus (the Sortie map cursor and W/A/S/D in missions).
+
+Tools
+- ACVD_CTRL control file and `tools/ctl.ps1` for scripted test runs; HLE/LLE call logs only with
+  `--trace-hle`.
+
 ## 0.8.0-acvd (2026-11-15) — Stage 2.2: ACVD Bring-up & Strict Execution
 
 First end-to-end static recompilation and native execution of **ARMORED CORE: VERDICT DAY** (PS3, BLUS31194 / BLES01898) on 64-bit Windows with Direct3D 11.
