@@ -38,6 +38,8 @@ bool exclusive_active();
 bool exclusive_mode_size(int* w, int* h);
 // Copies the last presented frame to CPU memory (RGBA8) for captures (waits for the GPU).
 bool read_back_last_frame(std::vector<u8>& rgba, u32& w, u32& h);
+// DIAG: save the next presented frame to path (on the presenting thread).
+void request_shot(const std::string& path);
 // Captures without stalling the frame: begin_capture copies the last presented frame into a
 // staging texture; poll_captures (once per frame) reads back the copies the GPU has finished and
 // passes their pixels to `done` (RGBA8, tightly packed).
