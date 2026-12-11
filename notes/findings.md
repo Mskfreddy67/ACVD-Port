@@ -670,16 +670,60 @@ sortie; measure_results.txt has every run).
    idles ~120 ms per frame). Tried and dropped: chunk chaining, restrict, registers in locals,
    AVX2 float slow path. What is left needs bigger work: liveness-based SPU codegen (see above),
    or cheaper waiting in kernel 0's lock-line spin. Highest priority: the game is not playable.
-2. The player's AC is a black silhouette in the garage and in combat (lighting / material, not
-   culling). Most visible rendering bug left.
+2. FIXED (6bc523d, see below): the player's AC was a black silhouette in the garage and in combat.
 3. Launcher / Prepare files must import /dev_flash/sys/external/flashMP3.pic next to
    flashATRAC.pic. Without it FMOD init fails and the game stops before the tutorial question.
    Affects every new install; only the test profile has the file.
-4. Sortie mission selection: not rechecked since the World Menu map started drawing (the
-   2026-12-09 report was with no map). Check that a mission can be picked and started.
+4. FIXED (1b25a7f, see below): a Sortie mission could not be picked with the keyboard (and W/A/S/D
+   did not move the AC in missions).
 5. Assembly view: the AC model was missing and the Intel iGPU driver crashed there (surfaces per
    frame 74 -> 4 since). Recheck on the user's integrated GPU; the RTX 4050 runs are fine.
 6. Intermittent "RSX FIFO fetch from unmapped io offset": not seen since the DMA put ordering fix
    (2026-12-10). Watch for it; reopen with the jump-to-self overwrite as the first suspect.
 7. Cleanup: diagnostic logging (gtrace, t_in_gate) in ppu_runtime.cpp. That file has the user's
    uncommitted changes, so remove it together with them, not separately.
+
+## 2026-12-11: keyboard stick, black AC fixed; how to raise the frame rate
+### Mission map cursor and movement (1b25a7f)
+- W/A/S/D are both MOVE (left stick, [keyboard]) and the menu d-pad ([menu]); menu keys took
+  precedence, so the keyboard never deflected the left stick: the Sortie map cursor (left stick
+  only) did not move and W did not move the AC in missions (checked with a temporary ctl
+  keydown/keyup command, removed; local/diag/ctl_keydown_keyup.diff).
+- First try: stick and d-pad together -> menus moved two steps per press. Kept: keys bound to a
+  stick direction drive only the stick (menus accept it, one step per press); arrows stay d-pad.
+- Checked: World Menu one step per press, area list, cursor onto mission 01 "Dirty Worker",
+  briefing OK/Cancel, the mission starts, W moves the AC (954 m -> 841 m to the target).
+### Black AC (6bc523d)
+- Frame structure (frame dump, local/diag/frame_dump.patch): light pre-pass. Normals into the
+  G-buffer, ~120 light quads into 0xa30000 (the AC is lit there), then the material pass into the
+  fp16 target 0x1ee0000, where the AC turned black; fence and ground with the same pass were fine.
+- Shader probe (temporary: stripes of intermediate values in program 0x03b33f01;
+  local/diag/fp_probe_cube_log_frame_dump.patch): the output was large and negative; traced back
+  to h5 = cube / cube.alpha with the cube sample (tex8, lod ~5) all zero: 0/0 = NaN, and the
+  half-precision clamp turns NaN into -65504 on D3D.
+- The cube maps (128x128 fp16 0x9a and ARGB8 0x85, mips 5) are rendered by the game: every face
+  and level is a render target at the layout's address. texture_surface bound the first face's
+  2D surface as the cube; a 2D view in a cube slot reads zeros.
+- FIX: such cubes are assembled from the face surfaces (all 30 levels found for the ARGB8 cube;
+  the fp16 one has level 0 of each face, the rest generated) and re-copied when a face is
+  rendered again. Garage and arena show the AC with paint, metal and reflections.
+- The user once saw the AC drawn right in an earlier run: plausible when the face surface had
+  been trimmed and the texture read guest memory instead.
+### How to raise the frame rate (proposals, not done)
+Facts: arena ~8.7 fps, ~115-130 ms per frame, all SPU pipeline (4 SPURS kernels at 100% of a host
+thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms/frame; FIFO idle
+~93 ms/frame). The CPU is a Core 5 210H: 4 P-cores with HT (8 threads) + 4 E-cores.
+1. Thread placement (small, first): the four kernel threads may land on E-cores or share a P-core
+   with HT. Put them on separate P-cores (SetThreadSelectedCpuSets), no power throttling
+   (ThreadPowerThrottling off), other threads elsewhere. Measure per-thread core first (ETW or
+   GetCurrentProcessorNumber sampling). Expected: large if they sit on E-cores today.
+2. Kernel 0's lock-line spin (medium): it burns a P-core polling GETLLAR on 0x36f1a080. Detect a
+   getllar loop on an unchanged line and wait for a write to it (WaitOnAddress / short pause)
+   instead; frees a core for workers and the HT sibling.
+3. Profile-guided optimisation of the generated SPU code and the runtime (small-medium): clang
+   -fprofile-generate run in the arena, then -fprofile-use; branchy chunk code usually gains 5-15%.
+4. Liveness-based SPU codegen (large): spurecomp keeps every SPU register in memory (B' showed
+   moving the array does not help); emit per-instruction values and store only registers live at
+   exits. Chunk code is ~46% of SPU time; 15-30% of that could go.
+5. Smaller: write_channel / MFC command path (~8%), xf slow path (~6%, culling fnms with
+   0xffffffff runs it per triangle: a cheaper exponent-255 test).
