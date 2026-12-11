@@ -536,3 +536,21 @@ kept as local/diag/frame_dump.patch (git apply; trigger: create local/testuser/d
   PPU thread ~35% of a core). The frame is likely bound by a wait chain between PPU, SPU jobs and
   the RSX, not by raw SPU speed. Next: measure per frame who waits on whom (PPU waits on SPURS
   job completion / event queues / lwcond, their wake-up latency, the order jobs are submitted).
+
+### Sortie wait chain measured (2026-12-11)
+
+- Per-PPU-thread wait accounting (patch kept in local/diag/ppu_wait_accounting.patch; it wraps
+  lv2 `wait_us` and `sys_timer_usleep`): in sortie every PPU thread is blocked 90–100% of the time.
+  main_thread sits in sys_cond_wait ~81 ms at ~11/s, DrawThread in sys_event_queue_receive
+  ~165 ms per wait (once per frame), and the worker threads (RAYCAST, AI and PATH, CollisionSystem,
+  ActivateGraphics, SmallJobRunner) in sys_semaphore_wait. The PPU is not the bottleneck; it
+  waits for SPURS.
+- SPURS with 5 SPUs instead of 4 (experiment: nSpus raised in _cellSpursAttributeInitialize):
+  6.5 fps vs 6.3 with 4, back to back. More SPU throughput does not help: the chain is serial.
+- Per-SPU-thread gdb samples (40 rounds): three kernels spread over kernel code and many jobs;
+  one kernel spends ~2/3 of its samples in a job at LS 0x13138..0x13368. That code is a lock-line
+  loop: GETLLAR 0x80 bytes into LS 0x80, test a byte at 0x93, PUTLLC (cmd 0xb4), repeat. One job
+  spins on a sync word in main memory (a mutex/semaphore/barrier), so one SPU is busy waiting
+  while the others finish their work. That is the likely serial point of the frame.
+- Next: log the EA that loop polls (ch17/ch18 for cmd 0xd0 at pc 0x131d4) and who writes that
+  line (PPU, another SPU job, or the RSX through a semaphore release), and how late it comes.
