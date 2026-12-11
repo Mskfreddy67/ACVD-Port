@@ -62,50 +62,58 @@ const char* const kKeyboardHead =
     "# Inputs: A-Z, 0-9, F2-F10, F12, Num0-Num9, Space, Enter, Escape, Tab, Backspace, Shift, Ctrl,\n"
     "#   Alt, Up, Down, Left, Right, Home, End, PageUp, PageDown, Insert, Delete, CapsLock, Mouse1\n"
     "#   (left), Mouse2 (right), Mouse3 (middle), Mouse4, Mouse5, WheelUp, WheelDown\n"
-    "# Mouse buttons and the wheel count while the game window has the mouse (click into it). In\n"
-    "# missions a control's keys do its TYPE A action (cross: right weapon, ...) whatever key type the\n"
-    "# game is set to; the mouse turns and looks ([mouse] mode).\n";
+    "# Mouse buttons and the wheel count while the game window has the mouse (click into it). A\n"
+    "# control's keys press that controller button, whatever the game's Controls screen assigns to\n"
+    "# it; the mouse turns and looks ([mouse] mode).\n";
 
 const char* const kKeyboardDefaults =
-    "# What the controls do follows the game's control TYPE A (SYSTEM > CONTROL OPTIONS > KEY\n"
-    "# CONFIGURATION).\n"
+    "# What the controls do follows Verdict Day's default controls (Workshop > Settings > Controls).\n"
     "# MOVE (left stick)\n"
     "lstick_up = W\n"
     "lstick_down = S\n"
     "lstick_left = A\n"
     "lstick_right = D\n"
-    "# SIGHT (right stick: turn, look up and down) from the keys; the mouse turns and looks\n"
+    "# LOOK UP / DOWN, ROTATE (right stick) from the keys; the mouse turns and looks\n"
     "rstick_up = I, Num8\n"
     "rstick_down = K, Num5\n"
     "rstick_left = J, Num4\n"
     "rstick_right = L, Num6\n"
-    "# R3: reset view\n"
-    "r3 = V\n"
-    "# BOOST: boost (hold to rise), quick boost, over boost\n"
-    "l2 = Space\n"
-    "r2 = Shift\n"
-    "triangle = Ctrl\n"
-    "# WEAPON: left arm (Square), right arm (Cross), shoulder (Circle); switch left / right arm\n"
-    "# weapon (L1 / R1; hold: reload)\n"
-    "square = Mouse1\n"
-    "cross = Mouse2\n"
-    "circle = C\n"
-    "l1 = Q\n"
+    "# WEAPONS: use left arm unit (L2; scan mode: spot), right arm unit (R2; scan mode: scan),\n"
+    "# shoulder unit (R1); bay shift / ultimate weapon (Triangle)\n"
+    "l2 = Mouse1\n"
+    "r2 = Mouse2\n"
     "r1 = E\n"
-    "# LOCK: lock on target (L3; hold to switch the lock mode)\n"
-    "l3 = Mouse3\n"
-    "# START (pause), SELECT, D-pad\n"
+    "triangle = C\n"
+    "# BOOST: boost on / off (L1), jump / boost drive (Cross), high boost / boost charge (Square),\n"
+    "# glide boost (L3)\n"
+    "l1 = Q\n"
+    "cross = Space\n"
+    "square = Shift\n"
+    "l3 = Ctrl, Mouse3\n"
+    "# Recon unit (Circle), change mode: scan mode (R3)\n"
+    "circle = F\n"
+    "r3 = V\n"
+    "# START (pause), SELECT, D-pad (down: purge arm unit, left: buzzer, right: text chat)\n"
     "start = Tab, Escape\n"
     "select = Enter\n"
     "up = Up\n"
     "down = Down\n"
     "left = Left\n"
     "right = Right\n"
-    "# Key-only actions in missions, the controller's button combinations: purge the right, left or\n"
-    "# shoulder weapon (both weapon switches and the weapon's button; no keys until you choose them)\n"
+    "# Key-only button combinations (For Answer's purges; Verdict Day purges with D-pad down): no keys\n"
+    "# until you choose them\n"
     "purge_right_weapon =\n"
     "purge_left_weapon =\n"
     "purge_shoulder_weapon =\n";
+
+// The defaults before Verdict Day's controls (the For Answer layout: clicks on Square / Cross, which
+// boost here): a file whose bindings are still exactly these takes the defaults above.
+const char* const kForAnswerKeyboardDefaults =
+    "lstick_up = W\nlstick_down = S\nlstick_left = A\nlstick_right = D\n"
+    "rstick_up = I, Num8\nrstick_down = K, Num5\nrstick_left = J, Num4\nrstick_right = L, Num6\nr3 = V\n"
+    "l2 = Space\nr2 = Shift\ntriangle = Ctrl\nsquare = Mouse1\ncross = Mouse2\ncircle = C\nl1 = Q\nr1 = E\n"
+    "l3 = Mouse3\nstart = Tab, Escape\nselect = Enter\nup = Up\ndown = Down\nleft = Left\nright = Right\n"
+    "purge_right_weapon =\npurge_left_weapon =\npurge_shoulder_weapon =\n";
 
 // The defaults of 0.1 and 0.2: a file whose bindings are still exactly these takes the defaults
 // above (bindings the player changed stay).
@@ -135,7 +143,7 @@ const char* const kMenuDefaults =
     "l1 = Q\n"
     "r1 = E\n"
     "# The other buttons the game's menus use (GARAGE in the hub, FULL / SORT in SCHEMATICS, ...); keys\n"
-    "# not listed in this section keep their mission meaning in menus (Ctrl Triangle, C Circle, V R3)\n"
+    "# not listed in this section keep their mission meaning in menus (C Triangle, Shift Square, V R3)\n"
     "triangle = R\n"
     "square = F\n"
     "l2 = Z\n"
@@ -257,8 +265,12 @@ Ini load_or_create(const std::filesystem::path& file, std::vector<std::string>* 
     add_missing("display", kDisplay);
     add_missing("mouse", kMouse);
     add_missing("keyboard", std::string(kKeyboardHead) + kKeyboardDefaults);
-    // Bindings still at the defaults of 0.1 / 0.2: the current defaults (the section with its notes).
-    if (bindings_of(ini, "keyboard") == bindings_of(Ini::parse(std::string("[keyboard]\n") + kOldKeyboardDefaults), "keyboard")) {
+    // Bindings still at the defaults of 0.1 / 0.2 or the For Answer layout: the current defaults
+    // (the section with its notes).
+    auto at_defaults = [&](const char* d) {
+      return bindings_of(ini, "keyboard") == bindings_of(Ini::parse(std::string("[keyboard]\n") + d), "keyboard");
+    };
+    if (at_defaults(kOldKeyboardDefaults) || at_defaults(kForAnswerKeyboardDefaults)) {
       ini = Ini::parse(with_keyboard_section(ini.text(), std::string(kKeyboardHead) + kKeyboardDefaults));
       changed = true;
       note("settings: keyboard bindings were the earlier defaults: now the current defaults");
