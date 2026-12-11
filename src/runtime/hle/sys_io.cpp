@@ -303,7 +303,16 @@ s32 cellPadGetInfo2(Ptr<PadInfo2> info) {
   info->system_info = sysdlg::active() ? 1 : 0;
   return CELL_OK;
 }
+// CELL_PAD_SETTING_PRESS_ON (2) / SENSOR_ON (4): the game asks for the pressure / motion data this
+// way as well as with cellPadSetPressMode; without it the triggers read as not pressed.
 s32 cellPadSetPortSetting(u32 port, u32 setting) {
+  std::lock_guard lk(g_mu);
+  if (!g_init) return PAD_ERR_UNINITIALIZED;
+  if (port >= g_max) return PAD_ERR_INVALID_PARAMETER;
+  g_press_mode[port] = (setting >> 1) & 1;
+  g_sensor_mode[port] = (setting >> 2) & 1;
+  g_have_last[port] = false;
+  LOG_I("pad", "cellPadSetPortSetting(%u, 0x%x)", port, setting);
   return CELL_OK;
 }
 s32 cellPadGetCapabilityInfo(u32 port, Ptr<be32> info) {
