@@ -933,3 +933,15 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
 - Not fixed: sound distortion in combat. In run 20261212-130716 port 0 had ~600 of ~960 blocks
   per 5 s unwritten in time (late / missed) while the frame rate was 11-28 fps; none at 30 fps.
   The game's FMOD mixer does not keep up when the frame is slow: the FPS work addresses it.
+
+## 2026-12-12: no music (cellSysutilGetBgmPlaybackStatus)
+- No BGM anywhere: FMOD's "BGM status query thread" polls cellSysutilGetBgmPlaybackStatus once a
+  second and mutes the game's music while the XMB player reports PLAY. Our stub wrote a be32 0
+  into the first 4 bytes, i.e. playerState 0 (= PLAY) and enableState 0 (ENABLE).
+- The real API fills CellSysutilBgmPlaybackStatus (0x28 bytes): +0 playerState (0 PLAY, 1 STOP),
+  +1 enableState (0 ENABLE, 1 DISABLE), +2 contentId[16], +0x20 currentFadeRatio. Found via
+  OveredV (ACV), patch 0029; RPCS3 does the same.
+- Fix: zero the struct, playerState 1 (STOP), enableState 0.
+- Checked on the start screen ("Start Game", no input): before, a short sound and then 100% silent
+  (run 20261212-150233); after, continuous sound, silent 0%, rms about -22 dBFS (run
+  20261212-145914). The user hears the music.

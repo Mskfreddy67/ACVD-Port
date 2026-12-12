@@ -143,8 +143,22 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf, u32 bufsize) {
   if (bufsize) write_cstr(buf, s, bufsize);
   return CELL_OK;
 }
-s32 cellSysutilGetBgmPlaybackStatus(Ptr<be32> status) {
-  if (status) *status = 0; // Stopped
+// CellSysutilBgmPlaybackStatus (0x28 bytes). playerState: 0 PLAY, 1 STOP; enableState:
+// 0 ENABLE, 1 DISABLE. FMOD's "BGM status query thread" polls this once a second and
+// mutes the game's own music while the XMB player reports PLAY.
+struct BgmPlaybackStatus {
+  u8 playerState, enableState;
+  char contentId[16];
+  u8 reserved[14];
+  be32 currentFadeRatio;
+  u8 reserved2[4];
+};
+static_assert(sizeof(BgmPlaybackStatus) == 0x28);
+s32 cellSysutilGetBgmPlaybackStatus(Ptr<BgmPlaybackStatus> status) {
+  if (!status) return s32(0x8002b101);  // CELL_SYSUTIL_ERROR_VALUE
+  std::memset(status.get(), 0, sizeof(BgmPlaybackStatus));
+  status->playerState = 1;  // STOP: no XMB music playing
+  status->enableState = 0;  // ENABLE
   return CELL_OK;
 }
 s32 cellMsgDialogOpenErrorCode(u32 errorCode, u32 cb, u32 userdata, u32 extParam) {
