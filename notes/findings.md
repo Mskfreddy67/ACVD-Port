@@ -912,3 +912,24 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   base 9.26 / 9.23 / 9.14 (mean 9.21), native Edge 16.21 / 16.34 / 16.29 (mean 16.28): +76.8%.
   The short profiled runs showed less (~10-11 fps): the profiler itself costs time per chunk.
 - Edge run: audio 0 underruns, peak -7.6 dBFS; no errors in the log; the sortie loads and runs.
+
+## 2026-12-12: game quits after a mission (the 200 ms wait was not enough)
+- The user's run 20261212-130716: mission completed, then the same Dantelion2 panic in
+  MOFmodCallback.cpp(800) (heap 4124, allocSize 29432, MaxFree 27904) after the 200 ms wait.
+- Counting the live sample data (diagnostic, local/diag/fmod_live_bytes_wait.patch): leaving the
+  mission 8.8 MB of the ~10 MB heap were held and not one release came in 3 s of waiting (run
+  20261212-132024): main_thread loads the menu's banks before the mission's are released, so no
+  wait helps. (The 3 s wait also delayed the arena's load for nothing.)
+- Fix (fmod_memory.cpp): the heap's own alloc inside the sample-data callback (virtual call at
+  0x01505614, vtable slot 44 of the heap at singleton+4) returning 0 is answered with a block from
+  runtime memory (vm::alloc, main area); the release callback for such a block frees it there;
+  a realloc of such a block (site 0x0150527c, slot 52) moves it within that memory. Logged as
+  "the heap is full; N bytes served outside it".
+- Checked: a forced-spill test (every 8th sample allocation served outside): arena sound fine,
+  163 such blocks released on quitting the AC test, menu sounds play. The user then finished a
+  mission: Mission Report shown, no panic (run 20261212-133658). Entering the sortie already
+  spilled 2.6 MB there; after the second sortie 5.8 MB were outside: watch for growth over a long
+  session.
+- Not fixed: sound distortion in combat. In run 20261212-130716 port 0 had ~600 of ~960 blocks
+  per 5 s unwritten in time (late / missed) while the frame rate was 11-28 fps; none at 30 fps.
+  The game's FMOD mixer does not keep up when the frame is slow: the FPS work addresses it.
