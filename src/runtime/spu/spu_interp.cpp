@@ -9,7 +9,10 @@
 #include <filesystem>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
+
+#include <immintrin.h>
 
 #include "common/file.h"
 #include "ppu/ppu_recomp.h"
@@ -162,6 +165,55 @@ bool self_branch(const Thread& t, u32 pc) {
   return false;
 }
 
+// ---- job queue TrySync: a read-only wait ----
+// The HighGraphics dispatcher (SPURS kernel 0) hands its EdgeGeometry jobs to a cellSpursJobQueue
+// and then calls cellSpursJobQueuePort2TrySync in a tight loop until they are done. Every call
+// that returns EAGAIN still takes and drops the lock byte of the queue's line (two PUTLLCs), so
+// at ~600k calls/s the line changes ~1.2M times/s and the workers' PUTLLCs on that line (the
+// finished-job count) fail and retry (25-30% of them in the arena; run 20261212-065331).
+// Here the call first waits, reading the line only, while it would return EAGAIN; then the
+// game's own TrySync runs as before. The idea comes from OveredV (the Armored Core V port,
+// acv_hook_jq_trysync; the same library code there sits 0x180 lower in LS).
+constexpr u32 kTrySyncPc = 0x13360;  // il $4, 0; br <lock-and-call at 0x13138>
+constexpr u32 kTrySyncCode[] = {0x40800004u, 0x327fba80u};
+constexpr u32 kLockCallPc = 0x13138;
+constexpr u32 kLockCallCode[] = {0x40800006u, 0x12003f91u, 0x41402087u, 0x24ffc0d0u, 0x040001d0u, 0x24ff00d3u,
+                                 0x60850887u, 0x24004080u, 0x7801a805u, 0x24ff80d1u, 0x04000253u, 0x24ff40d2u};
+
+bool code_is(const Thread& t, u32 pc, const u32* words, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if (__builtin_bswap32(*reinterpret_cast<const u32*>(t.ls + pc + 4 * i)) != words[i]) return false;
+  return true;
+}
+
+// The queue header (big endian): +0x00 bit 31 a flag, bits 0-28 the finished count (signed);
+// +0x10 the count waited for; +0x16 the lock byte. Same test as the game's code.
+bool trysync_would_wait(const u8* p) {
+  const u32 w0 = __builtin_bswap32(__atomic_load_n(reinterpret_cast<const u32*>(p), __ATOMIC_ACQUIRE));
+  const u32 w4 = __builtin_bswap32(__atomic_load_n(reinterpret_cast<const u32*>(p + 0x10), __ATOMIC_ACQUIRE));
+  const u8 lock = __atomic_load_n(p + 0x16, __ATOMIC_ACQUIRE);
+  if (lock != 0 || (w0 & 0x80000000u) || w4 > 0x0FFFFFFFu) return false;  // busy / invalid: the game's code says so
+  return s32(w0 << 3) >> 3 < s32(w4);
+}
+
+// Called with t.pc at TrySync's entry. Waits (at most ~0.2 ms) while the queue is not done.
+void trysync_wait(Thread& t) {
+  const u32 eah = t.gpr[3].u32x[3], eal = t.gpr[3].u32x[2];
+  if (eah != 0 || (eal & 127) != 0 || eal < 0x10000) return;
+  if (!code_is(t, kTrySyncPc, kTrySyncCode, 2) || !code_is(t, kLockCallPc, kLockCallCode, 12)) return;
+  const u8* p = ppu::mem() + eal;
+  if (!trysync_would_wait(p)) return;
+  const u32 ev0 = __atomic_load_n(&t.event_stat, __ATOMIC_RELAXED);
+  u32 spin = 16;
+  for (int i = 0; i < 64; ++i) {
+    for (u32 k = 0; k < spin; ++k) _mm_pause();
+    if (!trysync_would_wait(p) || t.stop_request.load(std::memory_order_relaxed)) return;
+    if ((__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & t.event_mask) & ~ev0) return;  // a new event
+    if (spin < 256) spin <<= 1;
+    else if ((i & 7) == 7) std::this_thread::yield();
+  }
+}
+
 // ---- interpreter ----
 // Executes from t.pc until control leaves straight-line flow (taken branch, call, indirect
 // branch, resumed stop) or `budget` instructions have run. Returns false if the thread stops.
@@ -308,6 +360,7 @@ void interpret(Thread& t) {
       t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
       continue;
     }
+    if (t.pc == kTrySyncPc) trysync_wait(t);
     const spu_gen::Chunk* c = lookup(t, t.pc);
     if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
     if (c) {

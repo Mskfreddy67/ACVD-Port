@@ -787,3 +787,21 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   Only learned labels are held: holding every label stalled ACV's combat for ~150 ms.
 - The user confirmed: objects no longer vanish. Sound (no underruns, mission audio at -7.6 dBFS
   peak), the menus and the sortie load are fine. FPS within the noise: notes/perf-roadmap.md.
+
+## 2026-12-12: kernel 0 waits on the job queue reading only (roadmap step 2)
+- Counted the atomics on the job queue line 0x36f1a080 (temporary diagnostic, removed): in 5 s
+  SPURS kernel 0 called cellSpursJobQueuePort2TrySync (LS 0x13360, from 0xb84c; it sets
+  il $4, 0 and branches to the lock-and-call helper at 0x13138) ~3M times: GETLLAR at 131d4,
+  PUTLLC setting the lock byte +0x16 at 13224, GETLLAR 13278, PUTLLC clearing it at 132e0, a
+  GETLLAR at 13b64. Only ~2000 of those found the jobs done. SPU1-3's PUTLLCs on the finished
+  count (+0x00, pc 03448) failed 25-30% of the time: our PUTLLC compares the whole line with the
+  reservation, and kernel 0 changed it ~1.2M times/s. PushJob2 is at 0x13110 (from 0xb81c,
+  0xb890), ~17k/s.
+- The library code is OveredV's (ACV) at +0x180: TrySync 0x131E0 there, PushJob2 0x12F90.
+- Fix (spu_interp.cpp, "job queue TrySync"): when an SPU enters 0x13360 and the code there and at
+  0x13138 matches, the dispatcher reads the header (+0x00 flag and finished count, +0x10 count
+  waited for, +0x16 lock) and while the call would return EAGAIN waits with pause / yield, up to
+  ~0.2 ms or a new event, reading only; then the game's TrySync runs unchanged (so a wrong guess
+  only costs time). TrySync calls ~500/s instead of ~600k/s.
+- Arena: +7.1% raw, +4.4% +- 1.4% adjusted for background load (notes/perf-roadmap.md). Sound
+  (no underruns), menus and the sortie load are fine.

@@ -43,7 +43,7 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 | # | Step | State | FPS before | FPS after | Change | Commit / patch | Conclusion |
 |---|------|-------|-----------:|----------:|-------:|----------------|------------|
 | 1 | ZPASS, label 0x520 deferred | done | 6.94 | 7.29 | within noise | step 1 commit; local/diag/step1_zpass_hold_label.patch | Objects no longer vanish (user checked). Same-load pairs +0.4%, +2.4%. Kept: a bug fix, criterion "FPS not down more than ~3-5%" |
-| 2 | SPU0 read-only wait | not started | | | | | |
+| 2 | SPU0 read-only wait | done | 8.16 | 8.74 | +7.1% raw, +4.4% ± 1.4% load-adjusted | step 2 commit; local/diag/step2_trysync_wait.patch | TrySync calls 600k/s -> ~500/s. Load-adjusted below the 5% bar; kept by the user's decision |
 | 3 | Measure the job cost | not started | | | | | |
 | 4 | SIMD SPU float fast path | not started | | | | | |
 | 5 | Vector width 128, DAZ/FTZ | not started | | | | | |
@@ -67,5 +67,11 @@ programs used 6-34% CPU (the rule says under 5%), so single runs vary by ~+-20%:
   Pairs with the same background load: 7.55 -> 7.58 (+0.4%), 6.70 -> 6.86 (+2.4%).
 - Labels are held 7-8 ms on average (max ~18 ms), ~950 per second in the arena; none reached the
   200 ms limit in those runs (one did in the first test run, during the arena's loading).
+- Step 2 (2026-12-12), 6 pairs, base / change (other programs' CPU):
+  8.25 (16.0%) / 8.18 (15.5%), 8.40 (8.5%) / 9.04 (7.3%), 8.40 (7.0%) / 9.33 (4.7%),
+  8.10 (11.9%) / 9.31 (4.8%), 7.16 (22.0%) / 8.49 (11.4%), 8.63 (5.9%) / 8.06 (14.6%).
+  Means 8.16 / 8.74 (+7.1%). The change's runs had less background load: a least-squares fit
+  (fps = a + k * load + d * change) gives k = -0.092 fps per %, d = +0.38 +- 0.12 fps, +4.4% at
+  7% load. Below the 5% bar; the user chose to keep it.
 - The measure script once copied the build while the previous game still held acvd.exe, so a
   whole round ran the base build twice; it now waits and checks the copy's hash.
