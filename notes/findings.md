@@ -827,3 +827,18 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   of the Edge jobs is the cost: step 6 (native Edge functions) is justified, steps 4-5 (SPU
   float paths, vector width) act on the same code. The workers' 20% idle points at kernel 0's
   feeding (PushJob2 spin; OveredV's acv_hook_jq_push).
+
+## 2026-12-12: the Edge job's cost by function (roadmap step 6, analysis)
+- The EdgeGeometry job is at eboot.elf file offset 0x1b6fc00 (~0xAD00 bytes; ACV's is 0xAC20).
+  It runs in two LS slots: A at 0x7c00, B at 0x34300 (ACV 0x34380). Functions (brsl $0
+  targets) sit at the same offsets as in OveredV's ACV job: NormalizeUniformTable +0xB60,
+  TransformVertexesForCull +0x45E0, the cull function +0x49C0 (calls the transform at +0x5408,
+  then its triangle loop at +0x540C), DecompressVertexes +0x7388 (calls +0x6768), SkinVertexes
+  +0x8060; +0x69F0 (called from the job's main at +0x5618) has no OveredV hook.
+- Chunk time by entry pc (local/diag/step6_function_profile.patch, removed), kernel 1, 5 s in the
+  arena, 3099 ms of chunk code, both slots summed:
+  NormalizeUniformTable 776 ms (25.0%), SkinVertexes 749 (24.2%), TransformVertexesForCull 514
+  (16.6%), cull triangle loop 368 (11.9%), +0x69F0 109 (3.5%), DecompressVertexes 100 (3.2%)
+  + its +0x6768 62 (2.0%); the JobQueue module and kernel the rest (~14%).
+- Per job (~24.5k jobs per 5 s per worker): normalize ~32 us, skin ~31, transform ~21, cull ~15.
+  OveredV's native versions cut normalize by 69% and transform by 74% (its notes).
