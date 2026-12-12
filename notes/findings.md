@@ -861,3 +861,22 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
 - Arena, short runs (profiler of step 3, not kept): normalize ~32 us per job in SPU code ->
   5.5 us native. Busy time per job 153 -> 134-143 us (single runs vary ~8%). Arena and Assembly
   screenshots unchanged.
+
+## 2026-12-12: native edgeGeomTransformVertexesForCull (roadmap step 6, 2/3)
+- The SPU code is software-pipelined, so its order of operations was read off a symbolic run
+  (local/diag/perf_tools/spu_symx.py: concrete addresses and context, symbolic floats; prints
+  the expression of every output word; spu_edis.py lists the eboot's words with op names).
+- VD's version: M = VP * (L with a row 0 0 0 1) as fm, fma, fma, fma per row; per vertex
+  c = fma(z, M2, fma(y, M1, fma(x, M0, M3))) for x, y, z, w; r = frest(w), inv = fma(fnms(r, w,
+  1), r, r); screen = fma((c * inv) ^ sign(w), scale, offset); flags as in OveredV (bit 7..1:
+  x > max, min > x, y, y, z, z, w > 0); output {x, y, flags, 0}; no -0 flush (ACV had one).
+  Count = 32 bits at +0x06 & 0x3ffff, output table index = byte 0 & 15. It also saves $80, $126
+  and $1 below the stack: the native version writes the same bytes.
+- Zero vertexes: the pipelined loop runs once and stores values left in registers; that case is
+  left to the SPU code.
+- Self-test: random contexts and positions (edge bit patterns, near the camera plane, in place),
+  the whole LS compared, 1M vertexes per slot: 0 differences.
+- SSE with the runtime's xf_fix was ~10 us per job; eight vertexes with AVX while no operand or
+  result has exponent 255 (xf_fix then returns the plain IEEE result): 3x faster.
+- Arena, short run: busy time per job 136 (normalize only) -> 111 us; native 8.9 us per job for
+  both functions. Arena and Assembly screenshots unchanged.
