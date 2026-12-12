@@ -46,7 +46,7 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 | 2 | SPU0 read-only wait | done | 8.16 | 8.74 | +7.1% raw, +4.4% ± 1.4% load-adjusted | step 2 commit; local/diag/step2_trysync_wait.patch | TrySync calls 600k/s -> ~500/s. Load-adjusted below the 5% bar; kept by the user's decision |
 | 3 | Measure the job cost | done (measurement) | | | | local/diag/step3_spu_time_profiler.patch | Per job ~204 us on a worker: job code ~135 (66%), overhead ~27 (13%: JQ module 4.5, channels 11, dispatcher 12), idle waiting for work ~41 (20%). Job code dominates: step 6 is justified |
 | 4 | SIMD SPU float fast path | not started | | | | | |
-| 5 | Vector width 128, DAZ/FTZ | not started | | | | | |
+| 5 | Vector width 128, DAZ/FTZ | dropped | 8.44 | 8.34 | -1.2% (noise) | local/diag/step5_vector_width_128.patch | DAZ/FTZ were already set (interpret() sets MXCSR 0xE040). -mprefer-vector-width=128 on the SPU code: no gain, reverted |
 | 6 | Native Edge hooks | not started | | | | | |
 | 7 | Native JobQueue runner | not started | | | | | |
 
@@ -73,5 +73,7 @@ programs used 6-34% CPU (the rule says under 5%), so single runs vary by ~+-20%:
   Means 8.16 / 8.74 (+7.1%). The change's runs had less background load: a least-squares fit
   (fps = a + k * load + d * change) gives k = -0.092 fps per %, d = +0.38 +- 0.12 fps, +4.4% at
   7% load. Below the 5% bar; the user chose to keep it.
+- Step 5 (2026-12-12), done before step 6 (the user's order; step 4 postponed until after 6):
+  base 8.75 / 8.35 / 8.21, change 8.40 / 8.38 / 8.25, other programs 2-7%.
 - The measure script once copied the build while the previous game still held acvd.exe, so a
   whole round ran the base build twice; it now waits and checks the copy's hash.
