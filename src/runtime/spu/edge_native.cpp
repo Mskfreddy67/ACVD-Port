@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <vector>
@@ -51,9 +52,54 @@ u64 code_hash(const u8* p, size_t n) {
 }
 
 // ---- SPU single precision on four lanes, as the recompiled code computes it ----
-inline __m128 fm(__m128 a, __m128 b) { return ops::xf_fix(2, a, b, b, _mm_mul_ps(a, b)); }
-inline __m128 fma(__m128 a, __m128 b, __m128 c) { return ops::xf_fix(3, a, b, c, _mm_fmadd_ps(a, b, c)); }
-inline __m128 fnms(__m128 a, __m128 b, __m128 c) { return ops::xf_fix(5, a, b, c, _mm_fnmadd_ps(a, b, c)); }
+// (always inlined: called out of line, every __m128 goes through memory on this ABI, 3x slower)
+// ops::xf_slow on all four lanes at once: the same decoding to double, the same double
+// arithmetic (round toward zero, as the SPU threads' MXCSR sets it; the products are exact) and
+// the same encoding, so the same bits. Used for lanes with exponent 255, which in some job data
+// (tangent tables of meshes without tangents) is most of them.
+inline __m256d xf_dec4(__m128i b) {
+  const __m256i w = _mm256_cvtepu32_epi64(b);
+  const __m256i e = _mm256_and_si256(_mm256_srli_epi64(w, 23), _mm256_set1_epi64x(0xff));
+  const __m256i d = _mm256_or_si256(
+      _mm256_or_si256(_mm256_slli_epi64(_mm256_srli_epi64(w, 31), 63), _mm256_slli_epi64(_mm256_add_epi64(e, _mm256_set1_epi64x(1023 - 127)), 52)),
+      _mm256_slli_epi64(_mm256_and_si256(w, _mm256_set1_epi64x(0x7fffff)), 29));
+  return _mm256_castsi256_pd(_mm256_andnot_si256(_mm256_cmpeq_epi64(e, _mm256_setzero_si256()), d));
+}
+inline __m128i xf_enc4(__m256d v) {
+  const __m256i d = _mm256_castpd_si256(v);
+  const __m256i s = _mm256_slli_epi64(_mm256_srli_epi64(d, 63), 31);
+  const __m256i e = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(d, 52), _mm256_set1_epi64x(0x7ff)), _mm256_set1_epi64x(1023 - 127));
+  __m256i r = _mm256_or_si256(_mm256_or_si256(s, _mm256_slli_epi64(e, 23)), _mm256_and_si256(_mm256_srli_epi64(d, 29), _mm256_set1_epi64x(0x7fffff)));
+  const __m256i over = _mm256_cmpgt_epi64(e, _mm256_set1_epi64x(255));
+  r = _mm256_blendv_epi8(r, _mm256_or_si256(s, _mm256_set1_epi64x(0x7fffffff)), over);
+  r = _mm256_andnot_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(1), e), r);  // e <= 0: +0
+  // The low 32 bits of each 64-bit lane, in order.
+  const __m256i lo = _mm256_permutevar8x32_epi32(r, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
+  return _mm256_castsi256_si128(lo);
+}
+[[gnu::noinline]] __m128 xf_vec(int op, __m128 a, __m128 b, __m128 c, __m128 r) {
+  const __m128i e = _mm_set1_epi32(0x7f800000);
+  auto big = [&](__m128 x) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(x), e), e); };
+  const __m128i m = _mm_or_si128(_mm_or_si128(big(a), big(b)), _mm_or_si128(big(c), big(r)));
+  const __m256d x = xf_dec4(_mm_castps_si128(a)), y = xf_dec4(_mm_castps_si128(b)), z = xf_dec4(_mm_castps_si128(c));
+  __m256d v;
+  switch (op) {
+    case 2: v = _mm256_mul_pd(x, y); break;
+    case 3: v = _mm256_add_pd(_mm256_mul_pd(x, y), z); break;
+    default: v = _mm256_sub_pd(z, _mm256_mul_pd(x, y)); break;  // 5
+  }
+  return _mm_castsi128_ps(_mm_blendv_epi8(_mm_castps_si128(r), xf_enc4(v), m));
+}
+[[gnu::always_inline]] inline __m128 xf(int op, __m128 a, __m128 b, __m128 c, __m128 r) {
+  const __m128i e = _mm_set1_epi32(0x7f800000);
+  auto big = [&](__m128 x) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(x), e), e); };
+  const __m128i m = _mm_or_si128(_mm_or_si128(big(a), big(b)), _mm_or_si128(big(c), big(r)));
+  if (__builtin_expect(_mm_testz_si128(m, m), 1)) return r;
+  return xf_vec(op, a, b, c, r);
+}
+[[gnu::always_inline]] inline __m128 fm(__m128 a, __m128 b) { return xf(2, a, b, b, _mm_mul_ps(a, b)); }
+[[gnu::always_inline]] inline __m128 fma(__m128 a, __m128 b, __m128 c) { return xf(3, a, b, c, _mm_fmadd_ps(a, b, c)); }
+[[gnu::always_inline]] inline __m128 fnms(__m128 a, __m128 b, __m128 c) { return xf(5, a, b, c, _mm_fnmadd_ps(a, b, c)); }
 inline __m128 frest(__m128 a) { return _mm_div_ps(_mm_set1_ps(1.0f), a); }
 inline __m128i fcgt(__m128 a, __m128 b) { return _mm_cmpgt_epi32(ops::xf_key(a), ops::xf_key(b)); }
 inline u32 be32(const u8* p) {
@@ -361,6 +407,159 @@ bool transform(Thread& t) {
   return true;
 }
 
+// ---- edgeGeomSkinVertexes(EdgeGeomSpuContext* ctx, void* matrices, u32 matrix_count) ----
+// Verdict Day uses one kind of skinning (a run on 2026-12-12 counted every call): one bone per
+// vertex, uniform scaling (flavor 5), 3x4 row-major matrices, a position, a normal and a tangent
+// table. Only that kind runs here; any other is left to the SPU code. The SPU code
+//  - rewrites each matrix in place into Edge's diagonal layout: (m00 m11 m22 m03),
+//    (m01 m12 m20 m13), (m02 m10 m21 m23);
+//  - per vertex (rows 0 .. count rounded up to 4) takes the bone index from byte 3 of the normal
+//    table's row and transforms with m0 = (m00 m11 m22 1), m1 = (m01 m12 m20 0),
+//    m2 = (m02 m10 m21 0), t = (m03 m13 m23 0) and rot1 = (y z x w), rot2 = (z x y w):
+//    position = fma(rot2(p), m2, fma(rot1(p), m1, fma(p, m0, t))), normal and tangent the same
+//    with fm(v, m0) first;
+//  - normalizes the tangent and the normal table (edgeGeomNormalizeUniformTable, count);
+//  - sets the context's free pointer (+0x58) to the matrices and saves $0 in the caller's frame.
+// It also uses the stack below $1 and the extra uniform table (table 3 for cfg0 0x83) as scratch
+// for the vertexes' matrices; those bytes are dead once it returns and are not written here.
+constexpr u32 kSkinLen = 0x1100;  // through its last return (bi $0 at +0x9158) and an lnop
+constexpr u64 kSkinHash = 0x4feeebf0bfc8c12aull;
+constexpr u32 kGetterOff = 0x1f8;  // returns the context's position table (+0x5c); skin calls it
+constexpr u64 kGetterHash = 0x7205a0679ee8a62eull;
+
+inline __m128 rot1(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); }
+inline __m128 rot2(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); }
+
+bool code_ok(Thread& t, u32 pc, u32 len, u64 hash);
+
+bool skin(Thread& t) {
+  const u32 base = t.pc - kSkinOff;
+  if (!code_ok(t, base + kNormalizeOff, kNormalizeLen, kNormalizeHash) || !code_ok(t, base + kGetterOff, 16, kGetterHash))
+    return false;
+  const u32 eg = t.gpr[3].u32x[3], mats = t.gpr[4].u32x[3], mcnt = t.gpr[5].u32x[3];
+  if ((eg & 15) || eg > kLsSize - 0x180) return false;
+  u8* c = t.ls + eg;
+  const u8 cfg0 = c[0];
+  // cfg0 0x83 as in every call seen (its low bits pick the scratch table); flavor 5; matrices 3x4.
+  if (cfg0 != 0x83 || (c[6] & 15) != 5 || c[7] != 0) return false;
+  if (mcnt == 0 || mcnt > 256 || (mats & 15) || mats >= kLsSize || mcnt * 48 > kLsSize - mats) return false;
+  const u32 count = (u32(c[8]) << 8) | c[9];
+  if (count == 0) return false;
+  const u32 n4 = (count + 3) & ~3u, n8 = (count + 7) & ~7u;
+  const u32 pos = be32(c + 0x5c), nrm = be32(c + 0x60), tan = be32(c + 0x64);
+  if (be32(c + 0x68) != 0 || !pos || !nrm || !tan) return false;
+  // The scratch table (a row per vertex; the first 8 vertexes go on the stack) must not overlap
+  // the others either.
+  const u32 scratch = be32(c + 0x1c);
+  struct Range {
+    u32 a, n;
+  } const r[] = {{pos, n4 * 16}, {nrm, n8 * 16}, {tan, n8 * 16}, {mats, mcnt * 48}, {eg, 0x180}, {scratch, n4 * 16}};
+  for (const Range& x : r)
+    if ((x.a & 15) || x.a >= kLsSize || x.n > kLsSize - x.a) return false;
+  for (u32 i = 0; i < 6; ++i)
+    for (u32 j = i + 1; j < 6; ++j)
+      if (r[i].a < r[j].a + r[j].n && r[j].a < r[i].a + r[i].n) return false;
+  const u8* idx = t.ls + nrm + 3;
+  for (u32 i = 0; i < n4; ++i)
+    if (idx[i * 16] >= mcnt) return false;
+  const u32 sp = t.gpr[1].u32x[3] & 0x3fff0;
+  if (sp > kLsSize - 0x20) return false;
+
+  // The matrices in the diagonal layout, written back in place.
+  struct Diag {
+    __m128 m0, m1, m2, t;
+  };
+  Diag d[256];
+  const __m128 one_w = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+  for (u32 k = 0; k < mcnt; ++k) {
+    u8* m = t.ls + mats + k * 48;
+    const __m128 r0 = load_be(m), r1 = load_be(m + 16), r2 = load_be(m + 32);
+    // raw0 = (r0.x r1.y r2.z r0.w), raw1 = (r0.y r1.z r2.x r1.w), raw2 = (r0.z r1.x r2.y r2.w)
+    const __m128 raw0 = _mm_blend_ps(_mm_blend_ps(r0, r1, 0x2), r2, 0x4);
+    const __m128 raw1 = _mm_shuffle_ps(_mm_shuffle_ps(r0, r1, _MM_SHUFFLE(3, 2, 1, 1)), _mm_shuffle_ps(r2, r1, _MM_SHUFFLE(3, 3, 0, 0)),
+                                       _MM_SHUFFLE(2, 0, 2, 0));
+    const __m128 raw2 = _mm_shuffle_ps(_mm_shuffle_ps(r0, r1, _MM_SHUFFLE(0, 0, 2, 2)), r2, _MM_SHUFFLE(3, 1, 2, 0));
+    store_be(m, raw0);
+    store_be(m + 16, raw1);
+    store_be(m + 32, raw2);
+    d[k].m0 = _mm_blend_ps(raw0, one_w, 0x8);
+    d[k].m1 = _mm_blend_ps(raw1, _mm_setzero_ps(), 0x8);
+    d[k].m2 = _mm_blend_ps(raw2, _mm_setzero_ps(), 0x8);
+    d[k].t = _mm_setr_ps(_mm_cvtss_f32(_mm_shuffle_ps(raw0, raw0, 0xff)), _mm_cvtss_f32(_mm_shuffle_ps(raw1, raw1, 0xff)),
+                         _mm_cvtss_f32(_mm_shuffle_ps(raw2, raw2, 0xff)), 0.0f);
+  }
+  u8* const P = t.ls + pos;
+  u8* const N = t.ls + nrm;
+  u8* const T = t.ls + tan;
+  // Two vertexes with AVX (a 128-bit half each, with its own bone) while no operand or result
+  // has exponent 255; otherwise those two again with the SPU arithmetic.
+  bool wide = true;
+  {
+    const __m128i e4 = _mm_set1_epi32(0x7f800000);
+    __m128i any = _mm_setzero_si128();
+    for (u32 k = 0; k < mcnt; ++k)
+      for (__m128 v : {d[k].m0, d[k].m1, d[k].m2, d[k].t})
+        any = _mm_or_si128(any, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), e4), e4));
+    wide = _mm_testz_si128(any, any);
+  }
+  const __m256i bswap8 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+                                          11, 10, 9, 8, 15, 14, 13, 12);
+  const __m256i e8 = _mm256_set1_epi32(0x7f800000);
+  auto ld2 = [&](const u8* q) {
+    return _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), bswap8));
+  };
+  auto st2 = [&](u8* q, __m256 v) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), _mm256_shuffle_epi8(_mm256_castps_si256(v), bswap8));
+  };
+  auto r1 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); };
+  auto r2 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); };
+  auto run2 = [&](u32 i) {
+    const Diag& a = d[N[i * 16 + 3]];
+    const Diag& b = d[N[i * 16 + 19]];
+    const __m256 m0 = _mm256_set_m128(b.m0, a.m0), m1 = _mm256_set_m128(b.m1, a.m1), m2 = _mm256_set_m128(b.m2, a.m2),
+                 mt = _mm256_set_m128(b.t, a.t);
+    const __m256 p = ld2(P + i * 16), n = ld2(N + i * 16), g = ld2(T + i * 16);
+    __m256i any = _mm256_setzero_si256();
+    auto chk = [&](__m256 v) {
+      any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), e8), e8));
+      return v;
+    };
+    chk(p), chk(n), chk(g);
+    const __m256 po = chk(_mm256_fmadd_ps(r2(p), m2, chk(_mm256_fmadd_ps(r1(p), m1, chk(_mm256_fmadd_ps(p, m0, mt))))));
+    const __m256 no = chk(_mm256_fmadd_ps(r2(n), m2, chk(_mm256_fmadd_ps(r1(n), m1, chk(_mm256_mul_ps(n, m0))))));
+    const __m256 go = chk(_mm256_fmadd_ps(r2(g), m2, chk(_mm256_fmadd_ps(r1(g), m1, chk(_mm256_mul_ps(g, m0))))));
+    if (!_mm256_testz_si256(any, any)) return false;
+    st2(P + i * 16, po);
+    st2(N + i * 16, no);
+    st2(T + i * 16, go);
+    return true;
+  };
+  for (u32 i = 0; i < n4; ++i) {
+    if (wide && (i & 1) == 0 && run2(i)) {
+      ++i;
+      continue;
+    }
+    const Diag& m = d[N[i * 16 + 3]];
+    const __m128 p = load_be(P + i * 16), n = load_be(N + i * 16), g = load_be(T + i * 16);
+    store_be(P + i * 16, fma(rot2(p), m.m2, fma(rot1(p), m.m1, fma(p, m.m0, m.t))));
+    store_be(N + i * 16, fma(rot2(n), m.m2, fma(rot1(n), m.m1, fm(n, m.m0))));
+    store_be(T + i * 16, fma(rot2(g), m.m2, fma(rot1(g), m.m1, fm(g, m.m0))));
+  }
+  normalize_table(T, n8);
+  normalize_table(N, n8);
+  {
+    const u32 v = __builtin_bswap32(mats);
+    std::memcpy(c + 0x58, &v, 4);
+  }
+  ops::store_ls(t, sp + 0x10, t.gpr[0]);  // the link register, in the caller's frame
+  note_ls_write(t, mats, mcnt * 48);
+  note_ls_write(t, pos, n4 * 16);
+  note_ls_write(t, nrm, n8 * 16);
+  note_ls_write(t, tan, n8 * 16);
+  note_ls_write(t, eg + 0x50, 16);
+  return true;
+}
+
 // ---- dispatch ----
 struct Fn {
   u32 off, len;
@@ -368,7 +567,8 @@ struct Fn {
   bool (*run)(Thread&);
 };
 constexpr Fn kFns[] = {{kNormalizeOff, kNormalizeLen, kNormalizeHash, normalize},
-                       {kTransformOff, kTransformLen, kTransformHash, transform}};
+                       {kTransformOff, kTransformLen, kTransformHash, transform},
+                       {kSkinOff, kSkinLen, kSkinHash, skin}};
 
 // Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen.
 struct Checked {
@@ -376,7 +576,7 @@ struct Checked {
   u64 gen = 0;
   bool ok = false;
 };
-thread_local Checked t_checked[4];
+thread_local Checked t_checked[12];  // the hooked functions and their callees, both slots
 
 bool enabled() {
   static const bool on = [] {
@@ -386,7 +586,7 @@ bool enabled() {
   return on;
 }
 
-bool code_ok(Thread& t, u32 pc, const Fn& f) {
+bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
   Checked* slot = nullptr;
   for (Checked& c : t_checked)
     if (c.pc == pc) slot = &c;
@@ -396,10 +596,10 @@ bool code_ok(Thread& t, u32 pc, const Fn& f) {
     for (Checked& c : t_checked)
       if (c.pc == 0) slot = &c;
   }
-  const bool ok = pc + f.len <= kLsSize && code_hash(t.ls + pc, f.len) == f.hash;
+  const bool ok = pc + len <= kLsSize && code_hash(t.ls + pc, len) == hash;
   // Mark the function's lines as code, so a job image loaded over it bumps code_gen.
   if (ok)
-    for (u32 l = pc >> 7; l <= (pc + f.len - 1) >> 7; ++l) t.code_lines[l >> 6] |= 1ull << (l & 63);
+    for (u32 l = pc >> 7; l <= (pc + len - 1) >> 7; ++l) t.code_lines[l >> 6] |= 1ull << (l & 63);
   *slot = {pc, t.code_gen, ok};
   return ok;
 }
@@ -412,7 +612,7 @@ bool call(Thread& t) {
   const u32 off = pc >= kSlotB ? pc - kSlotB : pc - kSlotA;
   for (const Fn& f : kFns) {
     if (f.off != off) continue;
-    if (!code_ok(t, pc, f) || !f.run(t)) return false;
+    if (!code_ok(t, pc, f.len, f.hash) || !f.run(t)) return false;
     t.pc = t.gpr[0].u32x[3] & 0x3fffc;
     return true;
   }
@@ -591,6 +791,173 @@ int test_transform(Rig& g, u32 slot, std::mt19937& rng) {
   return bad ? 1 : 0;
 }
 
+// LS of the two threads equal outside [skip_a, skip_a + skip_n) and [skip_b, skip_b + skip_m)?
+// Prints the first difference.
+bool ls_equal(Thread& a, Thread& b, u32 skip_a, u32 skip_n, u32 skip_b, u32 skip_m, const char* what) {
+  for (u32 x = 0; x < kLsSize; x += 16) {
+    if ((x >= skip_a && x - skip_a < skip_n) || (x >= skip_b && x - skip_b < skip_m)) continue;
+    if (std::memcmp(a.ls + x, b.ls + x, 16) == 0) continue;
+    for (u32 k = 0; k < 16; k += 4)
+      if (std::memcmp(a.ls + x + k, b.ls + x + k, 4))
+        std::printf("%s: LS %05x: SPU %08x, native %08x\n", what, x + k, be32(a.ls + x + k), be32(b.ls + x + k));
+    return false;
+  }
+  return true;
+}
+
+u32 g_scratch_max = 0;  // the most bytes of the scratch table the SPU code changed
+
+// Runs skin on both threads from the same state (LS and $0 $1 $3 $4 $5 set already). 1 if they
+// differ, 0 if equal, -1 if the native version declined (then the SPU's result is copied over).
+int skin_case(Rig& g, u32 slot, const char* what) {
+  Thread& ref = *g.ref;
+  Thread& nat = *g.nat;
+  const u32 ret = ref.gpr[0].u32x[3] & 0x3fffc, sp = ref.gpr[1].u32x[3] & 0x3fff0;
+  const u8* c = ref.ls + (ref.gpr[3].u32x[3] & 0x3fff0);
+  const u32 extra = be32(c + 0x10 + (c[0] & 15) * 4) & 0x3fff0;
+  ref.pc = nat.pc = slot + kSkinOff;
+  std::vector<u8> before(ref.ls + extra, ref.ls + std::min<u32>(kLsSize, extra + 0x10000));
+  if (!run_to(ref, ret, 1u << 22)) {
+    std::printf("%s: the SPU code did not return\n", what);
+    return 1;
+  }
+  if (c[0] == 0x83 && extra == 0x22400)  // the random layout: nothing else in that range
+    for (u32 k = 0; k < before.size(); ++k)
+      if (before[k] != ref.ls[extra + k] && k >= g_scratch_max) g_scratch_max = k + 1;
+  if (!call(nat)) {
+    std::memcpy(nat.ls, ref.ls, kLsSize);
+    return -1;
+  }
+  if (nat.pc != ret) {
+    std::printf("%s: the native version returned to %05x\n", what, nat.pc);
+    return 1;
+  }
+  const bool eq = ls_equal(ref, nat, sp - 0x2000, 0x2000, extra, 0x10000, what);
+  std::memcpy(nat.ls, ref.ls, kLsSize);
+  return eq ? 0 : 1;
+}
+
+void set_regs(Thread& t, const ppu::v128 r[5]) {
+  t.gpr[0] = r[0];
+  t.gpr[1] = r[1];
+  t.gpr[3] = r[2];
+  t.gpr[4] = r[3];
+  t.gpr[5] = r[4];
+}
+
+// Random skinning contexts of the kind the game uses, and the LS snapshots of real calls in
+// local/diag/skin_ls_*.bin if they are there (taken at the function's entry; LS, then $0 $1 $3
+// $4 $5 and the pc).
+int test_skin(Rig& g, u32 slot, std::mt19937& rng) {
+  u64 verts = 0, cases = 0, bad = 0, declined = 0;
+  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+  auto num = [&](float scale, int kind) {
+    if (kind == 3 && rng() % 3 == 0) return edge_float(rng);
+    if (kind == 0 && rng() % 16 == 0) return edge_float(rng);
+    return fbits(u(rng) * scale);
+  };
+  // Snapshots first.
+  std::vector<std::vector<u8>> snaps;
+  for (const char* name : {"local/diag/skin_ls_8335000007.bin", "local/diag/skin_ls_8325000007.bin"}) {
+    std::ifstream f(name, std::ios::binary);
+    std::vector<u8> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (d.size() == kLsSize + 5 * 16 + 4) snaps.push_back(std::move(d));
+  }
+  for (size_t si = 0; si < snaps.size(); ++si) {
+    const std::vector<u8>& d = snaps[si];
+    ppu::v128 r[5];
+    std::memcpy(r, d.data() + kLsSize, sizeof r);
+    u32 pc;
+    std::memcpy(&pc, d.data() + kLsSize + 80, 4);
+    if (pc - kSkinOff != slot) continue;  // taken in the other slot
+    const u32 eg = r[2].u32x[3] & 0x3fff0;
+    const u32 count0 = (u32(d[eg + 8]) << 8) | d[eg + 9];
+    for (int rep = 0; rep < 200; ++rep) {
+      for (Thread* t : {g.ref.get(), g.nat.get()}) {
+        std::memcpy(t->ls, d.data(), kLsSize);
+        set_regs(*t, r);
+      }
+      u32 count = count0;
+      if (rep > 0) {  // other counts and numbers on the same layout
+        count = 1 + rng() % count0;
+        const int kind = int(rng() % 4);
+        const u8* c = g.ref->ls + eg;
+        const u32 tabs[] = {be32(c + 0x5c), be32(c + 0x60), be32(c + 0x64)};
+        for (u32 tb : tabs)
+          for (u32 i = 0; i < ((count0 + 7) & ~7u) * 16; i += 4) {
+            u32 v = num(tb == tabs[0] ? 2.0f : 1.0f, kind);
+            if (tb == tabs[1] && (i & 15) == 0) v = (v & ~0xffu) | g.ref->ls[tb + i + 3];  // keep the bone index
+            put_be(g.ref->ls + tb + i, v);
+          }
+        const u32 mats = r[3].u32x[3], mcnt = r[4].u32x[3];
+        for (u32 i = 0; i < mcnt * 48; i += 4) put_be(g.ref->ls + mats + i, num((i & 15) == 12 ? 5.0f : 1.0f, kind));
+        g.ref->ls[eg + 8] = u8(count >> 8);
+        g.ref->ls[eg + 9] = u8(count);
+        std::memcpy(g.nat->ls, g.ref->ls, kLsSize);
+      }
+      char what[64];
+      std::snprintf(what, sizeof what, "skin, snapshot %zu, count %u", si, count);
+      const int rc = skin_case(g, slot, what);
+      if (rc > 0) ++bad;
+      if (rc < 0) ++declined;
+      verts += count;
+      ++cases;
+      if (bad > 5) break;
+    }
+  }
+  // Random contexts.
+  constexpr u32 kEg = 0x13000, kMats = 0x13200, kPos = 0x16400, kNrm = 0x1a400, kTan = 0x1e400, kExtra = 0x22400;
+  constexpr u32 kMax = 1024;
+  while (verts < 2000000 && bad <= 5) {
+    const u32 count = cases % 50 == 0 ? 1 + u32(cases / 50 % 16) : 1 + rng() % kMax;
+    const u32 mcnt = rng() % 8 == 0 ? 1 + rng() % 256 : 1 + rng() % 16;
+    const int kind = int(rng() % 4);
+    Thread& t = *g.ref;
+    std::memset(t.ls + kEg, 0, 0x180);
+    u8* c = t.ls + kEg;
+    const u8 cfg_pick[] = {0x83, 0x83, 0x83, 0x83, 0x80, 0x93, 0x03, 0x87};
+    c[0] = cfg_pick[rng() % sizeof cfg_pick];
+    c[6] = u8((rng() & 0xf0) | (rng() % 8 == 0 ? rng() % 7 : 5));
+    c[7] = rng() % 8 == 0 ? u8(rng() % 4) : 0;
+    c[8] = u8(count >> 8);
+    c[9] = u8(count);
+    const u32 tabs[] = {kPos, kNrm, kTan, kExtra};
+    for (u32 k = 0; k < 4; ++k) put_be(c + 0x10 + 4 * k, tabs[k]);
+    put_be(c + 0x58, 0x12340);
+    put_be(c + 0x5c, kPos);
+    put_be(c + 0x60, kNrm);
+    put_be(c + 0x64, kTan);
+    for (u32 i = 0; i < mcnt * 48; i += 4) put_be(t.ls + kMats + i, num((i & 15) == 12 ? 5.0f : 1.0f, kind));
+    const u32 n8 = (count + 7) & ~7u;
+    for (u32 i = 0; i < n8 * 16; i += 4) {
+      put_be(t.ls + kPos + i, num(2.0f, kind));
+      u32 nv = num(1.0f, kind);
+      if ((i & 15) == 0) nv = (nv & ~0xffu) | (rng() % mcnt);
+      put_be(t.ls + kNrm + i, nv);
+      put_be(t.ls + kTan + i, num(1.0f, kind));
+    }
+    if (rng() % 16 == 0) t.ls[kNrm + 16 * (rng() % ((count + 3) & ~3u)) + 3] = 255;  // a bone out of range
+    t.gpr[0] = ops::scalar(kSentinel);
+    t.gpr[1] = ops::scalar(0x3fe00);
+    t.gpr[3] = ops::scalar(kEg);
+    t.gpr[4] = ops::scalar(kMats);
+    t.gpr[5] = ops::scalar(mcnt);
+    std::memcpy(g.nat->ls, t.ls, kLsSize);
+    for (int r : {0, 1, 3, 4, 5}) g.nat->gpr[r] = t.gpr[r];
+    char what[96];
+    std::snprintf(what, sizeof what, "skin, count %u, %u matrices, kind %d, cfg %02x %02x %02x", count, mcnt, kind, c[0], c[6], c[7]);
+    const int rc = skin_case(g, slot, what);
+    if (rc > 0) ++bad;
+    if (rc < 0) ++declined;
+    verts += count;
+    ++cases;
+  }
+  std::printf("skin, slot %05x: %llu calls (%zu snapshots), %llu vertexes, %llu left to the SPU code, %llu differ; scratch used: %u bytes\n", slot,
+              (unsigned long long)cases, snaps.size(), (unsigned long long)verts, (unsigned long long)declined,
+              (unsigned long long)bad, g_scratch_max);
+  return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int selftest(const std::string& eboot, u64 job_offset) {
@@ -608,6 +975,31 @@ int selftest(const std::string& eboot, u64 job_offset) {
     return 2;
   }
   int rc = 0;
+  {  // the vector slow path against ops::xf_slow
+    std::mt19937 rng(777);
+    u64 bad = 0, n = 0;
+    auto pick = [&]() {
+      const u32 k = rng() % 4;
+      return k == 0 ? edge_float(rng) : k == 1 ? (rng() | 0x7f800000u) : k == 2 ? rng() : (rng() & 0x80ffffffu) | ((rng() % 256) << 23);
+    };
+    for (int i = 0; i < 2000000; ++i) {
+      ppu::v128 va, vb, vc;
+      for (int k = 0; k < 4; ++k) va.u32x[k] = pick(), vb.u32x[k] = pick(), vc.u32x[k] = pick();
+      for (int op : {2, 3, 5}) {
+        const __m128 plain = op == 2 ? _mm_mul_ps(va.vf, vb.vf) : op == 3 ? _mm_fmadd_ps(va.vf, vb.vf, vc.vf) : _mm_fnmadd_ps(va.vf, vb.vf, vc.vf);
+        ppu::v128 want, got;
+        want.vf = ops::xf_fix(op, va.vf, vb.vf, op == 2 ? vb.vf : vc.vf, plain);
+        got.vf = xf(op, va.vf, vb.vf, op == 2 ? vb.vf : vc.vf, plain);
+        ++n;
+        if (std::memcmp(&want, &got, 16) && bad++ < 5)
+          for (int k = 0; k < 4; ++k)
+            if (want.u32x[k] != got.u32x[k])
+              std::printf("xf op %d: %08x %08x %08x: slow %08x, vector %08x\n", op, va.u32x[k], vb.u32x[k], vc.u32x[k], want.u32x[k], got.u32x[k]);
+      }
+    }
+    std::printf("extended range arithmetic: %llu operations, %llu differ\n", (unsigned long long)n, (unsigned long long)bad);
+    rc |= bad ? 1 : 0;
+  }
   for (u32 slot : {kSlotA, kSlotB}) {
     Rig g;
     for (Thread* t : {g.ref.get(), g.nat.get()}) std::memcpy(t->ls + slot, job.data(), std::min<size_t>(job.size(), kLsSize - slot));
@@ -618,6 +1010,7 @@ int selftest(const std::string& eboot, u64 job_offset) {
     }
     rc |= test_normalize(g, slot, rng);
     rc |= test_transform(g, slot, rng);
+    rc |= test_skin(g, slot, rng);
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
   return rc;

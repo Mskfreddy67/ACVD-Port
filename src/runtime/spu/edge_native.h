@@ -11,12 +11,13 @@ namespace rt::spu::edge {
 constexpr u32 kSlotA = 0x7c00, kSlotB = 0x34300;
 constexpr u32 kNormalizeOff = 0xb60;    // edgeGeomNormalizeUniformTable
 constexpr u32 kTransformOff = 0x45e0;  // edgeGeomTransformVertexesForCull
+constexpr u32 kSkinOff = 0x8060;       // edgeGeomSkinVertexes
 
 // True if a native version may exist for the function starting at `pc` (a cheap first test for
 // the dispatcher).
 inline bool candidate(u32 pc) {
   const u32 off = pc - (pc >= kSlotB ? kSlotB : kSlotA);
-  return off == kNormalizeOff || off == kTransformOff;
+  return off == kNormalizeOff || off == kTransformOff || off == kSkinOff;
 }
 
 // Runs the native version of the function at t.pc if the code there is the expected one (checked

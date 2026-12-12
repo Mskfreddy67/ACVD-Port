@@ -880,3 +880,28 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   result has exponent 255 (xf_fix then returns the plain IEEE result): 3x faster.
 - Arena, short run: busy time per job 136 (normalize only) -> 111 us; native 8.9 us per job for
   both functions. Arena and Assembly screenshots unchanged.
+
+## 2026-12-12: native edgeGeomSkinVertexes (roadmap step 6, 3/3)
+- A diagnostic run (arena) counted every call by variant: only one kind is used, cfg0 0x83,
+  flavor 5 (one bone, uniform scaling; c6 0x35 94%, 0x25 6%, the high nibble changes nothing),
+  3x4 row-major matrices, position / normal / tangent tables (+0x5c +0x60 +0x64), none at +0x68.
+  Two LS snapshots at the function's entry are in local/diag/skin_ls_*.bin (game data, local).
+- What the SPU code does (symbolic runs from the snapshots, spu_symx_snap.py): rewrites the
+  matrices in place into Edge's diagonal layout; the bone index is byte 3 of the normal table's
+  row (normal x's low mantissa byte); position = fma(rot2(p), m2, fma(rot1(p), m1, fma(p, m0, t)))
+  and the same with fm(v, m0) for the normal and the tangent, for count rounded up to 4 rows; then
+  it calls normalize (+0xb60) on the tangent and the normal table (count, i.e. rounded up to 8:
+  rows 4..7 past the loop are normalized untransformed); sets free pointer +0x58 = matrices; saves
+  $0 at $1 + 16 (the caller's frame). Scratch: the stack below $1 and the extra uniform table
+  (eg+0x1c, a row per vertex), dead after the return; not written by the native version (OveredV
+  does not either). cfg0's low bits pick the scratch table, so only cfg0 0x83 runs natively.
+- The tangent table of these meshes is garbage (huge values, exponent 255 after the products):
+  those lanes take xf_slow in the recompiled code as well. The native version does the same
+  double arithmetic on four lanes with AVX (xf_vec; checked against xf_slow on 6M operations).
+- Lesson: the float helpers must be always_inline. Out of line, each __m128 goes through memory
+  on this ABI: skin on a 816-vertex snapshot took 80 us; inlined 26 us; with two vertexes per AVX
+  register 16 us.
+- Self-test: random contexts (also the variants and layouts it must leave to the SPU code), and
+  the two snapshots with other counts and numbers; LS compared except the scratch: 0 differences.
+- Arena, short run: busy time per job 111 -> 96 us (base 153). Arena and Assembly screenshots
+  unchanged.
