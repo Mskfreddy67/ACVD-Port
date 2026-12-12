@@ -945,3 +945,13 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
 - Checked on the start screen ("Start Game", no input): before, a short sound and then 100% silent
   (run 20261212-150233); after, continuous sound, silent 0%, rms about -22 dBFS (run
   20261212-145914). The user hears the music.
+
+## 2026-12-12: roadmap step 4 (vector SPU float slow path) dropped
+- xf_slow (the exponent-255 lanes of fa/fs/fm/fma/fms/fnms, in double) as one AVX2 pass over 4
+  lanes instead of a scalar loop; bit-exact (self-test against the scalar version: 12M ops, 0
+  differ). Patch: local/diag/step4_vector_xf_slow.patch.
+- A/B edge (a420221) vs step4, arena, mains, RTX 4050: first run's pairs 1-2 were bad (edge never
+  reached the arena; edge at 12 fps while the charger had just been connected), so two more pairs.
+  Clean pairs: 16.01 / 16.61 / 16.53 vs 16.05 / 16.50 / 16.53: -0.1%, noise. Reverted.
+- Combat FPS does not depend on the GPU (user's missions: RTX 4050 18.0 / 18.3, Intel 18.3 fps):
+  the frame is CPU bound (SPU job code); next is step 7.
