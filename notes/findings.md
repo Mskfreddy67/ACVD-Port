@@ -842,3 +842,22 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   + its +0x6768 62 (2.0%); the JobQueue module and kernel the rest (~14%).
 - Per job (~24.5k jobs per 5 s per worker): normalize ~32 us, skin ~31, transform ~21, cull ~15.
   OveredV's native versions cut normalize by 69% and transform by 74% (its notes).
+
+## 2026-12-12: native edgeGeomNormalizeUniformTable (roadmap step 6, 1/3)
+- src/runtime/spu/edge_native.cpp: the dispatcher runs a native version when an SPU enters
+  slot A / B + 0xb60 and the function's bytes hash to the expected value (re-hashed after every
+  job image: ~0.2 us). ACVD_EDGE_NATIVE=0 turns it off (for comparisons).
+- VD's code differs from OveredV's ACV version: no Newton step, just x * rsqrt(d2), and w goes
+  through arithmetic (a denormal w becomes a zero of the same sign). Written with the runtime's
+  own SPU float helpers it is bit-exact with the recompiled code.
+- acvd.exe --edge-selftest [eboot] [job offset]: runs the recompiled SPU code and the native
+  version on the same inputs (every count 1..40, then random counts; mixed, normal, tiny, huge
+  values and edge bit patterns: zeros, -0, denormals, exponent 255, overflowing squares),
+  1M elements per slot, 0.7 s: 0 differences.
+- First native version took 22 us per job: the arena's tables are full of zero-length vectors
+  (padding to 8), and rsqrt(0) is the SPU's largest number, which sent every such lane through
+  xf_slow. Now 8 lanes with AVX, and x * 2^128 for zero lengths as two exact * 2^64 (a zero
+  result is +0, as xf_slow gives): 5.5 us per job (~1280 elements per job, 2 calls).
+- Arena, short runs (profiler of step 3, not kept): normalize ~32 us per job in SPU code ->
+  5.5 us native. Busy time per job 153 -> 134-143 us (single runs vary ~8%). Arena and Assembly
+  screenshots unchanged.

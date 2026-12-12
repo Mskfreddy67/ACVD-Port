@@ -19,6 +19,7 @@
 #include "runtime/config.h"
 #include "runtime/log.h"
 #include "runtime/lv2/lv2.h"
+#include "runtime/spu/edge_native.h"
 #include "runtime/spu/spu.h"
 #include "spu/spu_gen.h"
 #include "spu/spu_isa.h"
@@ -361,6 +362,7 @@ void interpret(Thread& t) {
       continue;
     }
     if (t.pc == kTrySyncPc) trysync_wait(t);
+    if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
     const spu_gen::Chunk* c = lookup(t, t.pc);
     if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
     if (c) {
@@ -372,6 +374,16 @@ void interpret(Thread& t) {
       if (!interpret_block(t, 4096)) return;
     }
   }
+}
+
+bool run_to(Thread& t, u32 stop_pc, u64 max_blocks) {
+  if (!t.dcache) t.dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
+  while (t.pc != stop_pc) {
+    if (!max_blocks--) return false;
+    const spu_gen::Chunk* c = lookup(t, t.pc);
+    if (c ? !c->fn(t) : !interpret_block(t, 4096)) return false;
+  }
+  return true;
 }
 
 }  // namespace rt::spu

@@ -27,6 +27,7 @@
 #include "runtime/gpu/window.h"
 #include "runtime/rsx/rsx.h"
 #include "runtime/settings.h"
+#include "runtime/spu/edge_native.h"
 #include "runtime/sysutil.h"
 #include "runtime/hle.h"
 #include "runtime/input.h"
@@ -87,6 +88,9 @@ void prune_runs(const fs::path& runs, unsigned keep) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--edge-selftest")  // tests, not the game (edge_native.cpp)
+    return rt::spu::edge::selftest(argc >= 3 ? argv[2] : "local/game/BLUS31194/eboot.elf",
+                                   argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 0x1b6fc00);
   Config& c = cfg();
   fs::path root = fs::current_path();
   // Where everything machine-local lives: --data DIR (the launcher's data folder), by default

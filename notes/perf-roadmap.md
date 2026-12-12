@@ -47,7 +47,7 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 | 3 | Measure the job cost | done (measurement) | | | | local/diag/step3_spu_time_profiler.patch | Per job ~204 us on a worker: job code ~135 (66%), overhead ~27 (13%: JQ module 4.5, channels 11, dispatcher 12), idle waiting for work ~41 (20%). Job code dominates: step 6 is justified |
 | 4 | SIMD SPU float fast path | not started | | | | | |
 | 5 | Vector width 128, DAZ/FTZ | dropped | 8.44 | 8.34 | -1.2% (noise) | local/diag/step5_vector_width_128.patch | DAZ/FTZ were already set (interpret() sets MXCSR 0xE040). -mprefer-vector-width=128 on the SPU code: no gain, reverted |
-| 6 | Native Edge hooks | not started | | | | | |
+| 6 | Native Edge hooks | in progress | | | | | normalize: native, bit-exact, ~32 -> 5.5 us per job. Process for step 6 (the user's): per function a short arena run (us per job), a self-test, 1-2 screenshots; one FPS A/B after the trio |
 | 7 | Native JobQueue runner | not started | | | | | |
 
 Baseline: arena ~8.7 fps (2026-12-11, before step 1).
