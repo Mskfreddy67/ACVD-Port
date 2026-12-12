@@ -986,3 +986,17 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   deferred).
 - RSX: the FIFO thread is idle ~57 of ~88 ms per frame (with the profiler; ~30 of 60 without):
   it waits for the SPUs, not the other way round.
+
+## 2026-12-12: kernel 0's ring consumer in VD (roadmap 1a, analysis)
+- LS snapshots of kernel 0 at 0x37b0 / 0xa848 (local/diag/k0_snapshot_dump.patch, removed;
+  local/diag/k0_*.bin; disassembler local/diag/perf_tools/spu_lsdis.py).
+- The loop 0x5420..0x56fc: reads the control line, GETs a 128-byte command block (MFC channels
+  16-21, tag wait 22-24 in line), takes the command at 0x16af0, then at 0x56e0 calls 0xa6d8 and
+  at 0x56f4 calls 0x37b0 (r3 = 0x16860, r4 = 0x16950, r5 = command byte).
+- 0xa6d8 / 0xa848: library DMA helpers (split into aligned pieces, MFC PUT 0x20 / GET 0x40, wait
+  for the tag, return the status).
+- 0x37b0 is not ACV's fast "post" (an LS-only append, OveredV acv_hook_ring_post): it saves r80..
+  r106, copies 15 quadwords of state, and loops over DMA puts (0x38d4..0x3c0c) calling 0xa568,
+  0xa6d8 and 0x15fa0: it writes RSX command data and waits. A native version has to issue the
+  same DMA in the same order; a self-test needs to record the MFC commands, not only LS and
+  registers.
