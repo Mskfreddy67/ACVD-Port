@@ -905,3 +905,10 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   the two snapshots with other counts and numbers; LS compared except the scratch: 0 differences.
 - Arena, short run: busy time per job 111 -> 96 us (base 153). Arena and Assembly screenshots
   unchanged.
+
+## 2026-12-12: roadmap step 6, FPS A/B
+- Base: a build of c17cfa4 (before step 6), local/build/release/acvd_base6.exe; change: a420221.
+  Arena, 3 alternating pairs, other programs 3.0-5.5% CPU, mains power:
+  base 9.26 / 9.23 / 9.14 (mean 9.21), native Edge 16.21 / 16.34 / 16.29 (mean 16.28): +76.8%.
+  The short profiled runs showed less (~10-11 fps): the profiler itself costs time per chunk.
+- Edge run: audio 0 underruns, peak -7.6 dBFS; no errors in the log; the sortie loads and runs.
