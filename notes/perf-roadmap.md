@@ -44,7 +44,7 @@ Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, n
 |---|------|-------|-----------:|----------:|-------:|----------------|------------|
 | 1 | ZPASS, label 0x520 deferred | done | 6.94 | 7.29 | within noise | step 1 commit; local/diag/step1_zpass_hold_label.patch | Objects no longer vanish (user checked). Same-load pairs +0.4%, +2.4%. Kept: a bug fix, criterion "FPS not down more than ~3-5%" |
 | 2 | SPU0 read-only wait | done | 8.16 | 8.74 | +7.1% raw, +4.4% ± 1.4% load-adjusted | step 2 commit; local/diag/step2_trysync_wait.patch | TrySync calls 600k/s -> ~500/s. Load-adjusted below the 5% bar; kept by the user's decision |
-| 3 | Measure the job cost | not started | | | | | |
+| 3 | Measure the job cost | done (measurement) | | | | local/diag/step3_spu_time_profiler.patch | Per job ~204 us on a worker: job code ~135 (66%), overhead ~27 (13%: JQ module 4.5, channels 11, dispatcher 12), idle waiting for work ~41 (20%). Job code dominates: step 6 is justified |
 | 4 | SIMD SPU float fast path | not started | | | | | |
 | 5 | Vector width 128, DAZ/FTZ | not started | | | | | |
 | 6 | Native Edge hooks | not started | | | | | |

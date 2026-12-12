@@ -805,3 +805,25 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   only costs time). TrySync calls ~500/s instead of ~600k/s.
 - Arena: +7.1% raw, +4.4% +- 1.4% adjusted for background load (notes/perf-roadmap.md). Sound
   (no underruns), menus and the sortie load are fine.
+
+## 2026-12-12: what an SPU job costs (roadmap step 3)
+- Temporary profiler (local/diag/step3_spu_time_profiler.patch, removed): rdtsc around every
+  chunk run (by 4 KiB LS page of the chunk's entry, channel time subtracted) and every channel
+  read / write (by channel), successful PUTLLCs on the job queue line; logged per SPU thread
+  every 5 s. Arena, run 20261212-083312, 7.4 fps with the profiler (rdtsc per chunk and channel).
+- Each worker (kernels 1-3), per 5 s: chunks 3420 ms, channels 1270 ms (of them RdEventStat,
+  blocked waiting for work, ~1010 ms; MFC commands 150 ms; the rest ~110 ms), dispatcher and
+  lookup ~300 ms. ~24.5k successful PUTLLCs on the queue line (one per finished job: before
+  step 2, 29.1k per worker against 2053 batches x 43 / 3 = 29.4k jobs).
+- Per job (~4.9k jobs/s per worker, ~204 us each): job code ~135 us (66%); JobQueue policy
+  module (LS 0x3000-0x5fff, atomics at 033e4 / 03448) ~4.5 us; channels except the wait ~11 us;
+  dispatcher ~12 us; waiting for the next job ~41 us (20%).
+- Job code by LS page (ms per 5 s): 08 550, 0f 567, 0c 340, 34 335, 3c 330, 0d 273, 38 225,
+  39 167, 0e 117 (05: 110, the policy module). Spread over many pages: no single hot spot.
+- Kernel 0 per 5 s: chunks 1340 ms, channels 1140 ms (6.4M MFC commands: ~1.3M/s still, from
+  PushJob2 at 0x13110 and the code at 13b64, not TrySync), TrySync waits ~2520 ms.
+- Compared with OveredV (ACV: ~36 us per job, half of it overhead): our overhead per job (~27 us)
+  is near theirs; the job code itself is ~7x slower (135 us vs ~18 us). So the generated SPU code
+  of the Edge jobs is the cost: step 6 (native Edge functions) is justified, steps 4-5 (SPU
+  float paths, vector width) act on the same code. The workers' 20% idle points at kernel 0's
+  feeding (PushJob2 spin; OveredV's acv_hook_jq_push).
