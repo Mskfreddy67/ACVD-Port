@@ -10,6 +10,9 @@ line, SPU1-3 run the jobs, the RSX waits on their command blocks. OveredV runs o
 runtime (ps3recomp), so only ideas and algorithms carry over, not code (MIT, with credit).
 
 Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, none merged.
+Keep criterion (the user's, 2026-12-12): small changes at least +3% and 2 sigma; large ones at least +8%.
+Step 7 waits: it is taken only if the cheaper steps found by the profile before it (findings.md,
+"profile before roadmap step 7") do not reach 30 fps.
 
 ## Steps
 

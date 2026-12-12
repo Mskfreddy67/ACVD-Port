@@ -955,3 +955,34 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   Clean pairs: 16.01 / 16.61 / 16.53 vs 16.05 / 16.50 / 16.53: -0.1%, noise. Reverted.
 - Combat FPS does not depend on the GPU (user's missions: RTX 4050 18.0 / 18.3, Intel 18.3 fps):
   the frame is CPU bound (SPU job code); next is step 7.
+
+## 2026-12-12: profile before roadmap step 7
+- Profiler local/diag/pre_step7_profile.patch (removed): the step-6 profiler plus chunk time by
+  entry pc on every SPU thread, native Edge time by function, kernel 0's TrySync wait. Arena,
+  run 20261212-175002, 11.3 fps with the profiler (16.4 without: rdtsc around every chunk and
+  every channel op; kernel 0 makes ~2M channel ops/s, so its numbers are inflated the most).
+- Per 5 s (ms), average of the workers (kernels 1-3) and kernel 0:
+
+  | | worker | kernel 0 |
+  |---|---:|---:|
+  | recompiled SPU code | 1840 | 2065 |
+  | native Edge | 575 | - |
+  | waiting for work (RdEventStat) | 1500 (30%) | - |
+  | TrySync wait (read-only, step 2) | - | 840 (17%) |
+  | MFC channels (cmd 21, params 16-20, tags 22-24, 27) | 520 | 1640 |
+  | other channels | 40 | 140 |
+  | dispatcher, lookup ("rest") | 530 | 315 |
+
+- Workers: ~7.4k jobs/s each, ~134 us per job: code 49, native 15, waiting 40, MFC 14, rest 14.
+  Code by function (slot A + slot B): cull triangle loop (+0x540C) 540 ms (29% of the code),
+  DecompressVertexes (+0x7388..0x7580, +0x6768) ~300, +0x6A08 ~160, JobQueue module (page 05)
+  ~240, kernel (page 00) ~150. Native: skin 420, transform 151.
+- Kernel 0 is busy all the time and feeds the workers, which wait 30%: it is the bottleneck. Its
+  code is the HighGraphics ring consumer at the same LS addresses as OveredV's ACV one: 0x56F8
+  (loop after the post call) 634 ms, 0x37B0 (post) 194, 0xA848 237 (GET-and-wait area),
+  0x13110/0x13F68 (PushJob2) 178, 0x5xxx (fetch) ~200. ~9.7M MFC commands per 5 s (~2M/s),
+  1.6 s of channel time: one or more DMA per ring command (OveredV: native fetch/post, a native
+  loop for the 14 simple commands, GETs of an unchanged 128-byte block skipped, the state PUT
+  deferred).
+- RSX: the FIFO thread is idle ~57 of ~88 ms per frame (with the profiler; ~30 of 60 without):
+  it waits for the SPUs, not the other way round.

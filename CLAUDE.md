@@ -24,7 +24,7 @@ Goal: a steady 30 fps in combat. The plan and the results table are in
   builds (`local\diag\perf_tools\measure_ab.ps1`).
   - Background CPU load below 5%: ask the user to close other programs first.
   - The computer runs on mains power, not the battery.
-- Keep a change only if it gains at least 5% (at least 8% for the large steps 6 and 7). Below
+- Keep a change only if it gains at least 3% and 2 sigma (small changes) or at least 8% (large ones). Below
   that, revert it and keep its patch in `local\diag`.
 - After each step check sound, the menus and loading a mission.
 - Each step is its own commit (with Co-Authored-By). No push without the user's permission.
