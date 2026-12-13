@@ -97,6 +97,11 @@ For Answer native ports by SulphurS16 and contributors
 FromSoftware engine (Dantelion2, FMOD sound, SPURS job queues), so much of that runtime had to be
 adapted. Some parts are still the AC4 port's code and have not been checked with this game.
 
+Several speed-ups (native Edge geometry functions, FMOD's SPU mixer) follow the approaches of
+OveredV, the ARMORED CORE V native port by shameless-vibecoder and contributors
+([shameless-vibecoder/OveredV](https://github.com/shameless-vibecoder/OveredV), MIT); the details
+are in [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
 ## License and legal
 
 The source code is under the MIT license ([`LICENSE`](LICENSE)); third-party components are listed
