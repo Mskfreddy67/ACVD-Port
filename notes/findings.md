@@ -1069,3 +1069,46 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   gain of B as planned: ~0. Side effect of the poll: a successful PUTLLC (and res::notify, which
   wakes the SPU threads waiting on line writes) ~237k times per second.
 - The work kernel 0 does for the frame is in "other" (~35-40% of its time) and TrySync (~10%).
+
+## 2026-12-13: correction: the kernel 0 ring loop is the ring consumer, not a poll
+- Disassembly of 0x5360..0x5700 and 0x60a8 (k0_037b0_00.bin): one iteration consumes one command
+  of the PPU -> SPU render ring (control 0x021be680: +0 consumer, +0x10 begin, +0x14 end;
+  producer line 0x021be700, written by PPU threads, DrawThread among them): GETLLAR of the
+  producer line, compare with the consumer (0x5454..0x5464); equal -> 0x60a8: rdch ch0 (wait
+  for the lock-line event), ack, GETLLAR again, back to 0x5454; not equal -> PUTLLC of the
+  unchanged line, GET of the command, PUT of the new consumer (16 bytes), dispatch through
+  bi r2 (0x5548). ~237k commands per second in the arena.
+- So the 2026-12-13 "polling loop" note above is wrong: the loop does real work; B still would
+  not pay (the handlers sit in "other"). Same ring as the December hang (2026-12-09); not related.
+- Each iteration's PUTLLC of an unchanged line calls res::notify (wakes the SPU threads waiting
+  on line writes). Skipping it when no doubleword changed: diagnostic and change parked as
+  local/diag/C2_skip_same_putllc_notify_diag.patch (not measured yet).
+
+## 2026-12-13: combat hitches (100-1100 ms frames) come from FMOD's lock, not the GPU or SPURS
+- Sessions 20261213-090324, -092655, -093916 (user's story mission). Stall frames: the FIFO idles
+  for the whole frame; 0 shaders compiled; no file loads; no other programs (5%).
+- Snapshot in the middle of a stall (local/diag/stall_snapshot_diag.patch, removed): in 39 of
+  40 snapshots 'FMOD libAudio event receive thread' (0x1000014) owns lwmutex 0x214e1048 while it
+  waits in sys_event_queue_receive (queue 0x8d000007, the cellAudio notify queue; code: receive
+  at 0xb9e50, unlock at 0xb9e60: it holds the lock across the wait); MOMainThread (0x1000012)
+  waits for that lwmutex and owns 0x21945220 and often 0x21945170; main_thread, DrawThread,
+  MOWrapperThread wait for 0x21945170 or for semaphores; SPURS kernel 0 waits for ring commands
+  (pc 0x060b0, channel 0).
+- So every FMOD call of the game waits up to one audio period (5.3 ms) for that lock; in combat
+  dozens per frame.
+- In combat FMOD also misses its audio blocks: port 0 late ~730 / missed ~700 of ~980 periods
+  per 5 s, 73% of the periods silent (quiet scenes: 30 / 20); the game logs
+  "LIBAUDIO DROPOUT - LIBAUDIO POSITION NO LONGER INCREMENTING". FMOD mixes on raw SPU thread
+  groups the game creates 20-60 times per second (sys_spu_thread_group_connect_event_all_threads
+  counter; bursts of sys_spu_image_import from the audio thread at combat sound starts).
+- Next: time that path (group create/start/join, the mixer's SPU run, the notify event, the
+  lock's free time per period).
+- The periodic "WATCHDOG 5s BLACK SCREEN DUMP" (main.cpp, armed once by the first loading screen,
+  initial commit) is diagnostics left on: not aligned with the stalls, only log noise.
+
+## 2026-12-13: kernel 0 pinning on by default on hybrid processors
+- spu_interp.cpp pin_kernel0: on when the processor has more than one efficiency class
+  (P- and E-cores); one core type: not pinned (logged); ACVD_K0_PIN=0 off, =1 forced.
+- Checked by the user on 20261213-093916 (pinning active from the start): menus, sortie,
+  combat, Mission Report reached; sound as without it (the FMOD problem above is the same with
+  and without pinning). A/B (opt-in build): +6.8% (see above).
