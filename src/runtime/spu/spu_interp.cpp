@@ -13,6 +13,9 @@
 #include <unordered_map>
 
 #include <immintrin.h>
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 
 #include "common/file.h"
 #include "ppu/ppu_recomp.h"
@@ -327,12 +330,54 @@ bool interpret_block(Thread& t, u32 budget) {
   return true;
 }
 
+// ACVD_K0_PIN=1 (off by default: on other processors it may hurt): SPURS kernel 0 of the game's
+// SPURS instance feeds the three job workers and is busy all the time in a sortie. It gets one
+// logical processor of the last core of the fastest efficiency class (a P-core on hybrid CPUs)
+// and a higher priority; the process's other threads default to every other logical processor,
+// so that core's second hardware thread stays free.
+void pin_kernel0(const Thread& t) {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_K0_PIN");
+    return e && std::atoi(e) != 0;
+  }();
+  if (!on || t.name != "DLSpursManagerCellSpursKernel0") return;
+  thread_local bool done = false;
+  if (done) return;
+  done = true;
+  ULONG len = 0;
+  GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+  std::vector<u8> buf(len);
+  auto* info = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data());
+  if (!len || !GetSystemCpuSetInformation(info, len, &len, GetCurrentProcess(), 0)) return;
+  struct Set { ULONG id; u8 core, eff; };
+  std::vector<Set> sets;
+  for (ULONG off = 0; off < len;) {
+    const auto* s = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+    if (s->Type == CpuSetInformation) sets.push_back({s->CpuSet.Id, s->CpuSet.CoreIndex, s->CpuSet.EfficiencyClass});
+    off += s->Size;
+  }
+  if (sets.size() < 2) return;
+  u8 eff = 0, core = 0;
+  for (const Set& s : sets) eff = std::max(eff, s.eff);
+  for (const Set& s : sets)
+    if (s.eff == eff) core = std::max(core, s.core);
+  std::vector<ULONG> mine, others;
+  for (const Set& s : sets) (s.core == core ? mine : others).push_back(s.id);
+  if (mine.empty() || others.empty()) return;
+  const bool a = SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(), ULONG(others.size()));
+  const bool b = SetThreadSelectedCpuSets(GetCurrentThread(), mine.data(), 1);
+  const bool c = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  LOG_I("spu", "ACVD_K0_PIN: %s on CPU set %lu (core %u, efficiency class %u, %zu sets on that core kept for it); others on %zu sets; ok %d %d %d",
+        t.name.c_str(), mine[0], core, eff, mine.size(), others.size(), a, b, c);
+}
+
 }  // namespace
 
 void interpret(Thread& t) {
   // SPU single precision has no denormals and rounds toward zero: FTZ + DAZ + RZ on this host
   // thread (spu_facts.md §3.8). Recompiled code runs on the same thread.
   _mm_setcsr(_mm_getcsr() | 0xE040);
+  pin_kernel0(t);
   if (!t.dcache) t.dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
   const auto parking = [] { return true; };
   // last_exec_time_us is for the watchdog dump only: a clock read (QueryPerformanceCounter) on

@@ -1036,3 +1036,15 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   time without work (kernel 0 still producing), not wake-up time. Not changed.
 - Possible small item: trysync_wait polls only every ~256 pauses once in its yield phase (~10 us);
   a finer poll would save ~0.3-0.5 ms per frame (<1%): below the 3% bar, not tried.
+
+## 2026-12-13: kernel 0 on its own P-core (ACVD_K0_PIN=1)
+- CPU: Core 5 210H, 4 P-cores with HT (CPU sets 256-263, core index 0/2/4/6, efficiency class 1)
+  and 4 E-cores (264-267, class 0).
+- spu_interp.cpp pin_kernel0: with ACVD_K0_PIN=1, DLSpursManagerCellSpursKernel0 gets the first
+  CPU set of the last core of the highest efficiency class (here 262, core 6) and
+  THREAD_PRIORITY_HIGHEST; SetProcessDefaultCpuSets puts every other thread on the remaining
+  sets (both of core 6's sets are kept out), so its HT sibling stays free. Off by default.
+- A/B, 3 pairs, arena, mains, other programs 3.0-5.0%, display kept on: 16.30 vs 17.41 fps
+  (+6.8%; per pair +1.60 / +0.30 / +1.42, 2 sigma of the mean 0.81). Min 5-s fps 16.2 / 16.4 /
+  13.8 vs 17.8 / 16.7 / 17.0; 1% low (1000 / mean p99 frame time) 14.1 / 14.4 / 7.3 (one 599 ms
+  hitch) vs 15.6 / 14.3 / 14.5. Sound: 0 underruns, 0 missed blocks; no error lines.
