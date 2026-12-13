@@ -1157,3 +1157,9 @@ P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipp
   in memory, etc.), or native versions of FMOD's hottest DSP routines.
 - VD's FMOD is FMOD Ex 4.40.05 (fmodexsrc44005); none of OveredV's ACV FMOD overlays (SHA-256)
   occur in VD's EBOOT, so their table cannot be reused as is.
+- Core layout (kernel 0 alone on P6, FMOD's SPU thread alone on P4, both HT siblings free, the
+  rest on P0/P2 and the E-cores; local/diag/core_layout_k0_fmod.patch): arena 17.89/17.55 ->
+  14.21/13.26 fps in the clean pairs (-22%), the last cores run also had 160-290 ms frames.
+  Dropped (criterion: at most -3%).
+- FMOD overlay function LS 0x16110 (EA 0x1c42630): dispatches on r7 = 1, 2, 6, 8 (else a general
+  loop); the bodies are float loops with frest/fi (a division per step), fma/fnms and shufb.
