@@ -1048,3 +1048,24 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   (+6.8%; per pair +1.60 / +0.30 / +1.42, 2 sigma of the mean 0.81). Min 5-s fps 16.2 / 16.4 /
   13.8 vs 17.8 / 16.7 / 17.0; 1% low (1000 / mean p99 frame time) 14.1 / 14.4 / 7.3 (one 599 ms
   hitch) vs 15.6 / 14.3 / 14.5. Sound: 0 underruns, 0 missed blocks; no error lines.
+
+## 2026-12-13: what B (native 0x37b0 + ring loop) would remove: estimate
+- Diagnostic local/diag/B_estimate_region_diag.patch (removed): kernel 0's chunk time by region
+  (chunk entry pc; call/return tracking), channel ops and mfc_command per region, the DMA list
+  of the loop body. Arena, runs 20261213-084301 and -085023 (the diagnostic's rdtsc pairs inflate
+  the channel times: ~59M channel ops per 5 s; 9.3 fps under it).
+- Loop structure (LS dump k0_037b0_00.bin): body 0x5420..0x56fc, brsl 0x37b0 at 0x56f4,
+  brz 0x5420 at 0x56fc; exits to work at 0x5464 (brnz 0x60a8) and 0x5548 (bi r2).
+- Per 5 s on kernel 0: ring loop body 1.19M iterations (~237k/s, ~14.6k per frame), code
+  ~510-540 ms, channels 1100-1300 ms (29.7M ops, 4.7M MFC commands); 0x37b0: 1.19M calls, one
+  chunk each, code ~160 ms, only ~1000 of the calls do any channel work (7k ops); TrySync wait
+  ~520-560 ms; all other code ("other": job hand-out, 0xa848 DMA helper 181 ms, 13f68 96,
+  09ea8 61, 06204 59, 08288 56, ...) ~1020-1100 ms code + ~730 ms channels.
+- The loop body's DMA per iteration: PUT 16 bytes to 0x021be680 (every iteration), then
+  GETLLAR + PUTLLC on the line 0x021be700 (every iteration). It is a polling loop: it spins
+  ~14.6k times per frame and almost always finds nothing (0x37b0 returns at once).
+- Estimate: B would make this polling faster, not shorter: it removes no time from the chain
+  the frame waits on. The useful part of 0x37b0 is ~1000 calls per 5 s (a few ms). Expected FPS
+  gain of B as planned: ~0. Side effect of the poll: a successful PUTLLC (and res::notify, which
+  wakes the SPU threads waiting on line writes) ~237k times per second.
+- The work kernel 0 does for the frame is in "other" (~35-40% of its time) and TrySync (~10%).
