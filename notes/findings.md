@@ -1000,3 +1000,17 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   0xa6d8 and 0x15fa0: it writes RSX command data and waits. A native version has to issue the
   same DMA in the same order; a self-test needs to record the MFC commands, not only LS and
   registers.
+
+## 2026-12-13: cost of the SPU channel operations (C)
+- Per op (local/diag/C_channel_cost_diag.patch, removed; arena, run 20261212-181536): channel
+  wrapper (write_channel / read_channel of a parameter channel, 1M in place) ~14-20 cycles;
+  mfc_command on kernel 0: GET 94, PUT 74, GETLLAR 249, PUTLLC 517 cycles (workers: GET ~830,
+  PUT ~390, GETLLAR ~365, PUTLLC ~460). Kernel 0 makes ~13.7M channel ops/s, ~470k GETLLAR/s,
+  ~390k PUTLLC/s.
+- res::notify in PUTLLC: 282 cycles on average on kernel 0 (26% of the calls find waiters, and
+  each of those calls WakeByAddressAll, ~1000 cycles), 142 on the workers.
+- Change: wake only when a thread sleeps in WaitOnAddress (counter around it; seq_cst order).
+  A/B, 3 pairs (display kept on with SetThreadExecutionState; earlier attempts were spoiled by
+  battery, background load and a switched-off display: "0 displayed"): 15.78 vs 15.64, the
+  clean runs 16.28 / 16.05 vs 16.14 / 15.84: no gain, reverted (local/diag/C_wake_only_sleepers.patch).
+- Patch A (dispatcher bookkeeping) was already committed as b20af97 (2026-12-11).
