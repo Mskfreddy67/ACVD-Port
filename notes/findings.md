@@ -1130,3 +1130,30 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   warning at all. Combat 14.7-27.4 fps (before 11.9-20.5 / 13.5-21.1), worst frames 130-440 ms
   (before 250-1100 ms), audio missed ~290-465 of ~980 blocks per 5 s (before ~700), 30-48%
   silent (before 70-90%). Better, not solved: FMOD still misses blocks with compiled code.
+
+## 2026-12-13: FMOD's audio path in combat (diagnostics; patch local/diag/fmod_path_diag_pin_decloop.patch)
+Story mission, 5 s windows, runs 20261213-104126 (diagnostics), -105843 (+ FMOD's SPU thread on
+P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipped).
+- cellAudio's period event reaches 'FMOD libAudio event receive thread' in 0.02 ms (p99 < 0.3 ms):
+  delivery is not the problem. In combat most events find the previous one still queued.
+- That thread holds FMOD's lwmutex 0x214e1048 for the whole mix round (it waits for the SPU mix
+  inside it): 3.5 ms calm, 8-10 ms (p99 20 ms) in heavy combat, longer than the 5.33 ms period.
+  MOMainThread then waits ~7 ms on each of ~600 acquisitions per 5 s (about 4 s of every 5):
+  the combat frame drops come from here too.
+- FMOD's SPU thread ('CellSpursKernel0', SPURS instance 0x021a0c80, 1 SPU) is busy 94-99% in
+  heavy combat: throughput-bound, not waiting. Channels take 1.2-1.7 of ~12 Gc per 5 s; the rest is
+  compiled code. Interpreter 0.
+- On P-cores only (+ HIGHEST priority) a calm round takes 1.3 ms instead of 3.5 ms (Windows had it on
+  the E-cores); heavy combat still saturates the core.
+- FMOD task (EA 0x1baaa00, LS 0x3000-) LS 0x110a4: "ai r3,r3,1; rdch r2,ch8; ceq r49,r3,r4; brz"
+  with r4 = 17500, entered when a float > 1.0 (0x11098). In combat it ran ~once per block: 17 M
+  decrementer reads per 5 s, 4.4 Gc (~1.7 ms per block, channel call ~260 cycles each). Skipping it
+  (rA set to its end value at the rdch) removed that time, but heavy-combat mix rounds stayed at
+  7-10 ms and blocks were still missed (270-490 of ~980): the time went to compiled code instead.
+  The loop may be a throttle; not kept.
+- Heavy-combat top chunk: LS 0x16110 (13-23%, ~170 kc per run, ~15 runs per block), in an overlay
+  at EA 0x1c42630 (LS = EA - 0x1c2c520), present only in combat: float DSP (fma/fnms/frest/shufb),
+  probably a per-voice filter or resampler. Next: the recompiled SPU code is the limit (registers
+  in memory, etc.), or native versions of FMOD's hottest DSP routines.
+- VD's FMOD is FMOD Ex 4.40.05 (fmodexsrc44005); none of OveredV's ACV FMOD overlays (SHA-256)
+  occur in VD's EBOOT, so their table cannot be reused as is.
