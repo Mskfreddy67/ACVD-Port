@@ -3,6 +3,7 @@
 // except for DMA lists stopped at a stall-and-notify element. Lock-line reservations are
 // value-checked: loss is detected by comparing the reserved line with memory, lazily, whenever
 // the event state is examined (as in the reference emulator).
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -489,6 +490,33 @@ struct WaitMark {
 
 u32 read_channel_impl(Thread& t, u32 ch);
 
+// FMOD's "bus throttle" spin. FMOD's SPU mixer sums its mix time from the decrementer; when the sum
+// passes 1 ms (its own test, FMOD task LS 0x11098) it spins "ai r3,r3,1; rdch r2,SPU_RdDec;
+// ceq r49,r3,r4; brz r49" up to r4 = 17500 (LS 0x110a4) and then zeroes the sum. On the Cell that
+// is some 30 us to let the memory bus breathe; here every decrementer read is a channel call (~260
+// host cycles), so the spin took ~1.7 ms of a 5.33 ms audio block and ran on most combat blocks
+// (17 M reads per 5 s, run 20261213-112250). Called at the rdch with r3 already incremented: r3
+// gets the loop's end value (every word moves by the same amount, as the ai would), so the ceq
+// ends the loop now and the code after it zeroes the sum as before. Only the time differs.
+// The same fix as OveredV's acv_hook_fmod_throttle (shameless-vibecoder/OveredV,
+// port/acv_spu_hooks.c, MIT; ACV's copy of the loop is at LS 0xF97C). ACVD_FMOD_THROTTLE=0 keeps
+// the spin.
+void skip_fmod_throttle(Thread& t) {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_FMOD_THROTTLE");
+    return !(e && *e && std::atoi(e) == 0);
+  }();
+  if (!on) return;
+  const u32 pc = t.pc;
+  if (rd_ls32(t, pc - 4) != 0x1c004183u || rd_ls32(t, pc) != 0x01a00402u || rd_ls32(t, pc + 4) != 0x780101b1u ||
+      rd_ls32(t, pc + 8) != 0x207ffeb1u)
+    return;  // ai r3,r3,1 / rdch r2,ch8 / ceq r49,r3,r4 / brz r49,-3
+  const u32 cur = t.gpr[3].u32x[3], lim = t.gpr[4].u32x[3];
+  if (lim != 17500u || cur > lim) return;
+  const u32 k = lim - cur;
+  for (u32& w : t.gpr[3].u32x) w += k;
+}
+
 u32 read_channel(Thread& t, u32 ch) {
   WaitMark mark(t, ch);
   t.last_ch_op = ch;
@@ -534,6 +562,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
       return v;
     }
     case SPU_RdDec: {
+      skip_fmod_throttle(t);
       std::lock_guard lk(t.m);
       return dec_read(t);
     }
