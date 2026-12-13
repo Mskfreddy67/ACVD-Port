@@ -1112,3 +1112,21 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
 - Checked by the user on 20261213-093916 (pinning active from the start): menus, sortie,
   combat, Mission Report reached; sound as without it (the FMOD problem above is the same with
   and without pinning). A/B (opt-in build): +6.8% (see above).
+
+## 2026-12-13: story-mission SPU code was not compiled (FMOD and the graphics workers)
+- The user's story mission ran SPU code without a compiled version on every SPURS kernel
+  ("runs code without a compiled version": workers from 0x07c00, kernel 0 from 0x05ef8, FMOD's
+  CellSpursKernel0 from 0x16028); FMOD's SPU ran 200-340k interpreted blocks per second in
+  combat (stall snapshots). The test arena was fully covered, so it did not show this.
+- Collected with collection forced on (temporary build) in two user sessions
+  (20261213-095952: 960 records, mostly at the sortie start; -100618: 335, combat), compiled with
+  tools/spu_aot.ps1 (local/spu_cache 4010 -> 5305 records). FMOD's records differ between
+  sessions (other DSP overlays at the same LS addresses): OveredV fixed the same hitch by lifting
+  all FMOD SPU overlays from a table (CHANGELOG "Eliminated Sortie Audio Hitching": the
+  SFXReverb DSP overlay, 10-27 ms interpreter stalls per 5.33 ms block; scripts/spu_table.json:
+  fmod_codec_raw, fmod_msmp3, fmod_dsp_compressor/distortion/echo/flange/highpass/lowpass_s/
+  parameq/sfxreverb).
+- Same mission after the compile (20261213-101648, pinning on): no "without a compiled version"
+  warning at all. Combat 14.7-27.4 fps (before 11.9-20.5 / 13.5-21.1), worst frames 130-440 ms
+  (before 250-1100 ms), audio missed ~290-465 of ~980 blocks per 5 s (before ~700), 30-48%
+  silent (before 70-90%). Better, not solved: FMOD still misses blocks with compiled code.
