@@ -14,6 +14,12 @@ software, which users must supply themselves.
 | --- | --- | --- |
 | zlib 1.3.1 (Jean-loup Gailly, Mark Adler), `third_party/zlib`, unmodified | decompression of the game's containers | zlib license (`third_party/zlib/LICENSE`) |
 
+## Ideas and reverse-engineering results from other projects
+
+| Project | What is used | License |
+| --- | --- | --- |
+| OveredV, the ARMORED CORE V native port (github.com/shameless-vibecoder/OveredV), by shameless-vibecoder and contributors | Approaches and findings on the shared engine, re-implemented here (no code copied): native Edge geometry functions and their offsets (`src/runtime/spu/edge_native.cpp`), the read-only wait before the job queue's TrySync (`src/runtime/spu/spu_interp.cpp`), RSX label timing (`src/runtime/gpu/renderer.cpp`), the BGM playback status of `cellSysutilGetBgmPlaybackStatus`, compiling FMOD's SPU code ahead of time against combat audio gaps | MIT |
+
 ## Build tools (downloaded by `tools\bootstrap.ps1`, not included)
 
 `tools\bootstrap.ps1` downloads these from their official release pages and checks each archive
