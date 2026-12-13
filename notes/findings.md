@@ -1014,3 +1014,25 @@ thread each; kernel 0 spins on a lock line handing out batches; PPU idle ~120 ms
   battery, background load and a switched-off display: "0 displayed"): 15.78 vs 15.64, the
   clean runs 16.28 / 16.05 vs 16.14 / 15.84: no gain, reverted (local/diag/C_wake_only_sleepers.patch).
 - Patch A (dispatcher bookkeeping) was already committed as b20af97 (2026-12-11).
+
+## 2026-12-13: kernel 0 <-> worker hand-over latency
+- Diagnostic local/diag/handover_latency_diag.patch (removed): rdtsc stamps of the successful
+  PUTLLCs on the queue line (kernel 0: a push; a worker: a job done); a worker's RdEventStat wait
+  that ends after a push records push -> wake, by the phase that ended it (pause: first 64
+  rounds; yield: SwitchToThread up to 512; sleep: WaitOnAddress); kernel 0's trysync_wait records
+  last job done -> queue seen done. Arena, run 20261213-073720, 16.4 fps, machine CPU 48%.
+- Push -> worker wake (the worker takes the job within the same wake), per worker per 5 s:
+  pause 8.5k wakes, p50 2.8 p90 4.3 p99 8.7 us; yield 3.5k, p50 3.0 p90 5.2 p99 30 us; sleep
+  ~265 (1%), p50 4 p90 22-45 p99 ~350 us. (A few samples with a stamp from another core slightly
+  ahead wrapped around: means and max of these phases are not usable, the percentiles are.)
+  ~13.4k more waits per worker per 5 s end without a push (another worker's PUTLLC on the line):
+  mean 57 us, p90 ~100 us: the worker wakes, finds no job and waits again.
+- Last job done -> kernel 0 sees it: ~800 per s (~48 per frame). Seen while yielding (93%):
+  p50 9.8 p90 18 p99 37 us; while spinning: p50 3 us; at TrySync entry: few, p50 25-38 us.
+  ~190 per 5 s give up after ~1.2 ms (the batch was not done) and the game calls TrySync again.
+- Per frame (~60 ms): wake latency ~1.2 ms per worker (~300 hand-overs x ~4 us), kernel 0 ~0.5 ms
+  (48 x ~10 us): ~2-3% of the frame. Sleeping is rare (1% of the wakes): the waits already spin
+  and yield, so an adaptive spin before sleeping has nothing to remove. The workers' 30% idle is
+  time without work (kernel 0 still producing), not wake-up time. Not changed.
+- Possible small item: trysync_wait polls only every ~256 pauses once in its yield phase (~10 us);
+  a finer poll would save ~0.3-0.5 ms per frame (<1%): below the 3% bar, not tried.
