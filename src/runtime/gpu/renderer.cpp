@@ -184,6 +184,7 @@ struct Surface {
   ID3D11ShaderResourceView* as_color_srv = nullptr;
   u64 as_color_serial = ~0ull;
   u64 in_memory_serial = ~0ull;  // `written` when its pixels were last stored to guest memory
+  u32 pitch = 0;  // color surfaces: the surface pitch it was last rendered with (bytes per row)
   u64 as_color_frame = 0;  // the frame of the latest copies, and how many in it
   u32 as_color_count = 0;
 };
@@ -420,8 +421,12 @@ Targets bind_targets(bool want_depth, int clear_mask) {
       break;
     }
   }
-  for (u32 i = 0; i < n; ++i)
-    t.color[t.count++] = get_surface(dma_location(reg(kDmaReg[idx[i]])), reg(kOffsetReg[idx[i]]), t.color_format, gsw, gsh, false);
+  static const u32 kPitchReg[4] = {m::SET_SURFACE_PITCH_A, m::SET_SURFACE_PITCH_B, m::SET_SURFACE_PITCH_C, m::SET_SURFACE_PITCH_D};
+  for (u32 i = 0; i < n; ++i) {
+    t.color[t.count] = get_surface(dma_location(reg(kDmaReg[idx[i]])), reg(kOffsetReg[idx[i]]), t.color_format, gsw, gsh, false);
+    if (t.color[t.count]) t.color[t.count]->pitch = reg(kPitchReg[idx[i]]);
+    ++t.count;
+  }
   if (depth_on)
     t.depth = get_surface(dma_location(reg(m::SET_CONTEXT_DMA_ZETA)), reg(m::SET_SURFACE_ZETA_OFFSET), t.depth_format, gsw, gsh, true);
   const Surface* first = t.count ? t.color[0] : t.depth;
@@ -3278,47 +3283,58 @@ void renderer_memory_written(u32 ea, u32 size) {
 }
 void renderer_flush() {}
 
-// An RSX transfer (NV3089 / NV0039) is about to read guest memory at [ea, ea + bytes) with rows
-// `pitch` apart. Rendered pixels stay on the host, so a transfer from a surface the game rendered
-// read stale memory: Verdict Day renders into scratch targets (0xc2ff0000: 256x256, 128x128 and
-// 64x64 images at load) and copies them into textures with NV3089, and those textures were all
-// zero. The surface there is stored to guest memory first (8-bit RGBA formats, at the game's
-// size), once per rendering. OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
-void renderer_surface_read(u32 ea, u32 pitch, u32 bytes) {
-  if (!g_have_device || !bytes || !pitch) return;
+// An RSX transfer (NV3089 / NV0039) is about to read guest memory at [ea, ea + bytes).
+// Rendered pixels stay on the host, so a transfer from a surface the game rendered read stale
+// memory: Verdict Day renders into scratch targets (0xc2ff0000: 256x256, 128x128 and 64x64 images
+// at load) and copies them into textures with NV3089, and those textures were all zero. The
+// surface there is stored to guest memory first, as the RSX would have left it: rows at the
+// surface's own pitch, only the part the transfer reads, A8R8G8B8 surfaces rendered in the last
+// two frames (an older one's memory may hold newer data by now), once per rendering.
+// OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
+void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
+  if (!g_have_device || !bytes) return;
+  const u64 rd_end = u64(ea) + bytes;
   for (Surface* s : g_surfaces) {
     if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
-    const bool argb = s->format == 4 || s->format == 5 || s->format == 8, abgr = s->format == 14 || s->format == 15 || s->format == 16;
-    if (!argb && !abgr) continue;
-    const u32 sea = offset_to_ea(s->offset, s->location);
-    if (!sea || pitch < s->gw * 4) continue;
-    const u64 send = u64(sea) + u64(pitch) * (s->gh - 1) + s->gw * 4;
-    if (u64(ea) + bytes <= sea || ea >= send) continue;
+    if ((s->format != 4 && s->format != 5 && s->format != 8) || s->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
+    if (s->last_frame_written + 2 < g_frame) continue;
+    const u32 sea = offset_to_ea(s->offset, s->location), sp = s->pitch;
+    if (!sea || !s->gw || !s->gh || sp < s->gw * 4 || sp > 0x10000) continue;
+    const u64 send = u64(sea) + u64(sp) * (s->gh - 1) + s->gw * 4;
+    if (rd_end <= sea || ea >= send) continue;
     s->in_memory_serial = s->written;
     std::vector<u8> px;
     u32 w = 0, h = 0;
     bool ok = false;
     gpu::rec().call_sync([&](ID3D11DeviceContext*) { ok = gpu::read_back_texture(s->tex, px, w, h); });
-    if (!ok || !w || !h) {
+    if (!ok || !w || !h || px.size() < size_t(w) * h * 4) {
       warn_once("surface-read", "a rendered surface could not be read back for an RSX transfer");
       continue;
     }
+    u64 lo = ~0ull, hi = 0;
     for (u32 y = 0; y < s->gh; ++y) {  // storage is the game's size times the render scale: nearest pixel
+      const u64 row_ea = u64(sea) + u64(y) * sp;
+      // The row's pixels the transfer reads.
+      const u64 a = std::max<u64>(row_ea, ea), e = std::min<u64>(row_ea + s->gw * 4, rd_end);
+      if (a >= e) continue;
+      const u32 x0 = u32((a - row_ea) / 4), x1 = u32((e - row_ea + 3) / 4);
       const u8* row = &px[size_t(std::min(h - 1, u32(u64(y) * h / s->gh))) * w * 4];
-      u8* d = ::ppu::mem() + sea + y * pitch;
-      for (u32 x = 0; x < s->gw; ++x, d += 4) {
+      u8* d = ::ppu::mem() + row_ea + x0 * 4;
+      for (u32 x = x0; x < x1; ++x, d += 4) {
         const u8* q = row + size_t(std::min(w - 1, u32(u64(x) * w / s->gw))) * 4;  // R, G, B, A
         d[0] = q[3];
-        d[1] = argb ? q[0] : q[2];
+        d[1] = q[0];
         d[2] = q[1];
-        d[3] = argb ? q[2] : q[0];
+        d[3] = q[2];
       }
+      lo = std::min(lo, row_ea + x0 * 4);
+      hi = std::max(hi, row_ea + x1 * 4);
     }
-    renderer_memory_written(sea, u32(send - sea));
+    if (hi > lo) renderer_memory_written(u32(lo), u32(hi - lo));
     static bool logged = false;
     if (!logged) {
       logged = true;
-      LOG_I("gpu", "rendered surface stored to memory for an RSX transfer (0x%08x, %ux%u, format %u)", sea, s->gw, s->gh, s->format);
+      LOG_I("gpu", "rendered surface stored to memory for an RSX transfer (0x%08x, %ux%u, pitch %u)", sea, s->gw, s->gh, sp);
     }
   }
 }

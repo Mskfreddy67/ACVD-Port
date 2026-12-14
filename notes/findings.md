@@ -1264,3 +1264,16 @@ watch on given addresses).
 - Arena without the check (run 20261214-201534): 14.7-15.1 fps with 58-62% machine CPU from other
   programs (not a clean A/B); sound 0 underruns / 0 missed; no errors. The user checks the FPS in
   a mission.
+
+## 2026-12-14: mission crash (device removed) from the surface store before RSX transfers
+- User run 20261214-202348: entering a story mission (~164 s) logged "a rendered surface could not
+  be read back for an RSX transfer", then "the D3D11 device was removed (reason 0x887a0020)",
+  black screen, and a host 0xc0000005 at 178 s after "texture creation failed".
+- Cause: renderer_surface_read (b7ef1c2) wrote the surface's rows at the transfer's pitch over
+  the whole surface height: a transfer with another pitch overwrote guest memory past the
+  surface (vertex / command data), and the GPU faulted. The earlier nvwgf2umx.dll crash while a
+  sortie loaded (run 20261214-193225) was probably the same.
+- Fix: surfaces keep the pitch they were rendered with (SET_SURFACE_PITCH_A-D); only the bytes
+  the transfer reads are stored, at that pitch; only A8R8G8B8 surfaces (R8G8B8A8 storage) rendered
+  in the last two frames (an older surface's memory may hold newer data). Waiting for the user's
+  mission run.
