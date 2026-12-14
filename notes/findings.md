@@ -1247,3 +1247,20 @@ watch on given addresses).
   draw's fragment program (dump_shaders) and its constants (paint colours).
 - One crash in this session: host 0xc0000005 in nvwgf2umx.dll (NVIDIA driver) at 257 s, while the
   sortie loaded (run 20261214-193225); the same run repeated did not crash.
+
+## 2026-12-14: native render ring iteration on kernel 0 (src/runtime/spu/ring_native.cpp)
+- Hook at 0x5420 (loop head) and 0x56f8 (return from the handlers' post call; the chunk there
+  contains the loop, so 0x5420 alone is not reached every iteration). Code checked by hash
+  (0x5420-0x554c 0xdda5a22bbb49aaa7, 0x56f8-0x5700 0xe6261d293e34b112; the same in all 24 LS
+  snapshots in local/diag).
+- When LS 0x16a00 (the producer line copy from the last GETLLAR) shows producer != consumer, the
+  iteration runs natively without the GETLLAR and the PUTLLC of the unchanged line; GET of the
+  command block, consumer += 16, tag-9 wait, PUT of the consumer and the jump-table dispatch go
+  through the same channels; registers end as the SPU code's. Otherwise the SPU code runs.
+- ACVD_RING_CHECK=1 (SPU code, then the native iteration from the same state; the fresh line copy
+  is put in after r53-r55 are read, as the SPU code reads it before its GETLLAR; the fetched
+  block's other quadwords are excluded: the PPU writes later commands there between the two GETs):
+  4.06M iterations, 0 differ (run 20261214-200934).
+- Arena without the check (run 20261214-201534): 14.7-15.1 fps with 58-62% machine CPU from other
+  programs (not a clean A/B); sound 0 underruns / 0 missed; no errors. The user checks the FPS in
+  a mission.
