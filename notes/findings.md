@@ -1185,3 +1185,23 @@ P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipp
   function 0x16110 (15-25%, ~180 kc per run, 9-14 k runs per 5 s); the rest is spread over many
   chunks of 2-6% each. Demand in heavy combat is ~1.6-1.8x what one host thread running the
   recompiled code delivers: removing one 16% loop is not enough on its own.
+
+## FMOD modules in heavy combat; native lowpass_simple (2026-12-14)
+- Module split of the FMOD SPU thread (diag v3, `local/diag/fmod_diag_v3.patch`; run
+  20261214-144620, heavy intervals, 10.1 Gc per 5 s): task (mixer, resampler etc.) 57%, msmp3
+  decoder (`/dev_flash/sys/external/flashMP3.pic`, shown as "unknown") 18%, the DSP overlay at LS
+  0x16110 12% (+0x16308 3%), flange 3%, highpass 3%, compressor 1.5%, echo 1%, native mix8 1%.
+- Correction: the classifier matched the first 16-byte window, and the process functions of
+  highpass_simple and lowpass_simple start the same, so 0x16110 was labelled highpass_simple. The
+  chunk's ranges (0x15f90-0x16080, 0x16100-0x16dc4) match **lowpass_simple** (EA 0x1c4af80,
+  loaded at LS 0x15ec0) word for word. Fix the classifier to compare whole ranges before trusting
+  the other labels.
+- lowpass_simple process (r3 instance, r4 in, r5 out, r6 frames, r7 channels): per channel two
+  one-pole stages, x' = d + x; s1 = fma(c, x' - s1, s1); s2 = fma(c, s1 - s2, s2); out = s2.
+  c at instance+512, states at instance+384+8*ch, d (~1e-20 at LS 0x16fd0) flips sign each frame.
+  Specialised paths for 1/2/6/8 channels with all channels active.
+- Native version in `fmod_native.cpp` (hash of 0x16110-0x16dd8, only those paths; coefficient
+  update, c = 0 or 1, partial masks and overlapping buffers go to the SPU code).
+  `--fmod-selftest`: 1870 calls, 657 native (126 with exponent 255 forced), 0 differ; with the d
+  flip removed 280 differ. Microbenchmark, 8 ch x 256 frames: SPU code 123 us, native 15 us (x8).
+- Not yet measured in game (the user runs the battle). Binary: `local/build/release/acvd_lps.exe`.

@@ -10,8 +10,10 @@ namespace rt::spu::fmod {
 
 // The 8x8 output mix matrix loop (see fmod_native.cpp).
 constexpr u32 kMix8Pc = 0x4938;
+// The process function of the lowpass_simple DSP plugin, loaded at LS 0x15ec0 (see fmod_native.cpp).
+constexpr u32 kLowpassPc = 0x16110;
 
-// Runs the native version of the loop at t.pc if the code there is the expected one and the
+// Runs the native version of the code at t.pc if the code there is the expected one and the
 // arguments are in range. On success the loop has run and t.pc is where the SPU code goes after
 // it. False: nothing was done, run the SPU code.
 bool call(Thread& t);

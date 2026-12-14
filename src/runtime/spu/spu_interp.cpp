@@ -422,7 +422,7 @@ void interpret(Thread& t) {
     }
     if (t.pc == kTrySyncPc) trysync_wait(t);
     if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
-    if (t.pc == fmod::kMix8Pc && fmod::call(t)) continue;  // FMOD's mix loop ran natively and returned
+    if ((t.pc == fmod::kMix8Pc || t.pc == fmod::kLowpassPc) && fmod::call(t)) continue;  // FMOD code ran natively and returned
     const spu_gen::Chunk* c = lookup(t, t.pc);
     if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
     if (c) {
