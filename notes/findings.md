@@ -1163,3 +1163,25 @@ P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipp
   Dropped (criterion: at most -3%).
 - FMOD overlay function LS 0x16110 (EA 0x1c42630): dispatches on r7 = 1, 2, 6, 8 (else a general
   loop); the bodies are float loops with frest/fi (a division per step), fma/fnms and shufb.
+
+## FMOD throttle skip and native mix8 (2026-12-14)
+
+- f58cb54: the 17500-read decrementer spin (LS 0x110a4, entered when FMOD's accumulated mix time
+  passes 1 ms) is skipped at the rdch, as OveredV's acv_hook_fmod_throttle. Arena, 3 clean pairs
+  base8 / thr: 17.69/17.46/16.48 vs 17.55/17.65/17.44 fps (mean 17.21 vs 17.55), min and 1% low
+  not lower. Kept (default on, ACVD_FMOD_THROTTLE=0 keeps the spin).
+- 97c6313: the 8x8 output mix loop (LS 0x4938-0x49dc) and its function's epilogue (0x45e0) run
+  natively (src/runtime/spu/fmod_native.cpp), after OveredV's acv_hook_fmod_mix8. Bit-exact:
+  --fmod-selftest, 5 M samples incl. exponent 255 (NaN/inf on the host), denormals, zero volume,
+  0 differ; a reversed fma order gives 9235 differing calls. Exponent-255 values fall back to the
+  SPU code. Arena thr / mix8 (other load 3.6-6.5%): 17.00/17.13/17.05 vs 16.94/17.05/17.28 fps;
+  min 5-s fps 15.97 vs 15.03, 1% low 12.68 vs 12.11 (pair spreads of the same size: noise).
+  Two earlier A/B attempts were spoiled by the user's own use of the PC (300-700 ms frames in both
+  builds) and are not counted.
+- Story-mission battle with both (diag build, run 20261214-043316): 0x04938 is gone from the
+  profile (it was 16-17% of FMOD's SPU time in moderate combat). Heavy combat is unchanged: FMOD's
+  SPU thread 90-96% busy, ~11-12 Gc per 5 s, mix round 7.6-11 ms mean (p99 15-19 ms), 240-520 of
+  ~980 blocks missed per 5 s (run 20261213-113719: 270-490). The top chunk there is the overlay
+  function 0x16110 (15-25%, ~180 kc per run, 9-14 k runs per 5 s); the rest is spread over many
+  chunks of 2-6% each. Demand in heavy combat is ~1.6-1.8x what one host thread running the
+  recompiled code delivers: removing one 16% loop is not enough on its own.
