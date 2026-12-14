@@ -11,6 +11,10 @@ The steps follow the roadmap's order, one at a time, each measured with A/B pair
 - **Measure the native lowpass_simple in a battle** (commit 154d792, `acvd_lps.exe`, installed as
   `acvd.exe`; the user runs it). Expected: less load on FMOD's SPU thread in heavy combat (the DSP
   was 12% of it), fewer missed audio blocks. FPS is not expected to change much.
+  First user run (20261214-151116): maps m3210 (30 fps steady) and m3620 (15-24 fps, mostly
+  16-18), no audio underruns or missed blocks in either. The native lowpass never ran (no log
+  line), so those maps do not call that DSP path. It needs the heavy story fight where it was 12%,
+  or diag v3, to show it is used at all.
 - **Re-measure the audio thread priorities** (d60b25b): the A/B was taken with 11-26% background
   load. Needs 3 clean pairs.
 - **Next roadmap step** (`perf-roadmap.md`, row 7 onward). The frame is the SPU pipeline: SPURS
