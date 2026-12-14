@@ -1205,3 +1205,27 @@ P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipp
   `--fmod-selftest`: 1870 calls, 657 native (126 with exponent 255 forced), 0 differ; with the d
   flip removed 280 differ. Microbenchmark, 8 ch x 256 frames: SPU code 123 us, native 15 us (x8).
 - Not yet measured in game (the user runs the battle). Binary: `local/build/release/acvd_lps.exe`.
+
+## Rendered surfaces read by RSX transfers; black AC still open (2026-12-14)
+Diagnostics: `local/diag/blackac_diag_with_fix.patch` + `blackac_diag.h` (SPU DMA from surfaces,
+RSX transfers from surfaces, all-zero textures, textures of draws that sample a cube, a write
+watch on given addresses).
+- The DXT1 cubes the AC samples in the arena and garage (0xc3c87280, 0xc6ea6580, 0xc670ad00) are
+  ordinary loaded data (49-54k of 64k bytes nonzero), not built from rendered pixels. No SPU DMA
+  reads a rendered surface.
+- NV3089 copies from rendered surfaces: 0xc2ff0000 (A8R8G8B8, rendered as 256x256, 128x128 and
+  64x64) into 0xc3b4b280, 0xc3bab280, 0xc3bcf280.. (eight 64x64), 0xc3c17280, 0xc47eb000; and
+  0xc389de00 (512x256) into 0xc391de00. Those textures were all zero: the copy read guest memory,
+  and rendered pixels never reach it. FIXED (b7ef1c2): `renderer_surface_read` stores the
+  surface first (synchronous readback, once per rendering), as OveredV's patch 0032 does. After
+  the fix the load-time copies are nonzero. Likely paint, decal and emblem images: the user should
+  check emblems and the AC's decals.
+- The AC is still dark in the arena (screenshot `local/testuser/shots/arena_fix.png`). Its material
+  program 0x03b33f01 (garage) samples: t0 0x88 1024x512, t1/t2/t13 DXT1 1024x512, t3 0x85 1x1 at
+  0xc39bcd00 (all zero, never written by SPU, RSX or a surface: the engine's own constant, probably
+  meant to be 0), t6 DXT1 512x256, t8 the rendered 128x128 cube (assembled, 6bc523d), t10/t11/t12
+  rendered 1280x720 / 640x360 surfaces (light buffers). The arena programs (0x03af..-0x03b3..) sample
+  t8 = a 32x32 A8R8G8B8 cube at 0xc2610000, a render target, plus t10-t12 surfaces.
+  Next: frame dump of an arena frame (`local/diag/frame_dump.patch`), the AC's draw: check the
+  32x32 cube at 0xc2610000 (the garage fix assembles cubes from face surfaces; is this one
+  complete?) and the light buffers t10-t12 at the AC's pixels.
