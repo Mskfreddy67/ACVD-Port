@@ -14,6 +14,7 @@
 
 #include "common/file.h"
 #include "runtime/audio/audio_out.h"
+#include "runtime/audio_prio.h"
 #include "runtime/config.h"
 #include "runtime/hle.h"
 #include "runtime/lv2/lv2.h"
@@ -173,6 +174,7 @@ u64 g_total_periods = 0, g_total_underruns = 0;
 // drift apart, and the queue's cushion is refilled with silence after an underrun.
 void audio_thread() {
   SetThreadDescription(GetCurrentThread(), L"cellAudio");
+  raise_audio_thread(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);  // audio_prio.h
   bool dev = audio::out_init();
   std::vector<float> out(kSamples * 2), silence(kSamples * 2, 0.0f);
   const double period_us = double(kSamples) * 1e6 / 48000.0;

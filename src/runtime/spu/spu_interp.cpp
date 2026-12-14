@@ -24,6 +24,7 @@
 #include "runtime/lv2/lv2.h"
 #include "runtime/spu/edge_native.h"
 #include "runtime/spu/fmod_native.h"
+#include "runtime/audio_prio.h"
 #include "runtime/spu/spu.h"
 #include "spu/spu_gen.h"
 #include "spu/spu_isa.h"
@@ -383,6 +384,14 @@ void interpret(Thread& t) {
   // thread (spu_facts.md §3.8). Recompiled code runs on the same thread.
   _mm_setcsr(_mm_getcsr() | 0xE040);
   pin_kernel0(t);
+  if (t.name == "CellSpursKernel0") {  // FMOD's SPURS instance (1 SPU): its mixer task (audio_prio.h)
+    thread_local bool raised = false;
+    if (!raised) {
+      raised = true;
+      if (raise_audio_thread(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+        LOG_I("spu", "%s: above normal priority, no power throttling (ACVD_AUDIO_PRIO=0 turns it off)", t.name.c_str());
+    }
+  }
   if (!t.dcache) t.dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
   const auto parking = [] { return true; };
   // last_exec_time_us is for the watchdog dump only: a clock read (QueryPerformanceCounter) on

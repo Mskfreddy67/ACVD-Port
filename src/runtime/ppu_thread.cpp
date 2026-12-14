@@ -1,4 +1,5 @@
 #include "runtime/ppu_thread.h"
+#include "runtime/audio_prio.h"
 #include "runtime/profiler.h"
 
 #include "common/bytes.h"
@@ -255,6 +256,11 @@ s32 thread_start(u32 id) {
   std::wstring wname(t->name.begin(), t->name.end());
   SetThreadDescription(h, (L"ppu:" + wname).c_str());
   prof::register_thread("ppu:" + t->name, h);
+  // Sound threads (audio_prio.h): the guest's top priorities are its audio and I/O pollers.
+  if (t->name == "FMOD libAudio event receive thread")
+    raise_audio_thread(h, THREAD_PRIORITY_HIGHEST);
+  else if (t->prio < 1000)
+    raise_audio_thread(h, THREAD_PRIORITY_ABOVE_NORMAL);
   LOG_I("thread", "thread 0x%x '%s' started (entry opd 0x%x, prio %d, stack 0x%x+0x%x, tls 0x%x)", t->id, t->name.c_str(),
         t->entry_opd, t->prio, t->stack_addr, t->stack_size, t->tls_block);
   input_thread_started(t->name);  // anchors for scripted input
