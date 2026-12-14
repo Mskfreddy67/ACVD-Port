@@ -3291,8 +3291,14 @@ void renderer_flush() {}
 // surface's own pitch, only the part the transfer reads, A8R8G8B8 surfaces rendered in the last
 // two frames (an older one's memory may hold newer data by now), once per rendering.
 // OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
+// Off by default (ACVD_SURFACE_STORE=1 turns it on): with it, entering a story mission removed the
+// D3D11 device (runs 20261214-202348 and -203033; notes/findings.md).
 void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
-  if (!g_have_device || !bytes) return;
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_SURFACE_STORE");
+    return e && *e == '1';
+  }();
+  if (!on || !g_have_device || !bytes) return;
   const u64 rd_end = u64(ea) + bytes;
   for (Surface* s : g_surfaces) {
     if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
@@ -3306,7 +3312,14 @@ void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
     std::vector<u8> px;
     u32 w = 0, h = 0;
     bool ok = false;
-    gpu::rec().call_sync([&](ID3D11DeviceContext*) { ok = gpu::read_back_texture(s->tex, px, w, h); });
+    // On the submission thread, in order with the other calls (the immediate context is its own).
+    ID3D11Texture2D* tex = s->tex;
+    tex->AddRef();
+    gpu::rec().call([&, tex](ID3D11DeviceContext*) {
+      ok = gpu::read_back_texture(tex, px, w, h);
+      tex->Release();
+    });
+    gpu::rec().finish();
     if (!ok || !w || !h || px.size() < size_t(w) * h * 4) {
       warn_once("surface-read", "a rendered surface could not be read back for an RSX transfer");
       continue;

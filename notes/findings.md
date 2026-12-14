@@ -1277,3 +1277,9 @@ watch on given addresses).
   the transfer reads are stored, at that pitch; only A8R8G8B8 surfaces (R8G8B8A8 storage) rendered
   in the last two frames (an older surface's memory may hold newer data). Waiting for the user's
   mission run.
+- The pitch fix did not help (user run 20261214-203033): again "could not be read back", device
+  removed (0x887a0020) on entering the mission, crash at 99 s. The read-back itself is the
+  trigger. call_sync ran it on the FIFO thread with the immediate context (after finish()); now it
+  runs on the submission thread through rec().call + finish(). Until that is checked in a mission,
+  the store is off by default (ACVD_SURFACE_STORE=1 turns it on): no transfer reads rendered
+  pixels again, as before b7ef1c2.
