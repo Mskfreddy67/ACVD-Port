@@ -183,6 +183,7 @@ struct Surface {
   ID3D11RenderTargetView* as_color_rtv = nullptr;
   ID3D11ShaderResourceView* as_color_srv = nullptr;
   u64 as_color_serial = ~0ull;
+  u64 in_memory_serial = ~0ull;  // `written` when its pixels were last stored to guest memory
   u64 as_color_frame = 0;  // the frame of the latest copies, and how many in it
   u32 as_color_count = 0;
 };
@@ -3276,6 +3277,51 @@ void renderer_memory_written(u32 ea, u32 size) {
   for (u32 p = ea >> 12, e = u32(std::min<u64>((u64(ea) + size + 0xfff) >> 12, 1u << 20)); p < e; ++p) g_page_serial[p] = g_mem_serial;
 }
 void renderer_flush() {}
+
+// An RSX transfer (NV3089 / NV0039) is about to read guest memory at [ea, ea + bytes) with rows
+// `pitch` apart. Rendered pixels stay on the host, so a transfer from a surface the game rendered
+// read stale memory: Verdict Day renders into scratch targets (0xc2ff0000: 256x256, 128x128 and
+// 64x64 images at load) and copies them into textures with NV3089, and those textures were all
+// zero. The surface there is stored to guest memory first (8-bit RGBA formats, at the game's
+// size), once per rendering. OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
+void renderer_surface_read(u32 ea, u32 pitch, u32 bytes) {
+  if (!g_have_device || !bytes || !pitch) return;
+  for (Surface* s : g_surfaces) {
+    if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
+    const bool argb = s->format == 4 || s->format == 5 || s->format == 8, abgr = s->format == 14 || s->format == 15 || s->format == 16;
+    if (!argb && !abgr) continue;
+    const u32 sea = offset_to_ea(s->offset, s->location);
+    if (!sea || pitch < s->gw * 4) continue;
+    const u64 send = u64(sea) + u64(pitch) * (s->gh - 1) + s->gw * 4;
+    if (u64(ea) + bytes <= sea || ea >= send) continue;
+    s->in_memory_serial = s->written;
+    std::vector<u8> px;
+    u32 w = 0, h = 0;
+    bool ok = false;
+    gpu::rec().call_sync([&](ID3D11DeviceContext*) { ok = gpu::read_back_texture(s->tex, px, w, h); });
+    if (!ok || !w || !h) {
+      warn_once("surface-read", "a rendered surface could not be read back for an RSX transfer");
+      continue;
+    }
+    for (u32 y = 0; y < s->gh; ++y) {  // storage is the game's size times the render scale: nearest pixel
+      const u8* row = &px[size_t(std::min(h - 1, u32(u64(y) * h / s->gh))) * w * 4];
+      u8* d = ::ppu::mem() + sea + y * pitch;
+      for (u32 x = 0; x < s->gw; ++x, d += 4) {
+        const u8* q = row + size_t(std::min(w - 1, u32(u64(x) * w / s->gw))) * 4;  // R, G, B, A
+        d[0] = q[3];
+        d[1] = argb ? q[0] : q[2];
+        d[2] = q[1];
+        d[3] = argb ? q[2] : q[0];
+      }
+    }
+    renderer_memory_written(sea, u32(send - sea));
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      LOG_I("gpu", "rendered surface stored to memory for an RSX transfer (0x%08x, %ux%u, format %u)", sea, s->gw, s->gh, s->format);
+    }
+  }
+}
 
 bool renderer_hold_label(u32 ea, u32 value) {
   if (!g_have_device || !g_zp_on || !gpu::rec().async()) return false;

@@ -77,6 +77,7 @@ void buffer_copy() {
     LOG_E("rsx", "NV0039 copy ignored (src 0x%x dst 0x%x strides %u/%u)", src, dst, in_stride, out_stride);
     return;
   }
+  renderer_surface_read(src, lines == 1 ? line_len : u32(std::abs(in_pitch)), lines == 1 ? line_len : u32(std::abs(in_pitch)) * (lines - 1) + line_len);
   if (lines == 1 && in_stride == 1 && out_stride == 1) {
     std::memmove(gptr(dst), gptr(src), line_len);
   } else {
@@ -181,6 +182,7 @@ void scaled_image() {
     LOG_E("rsx", "NV3089 blit to unmapped destination 0x%x", dst_base);
     return;
   }
+  renderer_surface_read(src, in_pitch, in_pitch * (in_h - 1) + in_w * in_bpp);
   // Destination rectangle = output rectangle intersected with the clip rectangle.
   s32 x0 = std::max(out_x, clip_x), y0 = std::max(out_y, clip_y);
   s32 x1 = std::min<s32>(out_x + s32(out_w), clip_x + s32(clip_w)), y1 = std::min<s32>(out_y + s32(out_h), clip_y + s32(clip_h));
