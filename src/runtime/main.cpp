@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <thread>
 
@@ -69,6 +71,59 @@ namespace {
 
 // Run directories are named after their UTC start time (YYYYMMDD-HHMMSS); with --keep-runs N only
 // the newest N stay (the launcher's runs keep their logs without filling the disk).
+// The host threads that used the most CPU since the last call, as a share of one logical
+// processor ("ppu:main_thread 98%, spu:CellSpursKernel0 95%, ..."): the thread at ~100% is the one
+// the frame rate waits on. Threads are named with SetThreadDescription (ppu:, spu:, rsx-...).
+std::string busiest_threads(double seconds) {
+  static std::map<DWORD, u64> last;
+  std::map<DWORD, u64> now;
+  std::vector<std::pair<double, std::string>> rows;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snap == INVALID_HANDLE_VALUE) return "-";
+  const DWORD pid = GetCurrentProcessId();
+  THREADENTRY32 te{};
+  te.dwSize = sizeof te;
+  for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+    if (te.th32OwnerProcessID != pid) continue;
+    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+    if (!h) continue;
+    FILETIME c, e, k, u;
+    if (GetThreadTimes(h, &c, &e, &k, &u)) {
+      u64 cpu = ((u64(k.dwHighDateTime) << 32) | k.dwLowDateTime) + ((u64(u.dwHighDateTime) << 32) | u.dwLowDateTime);
+      now[te.th32ThreadID] = cpu;
+      auto it = last.find(te.th32ThreadID);
+      if (it != last.end() && seconds > 0) {
+        double pct = double(cpu - it->second) / (seconds * 1e7) * 100.0;
+        if (pct >= 2.0) {
+          std::string name;
+          PWSTR d = nullptr;
+          if (SUCCEEDED(GetThreadDescription(h, &d)) && d) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, d, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+              name.resize(n - 1);
+              WideCharToMultiByte(CP_UTF8, 0, d, -1, name.data(), n, nullptr, nullptr);
+            }
+            LocalFree(d);
+          }
+          if (name.empty()) name = "tid " + std::to_string(te.th32ThreadID);
+          rows.emplace_back(pct, name);
+        }
+      }
+    }
+    CloseHandle(h);
+  }
+  CloseHandle(snap);
+  last = std::move(now);
+  std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  std::string out;
+  for (size_t i = 0; i < rows.size() && i < 12; ++i) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "%s%s %.0f%%", out.empty() ? "" : ", ", rows[i].second.c_str(), rows[i].first);
+    out += buf;
+  }
+  return out.empty() ? "-" : out;
+}
+
 void prune_runs(const fs::path& runs, unsigned keep) {
   std::error_code ec;
   std::vector<fs::path> dirs;
@@ -423,7 +478,7 @@ int main(int argc, char** argv) {
       }
       if (now - last_fps_at >= 5) {  // displayed frame rate, for performance tracking
         u64 f = rsx::flips();
-        std::string busy = "-";
+        std::string busy = busiest_threads(last_fps_at > 0 ? now - last_fps_at : 0);
         PROCESS_MEMORY_COUNTERS pmc{};
         GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
         static u64 last_faults = 0;

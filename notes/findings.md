@@ -1229,3 +1229,21 @@ watch on given addresses).
   Next: frame dump of an arena frame (`local/diag/frame_dump.patch`), the AC's draw: check the
   32x32 cube at 0xc2610000 (the garage fix assembles cubes from face surfaces; is this one
   complete?) and the light buffers t10-t12 at the AC's pixels.
+
+## 2026-12-14: busiest threads in the perf log; arena frame dump for the black AC
+- The 5-s perf line's "busiest threads" (was always "-") now lists the host threads by CPU use,
+  as a share of one logical processor (src/runtime/main.cpp busiest_threads; threads are named
+  ppu:, spu:, rsx-...). Arena (run 20261214-193947, ~13 fps with other load): DLSpursManager
+  kernel 0 96-99%, kernels 1-3 90-92%, rsx-fifo 44-49%, CellSpursKernel0 (FMOD) 33-39%,
+  rsx-submit 16-19%, ppu:DrawThread 13%, ppu:main_thread 10-12%. The four HighGraphics SPU
+  kernels are saturated and nothing else is: the frame rate (and its drop with many objects) is
+  the SPU job pipeline, with kernel 0 the serial part, as the 2026-12-12 profile found.
+- Frame dump (local/diag/frame_dump_textures.patch: per-draw textures, a PNG of every rendered
+  surface the frame samples; trigger: create local/testuser/dumpframe). Arena material draws
+  sample t8 the 32x32 environment cube (all faces assembled, real content), t10/t12 640x360
+  surfaces that are uniformly white (0x2660000, 0x3260000: shadow / light factor 1), t11 the
+  1280x720 normal buffer (correct). t3 = the zero 1x1 at 0xc39bcd00 is used by 1145 draws of the
+  frame, terrain included, so it is not what darkens the AC. Next for the black AC: dump the AC
+  draw's fragment program (dump_shaders) and its constants (paint colours).
+- One crash in this session: host 0xc0000005 in nvwgf2umx.dll (NVIDIA driver) at 257 s, while the
+  sortie loaded (run 20261214-193225); the same run repeated did not crash.
