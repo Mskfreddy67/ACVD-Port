@@ -47,6 +47,14 @@ Workshop, 1920x1200 borderless).
   - Probe fragment program 0x03b33f01 again in the Workshop and arena (shader probe patch:
     `local/diag/fp_probe_cube_log_frame_dump.patch`). Check whether the cube sample's alpha is 0.
   - Check the DXT cube conversion: 6 faces, block alignment of the small mip levels.
+- Strongest lead (from GrayRats' X360 port, see below): the game may build those DXT cubes
+  itself from surfaces it rendered, reading them back from video memory on the SPU or PPU and
+  compressing them. Our D3D11 renderer never writes render targets back to guest memory (the
+  only readbacks in `renderer.cpp` are debug dumps), so such a texture would be built from stale
+  memory, or zeros, and come out black. Their port showed exactly this: black mech parts with
+  delayed readback, fixed with full readback.
+  Check: who writes 0x3c87280 / 0x6ea6580 (a write watch: RSX transfer, SPU DMA or PPU), and
+  whether the source is a surface the game rendered just before.
 - Places to look in OveredV (same engine, D3D12): `patches/0071-rsx-d3d12-texture-override-and-mips.patch`,
   `0036-rsx-clip-range-zq-overflow-and-host-rt-label-flush.patch`,
   `0043-rsx-c2d-sync-parallel-prebake-and-vp-fetch-mask.patch`,
@@ -61,3 +69,27 @@ menus.
 - Emblem textures are baked by the game into render targets on the host. OveredV notes host-DMA
   paint/decal baking, and a decal-apply freeze fix (`acv_decal_fix`, the `cellGcmGetTileInfo` ABI).
 - Compare with how OveredV handles those surfaces.
+- Same suspicion as for the black AC: the game reading back a surface it rendered (the emblem
+  baked into a render target, then copied or compressed by the CPU or SPU) gets nothing, because
+  we never write surfaces back to guest memory. Check this before anything else.
+
+## Other ports to learn from
+
+- **OveredV** (Armored Core V, PS3, same engine; MIT): code can be reused with credit.
+  Inventory in `overedv-inventory.md`.
+- **GrayRats/ArmoredcoreV-Port** (https://github.com/GrayRats/ArmoredcoreV-Port; Armored Core V
+  **Xbox 360** via the ReXGlue SDK, Linux/Vulkan, **GPL-3.0**): ideas only. Their code cannot
+  be copied into this MIT project, and their GPU (Xenos) and CPU (Xenon, no SPU) differ from ours.
+  Read 2026-12-14 from a shallow clone. Useful:
+  - Black mech parts: the game builds textures from surfaces it rendered and reads back (their
+    `readback_resolve`). The delayed `fast` mode gave black mech parts and terrain. `full` fixed
+    them, but ran ~16-17 fps against 26-27 fps on their title scene, not a controlled A/B.
+    Release 2.2 notes, `docs/NATIVE_REXGLUE_LINUX.md` ("Black material input traced", "Texture
+    rendering fix confirmed").
+  - A second black-texture cause there was X360-specific: the texture fetch exponent bias was read
+    from the wrong descriptor word. Not relevant to RSX.
+  - FPS: their limits are on the GPU side (Vulkan readback, resolve batching, state dedup). Their
+    performance is the same order as ours (~17-30 swaps/s). Nothing to take over for our SPU-bound
+    frame.
+  - Asset tools (BHD5/BDT, BND3, TPF, FLVER) for the same engine's formats: handy for inspecting
+    game data if needed.
