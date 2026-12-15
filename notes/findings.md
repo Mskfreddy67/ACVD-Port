@@ -1388,3 +1388,20 @@ watch on given addresses).
   module and kernel (0x4830, 0x3770, 0x5d10, 0x340) ~3%; NormalizeUniformTable (native) below
   0.5%; the rest (~28%) in chunks under 0.5% each.
 - Next FPS step: a native cull triangle loop (the largest piece of worker time not yet native).
+
+## 2026-12-15: native Edge cull triangle loop (a2e36c2), user's run 20261215-152232
+- `edge_native.cpp` cull(): the loop of edgeGeomCullTriangles after its transform (+0x540C /
+  +0x4AE0 up to the call of +0x190), mode 1-3, ctx[0x140] != 5. Read off the disassembly (stage
+  analysis of the software-pipelined loop: index loads, decision, packing/stores two groups
+  apart). --edge-selftest: 6M triangles, 0 differ (whole LS + r0/r1/r3/r4/r80/r81); a broken
+  backface test is caught at once. ~4x faster than the recompiled code (plain numbers).
+- Run 20261215-152232 (40 min, 8 sorties, other programs 12% CPU): 33.5M native calls, 0 left to
+  the SPU code (the +0x5020 loop never ran). Sortie windows (5 s, 3-31 fps): mean 25.8 fps, p10
+  19.5, min 15.1, 26 frames >= 100 ms; earlier runs today 21.5-23.4 mean, p10 13-18, min 9.9-14.9,
+  36-89 frames >= 100 ms. Sound: port 0 missed 0 per 5 s at the end (was hundreds in combat).
+- The run ended at 2427 s in the game's own panic: "FMOD callback memory allocation failed,
+  HeapId 4133, allocSize 664, FreeSize 34176, MaxFree 508" (fragmented), then DL_PANIC writes to 0
+  (f_012d9928 on MOMainThread). The same panic ended runs 20261214-175806 (36 min) and
+  20261215-134440 (52 min), both before this change: a long-session leak or fragmentation of the
+  FMOD callback heap, not the cull loop. ~10k sys_spu_image_import of FMOD DSP images
+  (0x01c4af80 lowpass_simple: 9752) in the session, no image close logged.
