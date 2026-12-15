@@ -285,7 +285,7 @@ void trysync_wait(Thread& t) {
   for (int i = 0; i < 64; ++i) {
     for (u32 k = 0; k < spin; ++k) _mm_pause();
     if (!trysync_would_wait(p) || t.stop_request.load(std::memory_order_relaxed)) return;
-    if ((__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & t.event_mask) & ~ev0) return;  // a new event
+    if ((__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED)) & ~ev0) return;  // a new event
     if (spin < 256) spin <<= 1;
     else if ((i & 7) == 7) std::this_thread::yield();
   }

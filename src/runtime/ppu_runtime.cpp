@@ -93,6 +93,7 @@ void watch_add(u32 begin, u32 size) {
   if (g_watch_ring.empty()) g_watch_ring.resize(1u << 20);
   g_watch.push_back({begin, begin + size});
   g_watch_ranges.store(int(g_watch.size()));
+  g_watch_ranges_fast.store(int(g_watch.size()), std::memory_order_relaxed);
 }
 void watch_record(char kind, u32 thread, u32 ea, bool ok, const u8* before, const u8* after) {
   WatchEntry e{};

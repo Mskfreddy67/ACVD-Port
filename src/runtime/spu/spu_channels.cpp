@@ -164,9 +164,11 @@ void dec_load(Thread& t, u32 v) {
 
 // ---- events (§5); callers hold t.m ----
 void raise_locked(Thread& t, u32 ev) {
-  if ((ev & EV_LR) && res::g_writer_diag) ++t.res_lost_count;
-  t.event_stat |= ev;
-  if (ev & t.event_mask) t.event_count = 1;
+  if ((ev & EV_LR) && res::g_writer_diag_fast) ++t.res_lost_count;
+  // Atomic event state: signal writes (write_snr under t.m) and the SPU thread's own fast
+  // event-mask/ack writes no longer serialize on t.m.
+  __atomic_fetch_or(&t.event_stat, ev, __ATOMIC_RELAXED);
+  if (ev & __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED)) __atomic_store_n(&t.event_count, 1, __ATOMIC_RELAXED);
 }
 
 // Collects events that are detected lazily: decrementer wrap (TM) and reservation loss (LR).
@@ -243,7 +245,7 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     // guard sits in its first line and however many lines the slot spans. Each line is written
     // under its reservation lock, so a GETLLAR snapshot or a PUTLLC never sees or interleaves with a
     // half-written line (a 128-byte line transfer is atomic to reservations on hardware).
-    const bool wdiag = res::g_writer_diag;
+    const bool wdiag = res::g_writer_diag_fast;
     u32 end = size;
     while (end) {
       const u32 lo = (ea + end - 1) & 127;  // offset of the last byte in its line
@@ -328,7 +330,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
   }
   switch (cmd) {
     case MFC_GETLLAR: {
-      if (__builtin_expect(res::g_writer_diag, 0)) {
+      if (__builtin_expect(res::g_writer_diag_fast, 0)) {
         if ((++t.getllar_count & 63) == 0) note_llop(t, line, 'G');
       }
       // Polling (round 20). The DL job idles in loops of GETLLARs: its put line 0x021be700 (rdch
@@ -344,9 +346,9 @@ void mfc_atomic(Thread& t, u32 cmd) {
         if (s.line == line) seen = &s;
       if (seen && seen->polls >= kLlarSpin && eq128(mem, seen->data)) {
         ++t.llar_sleeps;
-        const u64 sl0 = __builtin_expect(res::g_writer_diag, 0) ? __rdtsc() : 0;
+        const u64 sl0 = __builtin_expect(res::g_writer_diag_fast, 0) ? __rdtsc() : 0;
         lv2::sleep_us(seen->polls < kLlarSpin + 2048 ? 20 : 100);
-        if (__builtin_expect(res::g_writer_diag, 0)) g_k0_sleep_ticks += __rdtsc() - sl0;
+        if (__builtin_expect(res::g_writer_diag_fast, 0)) g_k0_sleep_ticks += __rdtsc() - sl0;
       }
       alignas(64) u8 snap[128];
       {
@@ -358,9 +360,9 @@ void mfc_atomic(Thread& t, u32 cmd) {
       const bool same_seen = seen_hit && eq128(snap, seen->data);
       if (same_seen) {
         // (from the kLlarSpin-th unchanged read: a clock read per GETLLAR cost the DL manager ~6 %)
-        if (++seen->polls == kLlarSpin && res::g_writer_diag) poll_t0[seen - t.llar_seen] = lv2::system_time_us();
+        if (++seen->polls == kLlarSpin && res::g_writer_diag_fast) poll_t0[seen - t.llar_seen] = lv2::system_time_us();
       } else {
-        if (seen && seen->polls >= kLlarSpin && res::g_writer_diag) note_poll_end(t, line, lv2::system_time_us() - poll_t0[seen - t.llar_seen]);
+        if (seen && seen->polls >= kLlarSpin && res::g_writer_diag_fast) note_poll_end(t, line, lv2::system_time_us() - poll_t0[seen - t.llar_seen]);
         if (!seen) seen = &t.llar_seen[t.llar_seen_pos++ & 3];
         seen->line = line;
         seen->polls = 0;
@@ -401,9 +403,9 @@ void mfc_atomic(Thread& t, u32 cmd) {
       return;
     }
     case MFC_PUTLLC: {
-      if (__builtin_expect(res::g_writer_diag, 0)) ++t.putllc_count;
+      if (__builtin_expect(res::g_writer_diag_fast, 0)) ++t.putllc_count;
       bool ok = false;
-      if (res::g_writer_diag && line == 0x36f1a080u && t.putllc_count > 2000000) {
+      if (res::g_writer_diag_fast && line == 0x36f1a080u && t.putllc_count > 2000000) {
         static std::atomic<u32> k0n{0};
         if (t.name.find("Kernel0") != std::string::npos && k0n.fetch_add(1) < 60)
           LOG_I("k0diag", "%s pc %05x PUTLLC %08x:%s", t.name.c_str(), t.pc, line, line_diff(t.res_valid && t.res_addr == line ? t.res_data : mem, t.ls + lsb).c_str());
@@ -455,17 +457,17 @@ void mfc_atomic(Thread& t, u32 cmd) {
         }
         if (!ok && t.res_valid && t.res_addr == line) {
           std::lock_guard lk(t.m);
-          if (!(t.event_stat & EV_LR)) raise_locked(t, EV_LR);
+          if (!(__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & EV_LR)) raise_locked(t, EV_LR);
         }
         t.res_valid = false;
       }
       if (!ok) {
-        if (__builtin_expect(res::g_writer_diag, 0)) {
+        if (__builtin_expect(res::g_writer_diag_fast, 0)) {
           ++t.putllc_fail_count;
           note_llop(t, line, 'F');
         }
       }
-      if (ok) res::note_writer(line, 'S', t.id);
+      if (ok && res::g_writer_diag_fast) res::note_writer(line, 'S', t.id);
       if (ok) res::notify_after_rmw(line);
       if (ok) llar_progress(t);
       if (ok && rsx::spu_notes_on()) rsx::note_spu_put(t.name.c_str(), t.pc, line, 128, mem);  // W1 diag (round 11)
@@ -488,7 +490,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
         } else {
           std::memcpy(mem, t.ls + lsb, 128);
         }
-        res::note_writer(line, 'U', t.id);
+        if (res::g_writer_diag_fast) res::note_writer(line, 'U', t.id);
       }
       res::notify(line);
       llar_progress(t);
@@ -504,7 +506,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
 
 void mfc_command_impl(Thread& t, u32 cmd) {
   u32 lsa = t.mfc_lsa & (kLsSize - 1), ea = t.mfc_eal, size = t.mfc_size;
-  if (__builtin_expect(res::g_writer_diag, 0)) {
+  if (__builtin_expect(res::g_writer_diag_fast, 0)) {
     t.mfc_ring[t.mfc_ring_pos++ & 15] = {cmd, lsa, ea, size};
     ++t.mfc_count;
   }
@@ -550,7 +552,7 @@ void mfc_command_impl(Thread& t, u32 cmd) {
     case MFC_PUTLLC:
     case MFC_PUTLLUC:
     case MFC_PUTQLLUC:
-      if (__builtin_expect(res::g_writer_diag, 0) && t.name.find("DLSpursManagerCellSpursKernel0") != std::string::npos) {
+      if (__builtin_expect(res::g_writer_diag_fast, 0) && t.name.find("DLSpursManagerCellSpursKernel0") != std::string::npos) {
         // T004 diag: per ~1 s window of K0: time in GETLLAR (without its poll sleeps), PUTLLC and sleeping.
         static thread_local u64 w0 = __rdtsc(), gt = 0, pt = 0, n[4] = {0, 0, 0, 0}, calls = 0;
         const u64 a = __rdtsc();
@@ -622,7 +624,7 @@ void wait_event(Thread& t, u32 seq, u32 spins) {
   u64 timeout_us = spins < yield_end ? 20 : 1000;
   {
     std::lock_guard lk(t.m);
-    if ((t.event_mask & EV_TM) && !t.dec_frozen) {
+    if ((__atomic_load_n(&t.event_mask, __ATOMIC_RELAXED) & EV_TM) && !t.dec_frozen) {
       u64 now = now_tb();
       u64 left = t.dec_next_tm > now ? (t.dec_next_tm - now) * 1000000ull / 79800000ull : 0;
       timeout_us = std::min(timeout_us, left);
@@ -659,7 +661,7 @@ std::map<EvKey, EvVal> g_ev;
 // Every 64th GETLLAR and every failed PUTLLC by (thread, line, kind 'G'/'F').
 std::map<std::tuple<const Thread*, u32, char>, u64> g_llops;
 void note_llop(const Thread& t, u32 line, char kind) {
-  if (!res::g_writer_diag) return;
+  if (!res::g_writer_diag_fast) return;
   std::lock_guard lk(g_ev_mu);
   ++g_llops[{&t, line, kind}];
 }
@@ -689,7 +691,7 @@ struct EvWaitStart {
 };
 EvWaitStart ev_start(const Thread& t) {
   EvWaitStart s;
-  if (!res::g_writer_diag) return s;
+  if (!res::g_writer_diag_fast) return s;
   if (t.res_valid) {
     s.line = t.res_addr;
     s.writer = res::g_line_writer[(t.res_addr >> 7) & (res::kStripes - 1)].load(std::memory_order_relaxed);
@@ -697,7 +699,7 @@ EvWaitStart ev_start(const Thread& t) {
   return s;
 }
 void ev_end(const Thread& t, const EvWaitStart& s, u64 dt, u32 ev) {
-  if (!res::g_writer_diag) return;
+  if (!res::g_writer_diag_fast) return;
   u32 w = 0;
   if (s.line != ~0u) {
     const u32 now = res::g_line_writer[(s.line >> 7) & (res::kStripes - 1)].load(std::memory_order_relaxed);
@@ -739,7 +741,7 @@ void note_own_ls_write_slow(Thread& t, u32 lsa, const u8* src, u32 size) {
 // (and the traced/diagnostic paths) runs through the full implementation unchanged.
 void mfc_command(Thread& t, u32 cmd) {
   const u32 op = cmd & 0xff;
-  if (__builtin_expect(!t.traced && !res::g_writer_diag, 1)) {
+  if (__builtin_expect(!t.traced && !res::g_writer_diag_fast, 1)) {
     if (op == MFC_GETLLAR || op == MFC_PUTLLC || op == MFC_PUTLLUC || op == MFC_PUTQLLUC) {
       mfc_atomic(t, op);
       return;
@@ -801,6 +803,7 @@ void prepare_start(Thread& t) {
     std::lock_guard lk(t.m);
     t.out_mbox_full = t.out_intr_full = false;
     t.event_stat = t.event_mask = t.event_count = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     t.res_valid = false;
   }
   for (auto& s : t.llar_seen) s.line = ~0u;
@@ -834,14 +837,15 @@ u32 check_interrupt(Thread& t, u32 next) {
   if (jq::worker_active()) return next;  // native job workers take no events; keep SPU_CHAIN off
   std::lock_guard lk(t.m);
   poll_locked(t);
-  if (!t.event_count) return next;
+  if (!__atomic_load_n(&t.event_count, __ATOMIC_RELAXED)) return next;
   t.int_enabled = false;
   t.srr0 = next & 0x3FFFC;
   {  // W1 diag (round 13)
     static std::atomic<int> vec_logged{0};
     if (vec_logged.fetch_add(1) < 30)
       LOG_I("spu-int", "%s interrupt vector 0 from pc %05x (enabled at pc %05x) events %u mask %05x stat %05x ls0 %08x", t.name.c_str(), next,
-            g_ie_pc, t.event_count, t.event_mask, t.event_stat, *reinterpret_cast<u32*>(t.ls));
+            g_ie_pc, __atomic_load_n(&t.event_count, __ATOMIC_RELAXED), __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED),
+            __atomic_load_n(&t.event_stat, __ATOMIC_RELAXED), *reinterpret_cast<u32*>(t.ls));
   }
   return 0;  // interrupt vector
 }
@@ -849,7 +853,7 @@ u32 check_interrupt(Thread& t, u32 next) {
 bool event_pending(Thread& t) {
   std::lock_guard lk(t.m);
   poll_locked(t);
-  return t.event_count != 0;
+  return __atomic_load_n(&t.event_count, __ATOMIC_RELAXED) != 0;
 }
 
 void park_self_branch(Thread& t) {
@@ -881,7 +885,7 @@ void idle_until_event(Thread& t) {
     {
       std::lock_guard lk(t.m);
       poll_locked(t);
-      if (t.event_count || t.stop_request) break;
+      if (__atomic_load_n(&t.event_count, __ATOMIC_RELAXED) || t.stop_request) break;
     }
     if (!t0) t0 = lv2::system_time_us();
     wait_event(t, seq, spins);
@@ -928,7 +932,7 @@ void skip_fmod_throttle(Thread& t) {
 
 u32 read_channel(Thread& t, u32 ch) {
   WaitMark mark(t, ch);
-  const bool diag = res::g_writer_diag;
+  const bool diag = res::g_writer_diag_fast;
   if (__builtin_expect(diag, 0)) {
     t.last_ch_op = ch;
     t.last_ch_is_write = false;
@@ -953,13 +957,15 @@ u32 read_channel_impl(Thread& t, u32 ch) {
         {
           std::lock_guard lk(t.m);
           poll_locked(t);
-          if (t.event_count || t.stop_request) {
-            t.event_count = 0;
+          if (__atomic_load_n(&t.event_count, __ATOMIC_RELAXED) || t.stop_request) {
+            __atomic_store_n(&t.event_count, 0, __ATOMIC_RELAXED);
+            const u32 st = __atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) &
+                           __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED);
             if (t0) {
               note_event_wait(t, t0);
-              ev_end(t, es, lv2::system_time_us() - t0, t.event_stat & t.event_mask);
+              ev_end(t, es, lv2::system_time_us() - t0, st);
             }
-            return t.event_stat & t.event_mask;
+            return st;
           }
         }
         if (!t0) {
@@ -985,7 +991,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
       return dec_read(t);
     }
     case SPU_RdEventMask:
-      return t.event_mask;
+      return __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED);
     case SPU_RdMachStat:
       return t.int_enabled ? 1u : 0u;
     case SPU_RdSRR0:
@@ -1039,7 +1045,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
 }
 
 __attribute__((noinline)) static void write_channel_slow(Thread& t, u32 ch, u32 v) {
-  if (__builtin_expect(res::g_writer_diag, 0)) {
+  if (__builtin_expect(res::g_writer_diag_fast, 0)) {
     t.last_ch_op = ch;
     t.last_ch_is_write = true;
     ++t.ch_writes;
@@ -1053,24 +1059,23 @@ __attribute__((noinline)) static void write_channel_slow(Thread& t, u32 ch, u32 
     LOG_I("spu-trace", "%s pc %05x wrch %u 0x%x", t.name.c_str(), t.pc, ch, v);
   switch (ch) {
     case SPU_WrEventMask: {
-      std::lock_guard lk(t.m);
       if ((v & ~EV_IMPLEMENTED) && !t.logged_bad_mask) {
         t.logged_bad_mask = true;
         LOG_E("spu", "SPU %s: event mask 0x%x includes unimplemented events (0x%x)", t.name.c_str(), v, v & ~EV_IMPLEMENTED);
       }
-      t.event_mask = v;
+      __atomic_store_n(&t.event_mask, v, __ATOMIC_RELAXED);
       poll_locked(t);
-      if (t.event_stat & t.event_mask) t.event_count = 1;
+      if (__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & v) __atomic_store_n(&t.event_count, 1, __ATOMIC_RELAXED);
       return;
     }
     case SPU_WrEventAck: {
-      std::lock_guard lk(t.m);
-      if ((v & EV_TM) && !(t.event_mask & EV_TM) && !t.dec_frozen) {  // freezes the decrementer
+      const u32 mask = __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED);
+      if ((v & EV_TM) && !(mask & EV_TM) && !t.dec_frozen) {  // freezes the decrementer
         t.dec_value = dec_read(t);
         t.dec_frozen = true;
       }
-      t.event_stat &= ~v;
-      if (t.event_stat & t.event_mask) t.event_count = 1;
+      __atomic_fetch_and(&t.event_stat, ~v, __ATOMIC_RELAXED);
+      if (__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & mask) __atomic_store_n(&t.event_count, 1, __ATOMIC_RELAXED);
       return;
     }
     case SPU_WrDec: {
@@ -1146,7 +1151,7 @@ void write_channel(Thread& t, u32 ch, u32 v) {
   // Tag-mask/update writes are the hot channel writes of the SPU kernels (prebuilt AOT chunks call
   // write_channel for them); handle them before the out-of-line slow path's diagnostic frame and
   // channel switch.
-  if (__builtin_expect(!res::g_writer_diag, 1)) {
+  if (__builtin_expect(!res::g_writer_diag_fast, 1)) {
     if (ch == MFC_WrTagMask) {
       t.tag_mask = v;
       update_tag_stat(t);
@@ -1158,6 +1163,24 @@ void write_channel(Thread& t, u32 ch, u32 v) {
       update_tag_stat(t);
       return;
     }
+    if (!t.traced) {
+      if (ch == SPU_WrEventMask && (!(v & ~EV_IMPLEMENTED) || t.logged_bad_mask)) {
+        __atomic_store_n(&t.event_mask, v, __ATOMIC_RELAXED);
+        poll_locked(t);
+        if (__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & v) __atomic_store_n(&t.event_count, 1, __ATOMIC_RELAXED);
+        return;
+      }
+      if (ch == SPU_WrEventAck) {
+        const u32 mask = __atomic_load_n(&t.event_mask, __ATOMIC_RELAXED);
+        if ((v & EV_TM) && !(mask & EV_TM) && !t.dec_frozen) {  // freezes the decrementer
+          t.dec_value = dec_read(t);
+          t.dec_frozen = true;
+        }
+        __atomic_fetch_and(&t.event_stat, ~v, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&t.event_stat, __ATOMIC_RELAXED) & mask) __atomic_store_n(&t.event_count, 1, __ATOMIC_RELAXED);
+        return;
+      }
+    }
   }
   write_channel_slow(t, ch, v);
 }
@@ -1165,10 +1188,10 @@ void write_channel(Thread& t, u32 ch, u32 v) {
 u32 channel_count(Thread& t, u32 ch) {
   switch (ch) {
     case SPU_RdEventStat: {
-      if (__builtin_expect(res::g_writer_diag, 0)) ++t.op_hist[250];  // diagnostics: event-status count polls (ACVD_SPU_PROF)
+      if (__builtin_expect(res::g_writer_diag_fast, 0)) ++t.op_hist[250];  // diagnostics: event-status count polls (ACVD_SPU_PROF)
       std::lock_guard lk(t.m);
       poll_locked(t);
-      return t.event_count;
+      return __atomic_load_n(&t.event_count, __ATOMIC_RELAXED);
     }
     case SPU_RdSigNotify1:
     case SPU_RdSigNotify2: {

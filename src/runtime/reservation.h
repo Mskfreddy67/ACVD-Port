@@ -10,6 +10,7 @@
 // bounded timeout.)
 #pragma once
 #include <atomic>
+#include <cstdlib>
 #include <immintrin.h>
 
 #include "common/bytes.h"
@@ -86,6 +87,9 @@ u32 host_processors();
 // kind 'S' SPU PUTLLC, 'U' SPU PUTLLUC, 'D' SPU DMA put, 'C' PPU stwcx/stdcx. Bumped seq in the high
 // bits is not needed: a waiter compares the value before and after its wait.
 extern bool g_writer_diag;
+// Same value as g_writer_diag (set once from ACVD_SPU_PROF at startup, never changed), but as an
+// inline variable so hot paths load it RIP-relative instead of through a GOT/refptr indirection.
+inline bool g_writer_diag_fast = std::getenv("ACVD_SPU_PROF") != nullptr;
 extern std::atomic<u32> g_line_writer[kStripes];
 inline void note_writer(u32 ea, char kind, u32 id) {
   if (__builtin_expect(g_writer_diag, 0))
@@ -95,8 +99,10 @@ inline void note_writer(u32 ea, char kind, u32 id) {
 // Diagnostics (--watch-lines): a ring of the atomic operations on watched address ranges, written
 // to the log at shutdown. kind: 'C' PPU conditional store, 'G' GETLLAR, 'P' PUTLLC, 'U' PUTLLUC.
 extern std::atomic<int> g_watch_ranges;
+// Mirror of g_watch_ranges (0 unless watch_add ran at startup) with direct inline-variable access.
+inline std::atomic<int> g_watch_ranges_fast{0};
 bool watched_slow(u32 line);
-inline bool watched(u32 ea) { return g_watch_ranges.load(std::memory_order_relaxed) && watched_slow(ea & ~127u); }
+inline bool watched(u32 ea) { return g_watch_ranges_fast.load(std::memory_order_relaxed) && watched_slow(ea & ~127u); }
 void watch_add(u32 begin, u32 size);
 // Records the doublewords that differ between `before` and `after` (128-byte line images; null
 // images record no change list), with the operation's outcome.

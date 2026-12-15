@@ -213,7 +213,7 @@ void invalidate_code_line(Thread& t, u32 line, u32 a, u32 b);
 // copied: code lines whose bytes change drop their cached lookups (owner thread only). The common
 // case (no cached code lookup in the touched lines) is an inline bitmap test; the byte compare and
 // invalidation are out of line in spu_channels.cpp.
-inline bool code_line_any(const Thread& t, u32 a, u32 b) {
+__attribute__((always_inline)) inline bool code_line_any(const Thread& t, u32 a, u32 b) {
   const u32 wa = a >> 6, wb = b >> 6;
   if (wa == wb) {
     const u64 mask = (~0ull << (a & 63)) & (~0ull >> (63 - (b & 63)));
@@ -225,7 +225,7 @@ inline bool code_line_any(const Thread& t, u32 a, u32 b) {
   return (t.code_lines[wb] & (~0ull >> (63 - (b & 63)))) != 0;
 }
 void note_own_ls_write_slow(Thread& t, u32 lsa, const u8* src, u32 size);
-inline void note_own_ls_write(Thread& t, u32 lsa, const u8* src, u32 size) {
+__attribute__((always_inline)) inline void note_own_ls_write(Thread& t, u32 lsa, const u8* src, u32 size) {
   if (!size) return;
   lsa &= kLsSize - 1;
   const u32 end = lsa + size;
