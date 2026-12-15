@@ -1,3 +1,8 @@
 // ARMORED CORE: VERDICT DAY executable resources
 #include <windows.h>
 
+// Icon 1: the game's own (local/acvd.ico, made from the user's disc by tools/make_icon.ps1; not in
+// git). The file's icon and the game window's (gpu/window.cpp loads icon 1).
+#ifdef ACVD_HAVE_ICON
+1 ICON "../../local/acvd.ico"
+#endif

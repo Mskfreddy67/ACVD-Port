@@ -121,6 +121,11 @@ if(ACVD_GEN_SRC)
   add_library(ac4_spu_gen ALIAS acvd_spu_gen)
 
   add_executable(acvd ${ACVD_RT_SRC} ${AC4_UTF8_RC} src/runtime/game.rc)
+  # The game's icon, when tools/make_icon.ps1 has made it from the disc (local/, not in git).
+  if(EXISTS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+    set_source_files_properties(src/runtime/game.rc PROPERTIES COMPILE_DEFINITIONS ACVD_HAVE_ICON
+                                OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+  endif()
   if(NOT AC4_DEV)  # players' builds open no console window (the run log holds every message)
     set_target_properties(acvd PROPERTIES WIN32_EXECUTABLE ON)
   endif()
