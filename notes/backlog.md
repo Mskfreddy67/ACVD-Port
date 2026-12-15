@@ -28,12 +28,17 @@ The steps follow the roadmap's order, one at a time, each measured with A/B pair
   - fallback: cap FMOD's simultaneous voices in heavy combat. Quiet and distant sounds would drop
     out, and voices would swap in and out.
 
-## 2. AC4 modal windows left in the runtime
+## 2. AC4 modal windows left in the runtime: done (2026-12-15)
 
-The system dialogs that the runtime draws itself (`src/runtime/sysdialog.cpp` over
-`runtime/ui/overlay`) came over from the Armored Core 4 port. Remove the ones Verdict Day does not
-need, and make the rest look like the game's own UI or skip them. To do first: list which windows
-the user still sees, and where (save, messages, OSK, others).
+24b7e1d removed the first-save question and progress window; 718e578 draws the text entry (the
+only runtime window the game reaches) and the unused save windows in the game's CAUTION / CONFIRM
+style. See findings 2026-12-15. Open: the Team Menu's team emblem does not stick offline.
+
+## 2a. Mouse
+
+From OveredV (MIT): a gamma curve and deadzone compensation for the mouse-as-stick; the chase
+reticle aim mode; mouse in the game's menus (needs VD's menu widget layout in guest memory).
+Our `[mouse] mode = camera` does nothing yet.
 
 ## 3. Black AC
 

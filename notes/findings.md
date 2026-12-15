@@ -1283,3 +1283,30 @@ watch on given addresses).
   runs on the submission thread through rec().call + finish(). Until that is checked in a mission,
   the store is off by default (ACVD_SURFACE_STORE=1 turns it on): no transfer reads rendered
   pixels again, as before b7ef1c2.
+
+## 2026-12-15: AC4 system dialogs; mouse control in other ports
+
+- Which runtime windows Verdict Day reaches (all 577 runs in `local/runs`): only cellOskDialog
+  (Pilot Name, AC Name, Team Name) and the runtime's own "Finish Setup? / Saving pilot profile..."
+  around the first GAME20C8 AutoSave2. The game saves with AutoSave2/AutoLoad2 only; the save
+  lists, overwrite/delete questions and save messages (cellSaveDataList*/Fixed*/Delete) are never
+  called. The game draws its own CAUTION / CONFIRM / NOTICE windows (sign-in, autosave notice,
+  "Start the game with these settings?", "Create new paint data?") and its own save icon.
+- 24b7e1d: the first-save question and progress window are gone (they duplicated the game's own).
+  Fresh test profile (saves set aside and restored): Setup, emblem, pilot name, and six silent
+  AutoSave2 saves committed. The run did not reach the GAME20C8 save: the Team Menu's team emblem
+  does not stick offline (the emblem previews stay empty; the 2026-12-09 run also looped there).
+- 718e578: the text entry (needed: the game takes the name from it) and the unused save windows are
+  drawn like the game's windows (band between orange rules, blue heading, OK / Cancel). A typed
+  name reaches the game (cellOskDialog result 0). The two-line key hint was not seen on screen.
+- Mouse, OveredV (ACV, MIT): `port/acv_input.*` and `port/acv_ui_mouse.*`. Two aim modes: Direct
+  stick (velocity → stick with deadzone 0.30 and gamma 0.62) and Chase reticle (the mouse moves a
+  turn target in 1280x720; the stick deflection grows with its offset and drains as the camera
+  turns, tied to the game's lock-sight reticle); zoom-scaled sensitivity, separate Y scale; mouse
+  in menus by reading the game's DRB CMenuDialog widget rects from guest memory (hover, click,
+  wheel, sliders, < > steppers); hardware cursor; F2 capture, Esc / L3+R3 overlay.
+- Mouse, GrayRats (ACV X360, GPL-3.0, ideas only): the SDK's synthetic controller, mouse = right
+  stick, F8 toggles capture, Escape releases first; no in-menu mouse.
+- Ours (`src/runtime/bindings.cpp`): mouse = right stick by speed (linear, 0.2 minimum deflection,
+  full at 1500 counts/s); `[mouse] mode = camera` is stored and shown in PC SETTINGS but nothing
+  reads it; no mouse in the game's menus.
