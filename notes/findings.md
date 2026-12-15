@@ -1310,3 +1310,12 @@ watch on given addresses).
 - Ours (`src/runtime/bindings.cpp`): mouse = right stick by speed (linear, 0.2 minimum deflection,
   full at 1500 counts/s); `[mouse] mode = camera` is stored and shown in PC SETTINGS but nothing
   reads it; no mouse in the game's menus.
+
+## 2026-12-15: mouse curve; the game's icon
+
+- d5f46d9: mouse → right stick as one vector: curve 0.65 on its speed from a 0.2 dead-zone floor,
+  the floor only on an axis carrying ≥ 25% of the movement ([mouse] deadzone, curve). Stronger
+  slow aim (300 counts/s: 0.36 → 0.48), diagonals keep direction, a sideways sweep with small
+  drift no longer tilts the view (vertical 0.23 → 0.05). Not yet felt in play: user to check.
+- eac64e6: tools/make_icon.ps1 makes local/acvd.ico from PS3_GAME/ICON0.PNG; the build embeds it
+  when present. GDI+'s Icon class reads PNG entries below 256 px as noise, hence DIB entries there.

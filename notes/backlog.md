@@ -36,7 +36,7 @@ style. See findings 2026-12-15. Open: the Team Menu's team emblem does not stick
 
 ## 2a. Mouse
 
-From OveredV (MIT): a gamma curve and deadzone compensation for the mouse-as-stick; the chase
+Done: curve and dead-zone floor (d5f46d9). Still from OveredV (MIT): the chase
 reticle aim mode; mouse in the game's menus (needs VD's menu widget layout in guest memory).
 Our `[mouse] mode = camera` does nothing yet.
 
