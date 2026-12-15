@@ -1341,3 +1341,17 @@ watch on given addresses).
   3. No data/shader_manifest.txt: shaders compile while playing.
   4. src/runtime/sdata.cpp holds the EDAT/SDAT keys, against the port's "no keys" rule (README,
      launcher text): the scripts' SDATA needs another way (the player's decryption).
+
+## 2026-12-15: user's play run on test/unconfirmed (run 20261215-091344, 25 min, 6 sorties)
+
+- Combat: 23.9 fps mean over 209 five-second windows, min 5-s 14.9, ~15.7 fps 1% low (mean p99
+  64 ms); 41 frames >= 100 ms, worst 1.64 s. Menus 60 fps. Machine CPU 58-80% in combat with
+  ~20% from other programs.
+- Sound: the game printed "LIBAUDIO DROPOUT" 4116 times, almost all in combat. Host side clean
+  (0 underruns); the game's writer misses blocks in bursts (late/missed up to 120/81 per 5 s) when
+  FMOD's SPURS kernel (spu:CellSpursKernel0) reaches 80-93%: the known FMOD SPU saturation
+  (roadmap T/M), not a new fault. Earlier runs: 0-3608 per run.
+- Crash at 1488 s in the garage (Assemble, 112 s after entering, while AcModelResource threads
+  loaded parts): DrawThread, guest read at 0x8 in f_01172f4c (r3 = 0), backtrace 010c0ae0
+  010c1084 00496e40 00f69828 00f6b678. Not seen in any earlier run.
+- The watchdog's "5s BLACK SCREEN DUMP" fired 290 times in this run: diagnostic noise to remove.
