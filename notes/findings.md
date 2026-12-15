@@ -1339,8 +1339,9 @@ watch on given addresses).
   2. No data/spu_manifest.txt for Verdict Day: a fresh setup runs all SPU code in the interpreter.
      acvd-recomp/gen_spu_manifest.py exists, untested (no working python here).
   3. No data/shader_manifest.txt: shaders compile while playing.
-  4. src/runtime/sdata.cpp holds the EDAT/SDAT keys, against the port's "no keys" rule (README,
-     launcher text): the scripts' SDATA needs another way (the player's decryption).
+  4. DONE (2026-12-15): the SDATA keys are no longer in src/runtime/sdata.cpp; the player puts
+     them into keys.txt (<data>\config\ or next to acvd.exe, README). They are still in the git
+     history (07f26fc / 24ef1ad, pushed to origin).
 
 ## 2026-12-15: user's play run on test/unconfirmed (run 20261215-091344, 25 min, 6 sorties)
 
