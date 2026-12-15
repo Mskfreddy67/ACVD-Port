@@ -88,7 +88,8 @@ struct Chunk {
 // Discovers the chunk at `entry` in the local-store image `ls` (big-endian words).
 // split_points != nullptr (SPU_SPLIT_FWD): forward direct branches end the chunk (exit) and their
 // targets are appended to split_points instead of being merged in; loops (backward branches) stay.
-Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns = 8192, std::vector<u32>* split_points = nullptr);
+Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns = 8192, std::vector<u32>* split_points = nullptr,
+                     const std::vector<u32>* force_split = nullptr);
 // Discovers `entry` and every chunk reachable from it through calls and return points.
 std::vector<Chunk> discover_closure(const u8* ls, u32 entry, u32 max_chunks = 4096);
 

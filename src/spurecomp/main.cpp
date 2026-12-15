@@ -506,6 +506,14 @@ int main(int argc, char** argv) {
   // SPU_SPLIT_FWD=1: split chunks at forward direct branches (see discover_chunk); the branch targets
   // become chunk entries too (worklist per record).
   const bool split_fwd = std::getenv("SPU_SPLIT_FWD") != nullptr && std::strcmp(std::getenv("SPU_SPLIT_FWD"), "0") != 0;
+  std::vector<u32> forced;
+  if (const char* e = std::getenv("SPU_SPLIT_FORCE"))
+    for (const char* p = e; *p;) {
+      char* end = nullptr;
+      const unsigned long v = std::strtoul(p, &end, 16);
+      if (end != p) forced.push_back(u32(v) & (kLsSize - 4));
+      p = *end ? end + 1 : end;
+    }
   std::vector<u32> all_splits;
   for (const auto& f : files) {
     Image img;
@@ -516,11 +524,19 @@ int main(int argc, char** argv) {
     ++records;
     std::vector<u32> work(img.entries.begin(), img.entries.end());
     std::unordered_set<u32> queued(work.begin(), work.end());
+    // Forced split PCs only apply to the kernel-0 HighGraphics ring consumer image (guarded by code).
+    const std::vector<u32>* fsplit = nullptr;
+    if (!forced.empty() && ls_word(img.ls.get(), 0x5420) == 0x40820038u &&
+        ls_word(img.ls.get(), 0x56e8) == 0x143fc285u) {
+      fsplit = &forced;
+      for (u32 f : forced)
+        if (queued.insert(f).second) work.push_back(f);
+    }
     while (!work.empty()) {
       const u32 entry = work.back();
       work.pop_back();
       std::vector<u32> splits;
-      Chunk c = discover_chunk(img.ls.get(), entry, 8192, split_fwd ? &splits : nullptr);
+      Chunk c = discover_chunk(img.ls.get(), entry, 8192, split_fwd ? &splits : nullptr, fsplit);
       if (split_fwd)
         for (u32 s : splits)
           if (queued.insert(s).second) work.push_back(s), all_splits.push_back(s);

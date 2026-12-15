@@ -563,7 +563,9 @@ void apply_ls(u8* ls, const LoopPlan& p) {
     }
     case 14: {
       const v128 d0 = get128(ls, p.dirty_base);
-      const u8 flag = ls[(p.get_lsa + 13u) & (kLsSize - 1u)];
+      // VD handler 14 (0x5be4..0x6100): rotate by 13 bytes, CEQBI 11, XSBH/BRHNZ tests the
+      // fetched qword's byte 0 == 11, then ORs dirty 17 instead of 16.
+      const u8 flag = ls[p.get_lsa & (kLsSize - 1u)];
       put128(ls, p.dirty_base, v_or(d0, flag == 11u ? 17u : 16u));
       break;
     }
@@ -778,6 +780,8 @@ void loop_check_compare(Thread& t, LoopCheck& k) {
   u32 bad = ~0u;
   for (u32 a = 0; a < kLsSize; a += 16u) {
     if (a + 16u > lo && a < hi) continue;  // lifted post's stack frame
+    // The producer can advance the line copy between simulation and lifted GETLLAR.
+    if (a >= kLineLs && a < kLineLs + 128u) continue;
     if (std::memcmp(k.ls + a, t.ls + a, 16u) != 0) {
       bad = a;
       break;
