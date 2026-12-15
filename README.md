@@ -1,22 +1,31 @@
 # ARMORED CORE: VERDICT DAY: unofficial native PC port
 
-> **First release: Friday, 18 December 2026.** Until then this repository is for developers and
-> testers.
+> [!IMPORTANT]
+> - **Unofficial fan project.** Not affiliated with, endorsed or sponsored by FromSoftware,
+>   Bandai Namco Entertainment, Sony Interactive Entertainment or any other rights holder.
+>   ARMORED CORE is a trademark of its owners.
+> - **You need your own copy of the game.** This repository contains no game data, no game code
+>   and no keys. Everything taken from the game is generated on your PC from your own dump.
+> - **Work in progress.** Expect bugs, low frame rates in heavy fights and crashes in long
+>   sessions (see Known problems).
+> - **No online play.** Network and PSN functions are offline stubs.
+> - Do not ask for game files, keys or pre-built game code: they will not be provided.
 
-![The Workshop in the port (1920x1200)](docs/workshop.webp)
+## What you get
 
-A native 64-bit Windows version of **ARMORED CORE: VERDICT DAY** (PS3). It is made by static
-recompilation: the game's PowerPC (PPU) and SPU code is translated ahead of time into C++ and
-compiled on your PC, from your own copy of the game. Nothing is emulated at run time except the
-SPU code that has not been translated yet.
+- A native 64-bit Windows version of **ARMORED CORE: VERDICT DAY** (PS3), made by static
+  recompilation: the game's PowerPC (PPU) and SPU code is translated ahead of time into C++ and
+  compiled on your PC. Nothing is emulated at run time except SPU code not translated yet.
+- The whole game offline: Setup, World Menu, Workshop, Sortie, missions and the AC test.
+- The game's own sound (FMOD), saves, the on-screen keyboard.
+- Keyboard, mouse and gamepad with Verdict Day's control layout; the mouse turns and looks, the
+  mouse buttons fire the arm units.
+- Window or borderless fullscreen (F11 / Alt+Enter), any resolution.
 
 | Region | Disc | State |
 | --- | --- | --- |
 | USA | `BLUS31194` | the version this port is developed with |
 | Europe | `BLES01898` | not tested |
-
-This repository contains **no game data, no game code and no keys**. Everything taken from the
-game is generated locally from your own dump and is never part of the repository.
 
 ## Status (December 2026)
 
@@ -121,10 +130,14 @@ OveredV, the ARMORED CORE V native port by shameless-vibecoder and contributors
 ([shameless-vibecoder/OveredV](https://github.com/shameless-vibecoder/OveredV), MIT); the details
 are in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-## License and legal
+## License
 
 The source code is under the MIT license ([`LICENSE`](LICENSE)); third-party components are listed
 in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-Not affiliated with, endorsed or sponsored by FromSoftware, Bandai Namco Entertainment, Sony
-Interactive Entertainment or any other rights holder. ARMORED CORE is a trademark of its owners.
+## Release
+
+**The first release comes out on Friday, 18 December 2026.** Until then this repository is for
+developers and testers.
+
+![The Workshop in the port (1920x1200)](docs/workshop.webp)
