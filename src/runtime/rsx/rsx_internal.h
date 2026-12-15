@@ -13,6 +13,7 @@ inline void bump(std::atomic<u64>& a) { a.store(a.load(std::memory_order_relaxed
 struct State {
   u32 regs[0x10000 / 4] = {};
   std::atomic<u64> commands{0}, flips{0}, draws{0}, transfers{0};  // written by the FIFO thread only (bump)
+  u64 method_words = 0;  // register words executed (FIFO thread only; read by the frame report)
 };
 extern State g;
 
@@ -54,6 +55,9 @@ void renderer_method(u32 reg_index, u32 arg, u32 count, u32 index);  // state/dr
 // A burst of SET_TRANSFORM_CONSTANT words (big-endian, as in the command buffer) starting at word
 // `first` of the method range: the same effect as renderer_method per word, in one call.
 void renderer_transform_constants(const u8* words, u32 first, u32 count);
+// A burst of SET_TRANSFORM_PROGRAM words (big-endian, as in the command buffer) starting at word
+// `first` of the method range: the same effect as renderer_method per word, in one call.
+void renderer_transform_program(const u8* words, u32 first, u32 count);
 void renderer_memory_written(u32 ea, u32 size);  // CPU-side transfer wrote guest memory
 bool rtlog_on();  // a frame report is running (rtlog_request)
 void rtlog_heads_dump();  // frame report: the jump sites taken, as they read now

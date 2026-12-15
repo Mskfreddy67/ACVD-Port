@@ -543,12 +543,11 @@ void fifo_thread() {
         const u8* args = count && (args_io >> 20) == ((args_io + 4 * count - 1) >> 20) && io_to_ea(args_io, &args_ea)
                              ? ppu::mem() + args_ea
                              : nullptr;
-        if (args && inc && method >= m::SET_TRANSFORM_CONSTANT && method + 4 * count <= m::SET_TRANSFORM_CONSTANT + 0x80 &&
-            !trace_methods) {
-          renderer_transform_constants(args, (method - m::SET_TRANSFORM_CONSTANT) >> 2, count);
-          for (u32 i = 0; i < count; ++i) g.regs[(method >> 2) + i] = __builtin_bswap32(reinterpret_cast<const u32*>(args)[i]);
-        } else {
-          for (u32 i = 0; i < count; ++i) {
+        // Method words: a packet may cover any method range (and span the transform program or
+        // transform constant windows, which are written in bulk, 4 words at a time), so each
+        // window's overlap with the packet is taken out as a slice and the rest goes word by word.
+        auto normal_words = [&](u32 a, u32 b) {
+          for (u32 i = a; i < b; ++i) {
             u32 mi = noinc ? method : method + 4 * i;
             u32 arg = args ? __builtin_bswap32(reinterpret_cast<const u32*>(args)[i]) : fifo_read(args_io + 4 * i);
             if (!g_method_special[mi >> 2] && !trace_methods) {  // plain state: the register write only
@@ -558,8 +557,26 @@ void fifo_thread() {
             }
             execute_method(mi >> 2, arg, count, i);
           }
+        };
+        if (args && inc && !trace_methods) {
+          const u32 m_end = method + 4 * count;
+          u32 cur = 0;
+          for (u32 k = 0; k < 2; ++k) {
+            u32 lo = k ? m::SET_TRANSFORM_CONSTANT : m::SET_TRANSFORM_PROGRAM, hi = lo + 0x80;
+            if (m_end <= lo || method >= hi) continue;
+            u32 a = method >= lo ? 0 : (lo - method) >> 2;
+            u32 b = m_end <= hi ? count : (hi - method) >> 2;
+            if (a > cur) normal_words(cur, a);
+            if (k == 0) renderer_transform_program(args + 4 * a, (method + 4 * a - lo) >> 2, b - a);
+            else renderer_transform_constants(args + 4 * a, (method + 4 * a - lo) >> 2, b - a);
+            cur = b;
+          }
+          if (cur < count) normal_words(cur, count);
+        } else {
+          normal_words(0, count);
         }
         bump(g.commands);
+        g.method_words += count;
       }
     }
     stage(5);
