@@ -8,10 +8,15 @@
 #pragma once
 #include <immintrin.h>
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 
 #include "runtime/spu/spu.h"
+
+namespace rt::res {
+extern bool g_writer_diag;
+}
 
 namespace spu::ops {
 
@@ -99,29 +104,49 @@ inline v128 load_ls(rt::spu::Thread& t, u32 addr) {
   r.vi = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t.ls + (addr & 0x3fff0))), rev_mask());
   return r;
 }
+extern u32 g_lswatch_lo, g_lswatch_hi;  // W1 diag (round 13): ACVD_LS_WATCH=lo:hi (hex), defined in runtime/spu/spu_interp.cpp
+void lswatch_hit(rt::spu::Thread& t, u32 addr, const v128& v);
+// Recompiled code defines SPU_NO_LSWATCH (round 27): ACVD_LS_WATCH then covers the interpreter only. A
+// call that takes the address of a cached register (lswatch_hit's reference) let g[] escape, so the
+// compiler kept every chunk's 128 registers in a 2 KiB stack array instead of host registers.
 inline void store_ls(rt::spu::Thread& t, u32 addr, const v128& v) {
   addr &= 0x3fff0;
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(t.ls + addr), _mm_shuffle_epi8(v.vi, rev_mask()));
-  if ((t.code_lines[addr >> 13] >> ((addr >> 7) & 63)) & 1) {  // code was overwritten
-    t.line_seq[addr >> 7] = ++t.write_seq;
-    ++t.code_gen;
+#ifndef SPU_NO_LSWATCH
+  if (__builtin_expect(g_lswatch_hi != 0, 0) && addr + 16 > g_lswatch_lo && addr < g_lswatch_hi) {
+    const v128 copy = v;
+    lswatch_hit(t, addr, copy);
   }
+#endif
+  const __m128i bytes = _mm_shuffle_epi8(v.vi, rev_mask());
+  if (__builtin_expect(t.code_map[addr >> 7], 0)) {  // a line with cached code lookups
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t.ls + addr)), bytes)) != 0xffff)
+      rt::spu::invalidate_code_line(t, addr >> 7, addr, addr + 16);  // the store changes it
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(t.ls + addr), bytes);
 }
 
 // shufb: per BE result byte, control c selects a byte of a||b (c & 0x1F) or a constant
 // (10xxxxxx -> 0x00, 110xxxxx -> 0xFF, 111xxxxx -> 0x80).
+// Round 28: 9 ops instead of 16. c ^ 0x0F is the host byte index and keeps bit 7, so pshufb already
+// gives 0 for every constant byte; bit 4 (a or b) is moved to bit 7 for blendv by a 16-bit shift
+// (bits shifted in from the neighbour byte land in bits 0-2); the constants come from a nibble table.
 inline v128 shufb(const v128& a, const v128& b, const v128& c) {
   const __m128i cc = c.vi;
-  const __m128i idx = _mm_and_si128(_mm_xor_si128(cc, _mm_set1_epi8(0x0F)), _mm_set1_epi8(0x0F));
-  const __m128i va = _mm_shuffle_epi8(a.vi, idx), vb = _mm_shuffle_epi8(b.vi, idx);
-  const __m128i from_b = _mm_cmpeq_epi8(_mm_and_si128(cc, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x10));
-  __m128i r = _mm_blendv_epi8(va, vb, from_b);
-  const __m128i c0 = _mm_cmpeq_epi8(_mm_and_si128(cc, _mm_set1_epi8(char(0xC0))), _mm_set1_epi8(char(0xC0)));
-  const __m128i e0 = _mm_cmpeq_epi8(_mm_and_si128(cc, _mm_set1_epi8(char(0xE0))), _mm_set1_epi8(char(0xE0)));
-  const __m128i special = _mm_or_si128(_mm_andnot_si128(e0, c0), _mm_and_si128(e0, _mm_set1_epi8(char(0x80))));
-  r = _mm_blendv_epi8(r, special, _mm_cmplt_epi8(cc, _mm_setzero_si128()));
+  const __m128i idx = _mm_xor_si128(cc, _mm_set1_epi8(0x0F));
+  const __m128i lut = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, char(0xFF), char(0xFF), char(0x80), char(0x80));
+  const __m128i special = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(cc, 4), _mm_set1_epi8(0x0F)));
   v128 out;
-  out.vi = r;
+#ifdef __AVX512VBMI__
+  // AVX-512 VBMI: one vpermi2b selects from a||b (bit 4 of idx picks b; low nibble reversed for host
+  // byte order), masked to zero where the control byte has bit 7 set (constant result).
+  const __mmask16 keep = (__mmask16)~_mm_movepi8_mask(cc);
+  const __m128i r = _mm_maskz_permutex2var_epi8(keep, a.vi, idx, b.vi);
+  out.vi = _mm_or_si128(r, special);
+#else
+  const __m128i va = _mm_shuffle_epi8(a.vi, idx), vb = _mm_shuffle_epi8(b.vi, idx);
+  const __m128i r = _mm_blendv_epi8(va, vb, _mm_slli_epi16(cc, 3));
+  out.vi = _mm_or_si128(r, special);
+#endif
   return out;
 }
 
@@ -153,10 +178,149 @@ inline v128 map32(const v128& a, F f) {
   return r;
 }
 
-// SPU single precision has no Inf or NaN: exponent 255 is an ordinary (huge) number, and a result
-// past the largest magnitude saturates to it. The host SSE result is right unless an input or the
-// result has exponent 255; those lanes are computed again in double. Code uses this: a culling job
-// computes c - a*b with a = 0 and b = 0xffffffff, which SPU makes c and SSE makes NaN.
+// SPU single precision has no Inf/NaN: exponent 255 is an ordinary (extended-range) number and
+// results saturate. On x86 the inputs go through xf() (exponent-255 lanes become +-FLT_MAX, sign
+// kept), so x86 never sees Inf/NaN operands; add/mul/fma overflow already saturates to +-FLT_MAX
+// under the RZ rounding mode the SPU threads run with, and the 1/0 of frest/frsqest is clamped by
+// xf() on the result. Without this, Inf*0 / Inf-Inf made NaN that failed every compare (round 18).
+inline __m128 xf(__m128 v) {
+  const __m128 sign = _mm_set1_ps(-0.0f);
+  // minps returns its second operand when the first is NaN: NaN and Inf magnitudes become FLT_MAX.
+  const __m128 mag = _mm_min_ps(_mm_andnot_ps(sign, v), _mm_castsi128_ps(_mm_set1_epi32(0x7f7fffff)));
+  return _mm_or_ps(mag, _mm_and_ps(sign, v));
+}
+// Any lane with exponent 255 (Inf/NaN).
+inline bool nonfinite(__m128 v) {
+  const __m128i e = _mm_set1_epi32(0x7f800000);
+  return !_mm_testz_si128(_mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), e), e), _mm_set1_epi32(-1));
+}
+// Exact powers of two for the convert instructions' scale (was std::ldexp: a library call per
+// instruction, 5-7 % of the SPURS kernels in round 25). e < -126 gives 0 (a denormal scale is
+// read as 0 under DAZ anyway); the callers' ranges never overflow (float e <= 100, double -82..173).
+constexpr float pow2f(int e) { return e < -126 ? 0.0f : std::bit_cast<float>(u32(e + 127) << 23); }
+constexpr double pow2d(int e) { return std::bit_cast<double>(u64(e + 1023) << 52); }
+// Compare keys (exact for every SPU bit pattern): denormals count as 0, +0 == -0, sign-magnitude
+// ordering mapped to two's complement.
+inline __m128i fmag(__m128 v) {
+  const __m128i m = _mm_and_si128(_mm_castps_si128(v), _mm_set1_epi32(0x7fffffff));
+  return _mm_and_si128(m, _mm_cmpgt_epi32(m, _mm_set1_epi32(0x007fffff)));
+}
+inline __m128i fkey(__m128 v) {
+  const __m128i m = fmag(v), s = _mm_srai_epi32(_mm_castps_si128(v), 31);
+  return _mm_sub_epi32(_mm_xor_si128(m, s), s);
+}
+
+// ---- round 28: vector forms of ops that were per-element loops (clang left several of them scalar:
+// vpextrd/rorx/vpinsrd per element). Each is exact for every input; build/w1-harness/r28/optest compares
+// them with the round-27 forms. Counts: element shifts give 0 (logical) or sign fill (arithmetic) for
+// counts past the element width, which is what x86 psll/psrl/psra (and the AVX2 per-element forms)
+// do for any count >= the width, so the SPU count masks map directly.
+inline __m128i cnt(u32 n) { return _mm_cvtsi32_si128(int(n)); }
+inline __m128i shl32(__m128i a, u32 n) { return _mm_sll_epi32(a, cnt(n & 0x3f)); }
+inline __m128i rot32(__m128i a, u32 n) {
+  n &= 31;  // n = 0: the right shift by 32 gives 0
+  return _mm_or_si128(_mm_sll_epi32(a, cnt(n)), _mm_srl_epi32(a, cnt(32 - n)));
+}
+inline __m128i rotm32(__m128i a, u32 n) { return _mm_srl_epi32(a, cnt((0u - n) & 0x3f)); }
+inline __m128i rotma32(__m128i a, u32 n) { return _mm_sra_epi32(a, cnt((0u - n) & 0x3f)); }
+inline __m128i shl16(__m128i a, u32 n) { return _mm_sll_epi16(a, cnt(n & 0x1f)); }
+inline __m128i rot16(__m128i a, u32 n) {
+  n &= 15;
+  return _mm_or_si128(_mm_sll_epi16(a, cnt(n)), _mm_srl_epi16(a, cnt(16 - n)));
+}
+inline __m128i rotm16(__m128i a, u32 n) { return _mm_srl_epi16(a, cnt((0u - n) & 0x1f)); }
+inline __m128i rotma16(__m128i a, u32 n) { return _mm_sra_epi16(a, cnt((0u - n) & 0x1f)); }
+// Per-element counts (register forms).
+inline __m128i shlv32(__m128i a, __m128i b) { return _mm_sllv_epi32(a, _mm_and_si128(b, _mm_set1_epi32(0x3f))); }
+inline __m128i rotv32(__m128i a, __m128i b) {
+  const __m128i n = _mm_and_si128(b, _mm_set1_epi32(31));
+  return _mm_or_si128(_mm_sllv_epi32(a, n), _mm_srlv_epi32(a, _mm_sub_epi32(_mm_set1_epi32(32), n)));
+}
+inline __m128i rotmv32(__m128i a, __m128i b) {
+  return _mm_srlv_epi32(a, _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), b), _mm_set1_epi32(0x3f)));
+}
+inline __m128i rotmav32(__m128i a, __m128i b) {
+  return _mm_srav_epi32(a, _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), b), _mm_set1_epi32(0x3f)));
+}
+// 16-bit per-element counts: AVX2 has no per-halfword shifts, so each half of a word is shifted as a
+// 32-bit lane (counts up to 31 move every bit past bit 15 / out of the lane) and masked.
+inline __m128i lo16(__m128i v) { return _mm_and_si128(v, _mm_set1_epi32(0xffff)); }
+inline __m128i hi16(__m128i v) { return _mm_srli_epi32(v, 16); }
+inline __m128i join16(__m128i lo, __m128i hi) { return _mm_or_si128(lo16(lo), _mm_slli_epi32(hi, 16)); }
+inline __m128i shlv16(__m128i a, __m128i b) {
+  const __m128i m = _mm_set1_epi32(0x1f);
+  return join16(_mm_sllv_epi32(lo16(a), _mm_and_si128(b, m)), _mm_sllv_epi32(hi16(a), _mm_and_si128(hi16(b), m)));
+}
+inline __m128i rotv16(__m128i a, __m128i b) {
+  const __m128i m = _mm_set1_epi32(0xf), w = _mm_set1_epi32(16);
+  const __m128i nl = _mm_and_si128(b, m), nh = _mm_and_si128(hi16(b), m);
+  const __m128i al = lo16(a), ah = hi16(a);
+  const __m128i rl = _mm_or_si128(_mm_sllv_epi32(al, nl), _mm_srlv_epi32(al, _mm_sub_epi32(w, nl)));
+  const __m128i rh = _mm_or_si128(_mm_sllv_epi32(ah, nh), _mm_srlv_epi32(ah, _mm_sub_epi32(w, nh)));
+  return join16(rl, rh);
+}
+inline __m128i rotmv16(__m128i a, __m128i b) {
+  const __m128i m = _mm_set1_epi32(0x1f), z = _mm_setzero_si128();
+  const __m128i nl = _mm_and_si128(_mm_sub_epi32(z, b), m), nh = _mm_and_si128(_mm_sub_epi32(z, hi16(b)), m);
+  return join16(_mm_srlv_epi32(lo16(a), nl), _mm_srlv_epi32(hi16(a), nh));
+}
+inline __m128i rotmav16(__m128i a, __m128i b) {
+  const __m128i m = _mm_set1_epi32(0x1f), z = _mm_setzero_si128();
+  const __m128i nl = _mm_and_si128(_mm_sub_epi32(z, b), m), nh = _mm_and_si128(_mm_sub_epi32(z, hi16(b)), m);
+  // sign-extended halves as 32-bit lanes; arithmetic shifts by up to 31 fill with the sign
+  const __m128i al = _mm_srai_epi32(_mm_slli_epi32(a, 16), 16), ah = _mm_srai_epi32(a, 16);
+  return join16(_mm_srav_epi32(al, nl), _mm_srav_epi32(ah, nh));
+}
+// Carry out of a + b + cin (cin per lane 0/1, already added into sum): bit 31 of (a&b) | ((a|b) & ~sum).
+inline __m128i carry32(__m128i a, __m128i b, __m128i sum) {
+  return _mm_srli_epi32(_mm_or_si128(_mm_and_si128(a, b), _mm_andnot_si128(sum, _mm_or_si128(a, b))), 31);
+}
+inline __m128i ones32() { return _mm_set1_epi32(-1); }
+// Form select masks: host element j takes bit j of the mask (BE element 0 = the mask's MSB).
+inline __m128i fsmb(u32 m) {
+  const __m128i v = _mm_shuffle_epi8(_mm_cvtsi32_si128(int(m)), _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1));
+  const __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, char(128), 1, 2, 4, 8, 16, 32, 64, char(128));
+  return _mm_cmpeq_epi8(_mm_and_si128(v, bits), bits);
+}
+inline __m128i fsmh(u32 m) {
+  const __m128i bits = _mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128);
+  return _mm_cmpeq_epi16(_mm_and_si128(_mm_set1_epi16(int16_t(m)), bits), bits);
+}
+inline __m128i fsm(u32 m) {
+  const __m128i bits = _mm_setr_epi32(1, 2, 4, 8);
+  return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(int(m)), bits), bits);
+}
+inline __m128i cntb(__m128i a) {
+  const __m128i lut = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4), lo = _mm_set1_epi8(0x0f);
+  return _mm_add_epi8(_mm_shuffle_epi8(lut, _mm_and_si128(a, lo)), _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(a, 4), lo)));
+}
+inline __m128i sum4b(__m128i a) { return _mm_madd_epi16(_mm_maddubs_epi16(a, _mm_set1_epi8(1)), _mm_set1_epi16(1)); }
+// u32 -> float with one rounding (MXCSR mode), as float(u32) does via a 64-bit cvtsi2ss: both 16-bit
+// halves convert exactly, hi * 65536 is exact, the add rounds the exact sum once.
+inline __m128 u32_to_ps(__m128i a) {
+  const __m128 hi = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srli_epi32(a, 16)), _mm_set1_ps(65536.0f));
+  return _mm_add_ps(hi, _mm_cvtepi32_ps(_mm_and_si128(a, _mm_set1_epi32(0xffff))));
+}
+// cflts/cfltu: x = double(f) * 2^s (exact), saturated to s32/u32, NaN by sign, truncated.
+inline __m128i cflts(__m128 f, double sc) {
+  const __m256d x = _mm256_mul_pd(_mm256_cvtps_pd(f), _mm256_set1_pd(sc));
+  const __m128i r = _mm256_cvttpd_epi32(x);  // INT32_MIN for NaN and out-of-range
+  // INT32_MIN with the sign bit of x clear (x >= 2^31 or +NaN) -> INT32_MAX; the sign of x is that of f
+  const __m128i fix = _mm_andnot_si128(_mm_srai_epi32(_mm_castps_si128(f), 31), _mm_cmpeq_epi32(r, _mm_set1_epi32(INT32_MIN)));
+  return _mm_xor_si128(r, fix);
+}
+inline __m128i cfltu(__m128 f, double sc) {
+  const __m256d x = _mm256_mul_pd(_mm256_cvtps_pd(f), _mm256_set1_pd(sc));
+  // x is NaN exactly when f is (the scale is a finite power of two); +NaN -> UINT32_MAX
+  const __m128i posnan = _mm_andnot_si128(_mm_srai_epi32(_mm_castps_si128(f), 31), _mm_castps_si128(_mm_cmpunord_ps(f, f)));
+  // maxpd returns its second operand (0) for NaN; then [0, 2^32-1], floor (= truncation for x >= 0)
+  const __m256d c = _mm256_floor_pd(_mm256_min_pd(_mm256_max_pd(x, _mm256_setzero_pd()), _mm256_set1_pd(4294967295.0)));
+  const __m128i r = _mm_add_epi32(_mm256_cvttpd_epi32(_mm256_sub_pd(c, _mm256_set1_pd(2147483648.0))), _mm_set1_epi32(INT32_MIN));
+  return _mm_or_si128(r, posnan);
+}
+
+
+// Extended-range (SPU xfloat) helpers used by the native Edge geometry path and its selftest.
 inline double xf_dec(u32 b) {
   const u32 e = (b >> 23) & 0xff;
   if (e == 0) return 0.0;
@@ -194,8 +358,6 @@ inline __m128 xf_fix(int op, __m128 a, __m128 b, __m128 c, __m128 r) {
   if (__builtin_expect(_mm_movemask_epi8(m) == 0, 1)) return r;
   return xf_slow(op, a, b, c, r);
 }
-// Comparisons on the same numbers: magnitude with denormals read as zero, and an ordered key that
-// compares as a signed integer (exponent 255 is a number, not NaN).
 inline __m128i xf_mag(__m128 x) {
   const __m128i b = _mm_castps_si128(x);
   const __m128i z = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7f800000)), _mm_setzero_si128());
@@ -208,37 +370,58 @@ inline __m128i xf_key(__m128 x) {
 
 }  // namespace spu::ops
 
+inline constexpr unsigned __int128 spu_xclean_ = 0;  // see SPU_XF
+
 // ---- per-instruction semantics ----
 #define SPU_PREF(r) (::spu::ops::pref(g[r]))
 #define SPU_SET(r, expr) (g[r] = (expr))
 
 #define SPU_OP_SELB g[rrr_t].vi = _mm_or_si128(_mm_andnot_si128(g[rrr_c].vi, g[ra].vi), _mm_and_si128(g[rrr_c].vi, g[rb].vi))
 #define SPU_OP_SHUFB g[rrr_t] = ::spu::ops::shufb(g[ra], g[rb], g[rrr_c])
-#define SPU_OP_MPYA                                                                                           \
-  {                                                                                                           \
-    ppu::v128 r_;                                                                                             \
-    for (int k = 0; k < 4; ++k)                                                                               \
-      r_.s32x[k] = s32(int16_t(g[ra].u32x[k])) * s32(int16_t(g[rb].u32x[k])) + g[rrr_c].s32x[k];              \
-    g[rrr_t] = r_;                                                                                            \
+// mpy family (round 28): pmaddwd with one operand's other halfword zeroed is the signed 16x16 product.
+#define SPU_OP_MPYA \
+  g[rrr_t].vi = _mm_add_epi32(_mm_madd_epi16(::spu::ops::lo16(g[ra].vi), g[rb].vi), g[rrr_c].vi)
+// Round 28: recompiled code may declare a local `spu_xclean_` (bit r set = register r holds the result
+// of a float op of this chunk on every path, so it is finite and not denormal and xf() is the
+// identity on it: spurecomp's xclean analysis). Everywhere else the global 0 applies.
+#define SPU_XF(r) (((spu_xclean_ >> (r)) & 1) ? g[r].vf : ::spu::ops::xf(g[r].vf))
+// fa/fs/fm/fma/fms/fnms (round 28): the operation runs on the raw operands first. Under RZ (overflow
+// saturates) a lane's result has exponent 255 (Inf/NaN) exactly when one of that lane's operands has,
+// and on operands without exponent 255 xf() changes nothing the operation can see (denormals are read
+// as 0 under DAZ either way). So a result without exponent-255 lanes is the xf() result; otherwise the
+// op is redone on xf() operands. Operands all known clean (spu_xclean_) skip the check.
+#define SPU_FOP2(dst, OP, a, b)                                                                            \
+  {                                                                                                        \
+    __m128 r_;                                                                                             \
+    if (((spu_xclean_ >> (a)) & (spu_xclean_ >> (b)) & 1) != 0) {                                          \
+      r_ = OP(g[a].vf, g[b].vf);                                                                           \
+    } else {                                                                                               \
+      r_ = OP(g[a].vf, g[b].vf);                                                                           \
+      if (__builtin_expect(::spu::ops::nonfinite(r_), 0)) r_ = OP(SPU_XF(a), SPU_XF(b));                   \
+    }                                                                                                      \
+    g[dst].vf = r_;                                                                                        \
   }
-#define SPU_OP_FMA \
-  g[rrr_t].vf = ::spu::ops::xf_fix(3, g[ra].vf, g[rb].vf, g[rrr_c].vf, _mm_fmadd_ps(g[ra].vf, g[rb].vf, g[rrr_c].vf))
-#define SPU_OP_FMS \
-  g[rrr_t].vf = ::spu::ops::xf_fix(4, g[ra].vf, g[rb].vf, g[rrr_c].vf, _mm_fmsub_ps(g[ra].vf, g[rb].vf, g[rrr_c].vf))
-#define SPU_OP_FNMS \
-  g[rrr_t].vf = ::spu::ops::xf_fix(5, g[ra].vf, g[rb].vf, g[rrr_c].vf, _mm_fnmadd_ps(g[ra].vf, g[rb].vf, g[rrr_c].vf))
+#define SPU_FOP3(dst, OP, a, b, c)                                                                         \
+  {                                                                                                        \
+    __m128 r_;                                                                                             \
+    if (((spu_xclean_ >> (a)) & (spu_xclean_ >> (b)) & (spu_xclean_ >> (c)) & 1) != 0) {                   \
+      r_ = OP(g[a].vf, g[b].vf, g[c].vf);                                                                  \
+    } else {                                                                                               \
+      r_ = OP(g[a].vf, g[b].vf, g[c].vf);                                                                  \
+      if (__builtin_expect(::spu::ops::nonfinite(r_), 0)) r_ = OP(SPU_XF(a), SPU_XF(b), SPU_XF(c));        \
+    }                                                                                                      \
+    g[dst].vf = r_;                                                                                        \
+  }
+#define SPU_OP_FMA SPU_FOP3(rrr_t, _mm_fmadd_ps, ra, rb, rrr_c)
+#define SPU_OP_FMS SPU_FOP3(rrr_t, _mm_fmsub_ps, ra, rb, rrr_c)
+#define SPU_OP_FNMS SPU_FOP3(rrr_t, _mm_fnmadd_ps, ra, rb, rrr_c)
 
 #define SPU_OP_ILA g[rt] = ::spu::ops::splat32(i18)
 #define SPU_OP_IL g[rt] = ::spu::ops::splat32(u32(s16))
 #define SPU_OP_ILH g[rt].vi = _mm_set1_epi16(int16_t(i16))
 #define SPU_OP_ILHU g[rt] = ::spu::ops::splat32(i16 << 16)
 #define SPU_OP_IOHL g[rt].vi = _mm_or_si128(g[rt].vi, _mm_set1_epi32(s32(i16)))
-#define SPU_OP_FSMBI                                                                       \
-  {                                                                                        \
-    ppu::v128 r_;                                                                          \
-    for (int i = 0; i < 16; ++i) r_.u8x[15 - i] = (i16 & (0x8000 >> i)) ? 0xFF : 0x00;     \
-    g[rt] = r_;                                                                            \
-  }
+#define SPU_OP_FSMBI g[rt].vi = ::spu::ops::fsmb(i16)
 #define SPU_OP_HBRA
 #define SPU_OP_HBRR
 #define SPU_OP_HBR
@@ -284,99 +467,64 @@ inline __m128i xf_key(__m128 x) {
     for (int k = 0; k < 4; ++k) r_.s32x[k] = (expr); \
     g[rt] = r_;                                  \
   }
-#define SPU_OP_CG SPU_LOOP4(u32((u64(g[ra].u32x[k]) + g[rb].u32x[k]) >> 32))
-#define SPU_OP_BG SPU_LOOP4(g[rb].u32x[k] >= g[ra].u32x[k] ? 1u : 0u)
-#define SPU_OP_ADDX SPU_LOOP4(g[ra].u32x[k] + g[rb].u32x[k] + (g[rt].u32x[k] & 1))
-#define SPU_OP_SFX SPU_LOOP4(g[rb].u32x[k] + ~g[ra].u32x[k] + (g[rt].u32x[k] & 1))
-#define SPU_OP_CGX SPU_LOOP4(u32((u64(g[ra].u32x[k]) + g[rb].u32x[k] + (g[rt].u32x[k] & 1)) >> 32))
-#define SPU_OP_BGX \
-  SPU_LOOP4((s64(u64(g[rb].u32x[k])) - s64(u64(g[ra].u32x[k])) - s64(1 - (g[rt].u32x[k] & 1))) >= 0 ? 1u : 0u)
-#define SPU_OP_MPY SPU_LOOP4S(s32(int16_t(g[ra].u32x[k])) * s32(int16_t(g[rb].u32x[k])))
-#define SPU_OP_MPYU SPU_LOOP4(u32(u16(g[ra].u32x[k])) * u32(u16(g[rb].u32x[k])))
-#define SPU_OP_MPYI SPU_LOOP4S(s32(int16_t(g[ra].u32x[k])) * i10)
-#define SPU_OP_MPYUI SPU_LOOP4(u32(u16(g[ra].u32x[k])) * u32(u16(i10)))
-#define SPU_OP_MPYH SPU_LOOP4((u32(u16(g[ra].u32x[k] >> 16)) * u32(u16(g[rb].u32x[k]))) << 16)
-#define SPU_OP_MPYS SPU_LOOP4S((s32(int16_t(g[ra].u32x[k])) * s32(int16_t(g[rb].u32x[k]))) >> 16)
-#define SPU_OP_MPYHH SPU_LOOP4S(s32(int16_t(g[ra].u32x[k] >> 16)) * s32(int16_t(g[rb].u32x[k] >> 16)))
-#define SPU_OP_MPYHHU SPU_LOOP4(u32(u16(g[ra].u32x[k] >> 16)) * u32(u16(g[rb].u32x[k] >> 16)))
+// Carry/borrow (round 28, vector): borrow-free b - a - (1 - cin) is the carry out of b + ~a + cin.
+#define SPU_OP_CG \
+  g[rt].vi = ::spu::ops::carry32(g[ra].vi, g[rb].vi, _mm_add_epi32(g[ra].vi, g[rb].vi))
+#define SPU_OP_BG \
+  g[rt].vi = _mm_srli_epi32(_mm_cmpeq_epi32(_mm_max_epu32(g[rb].vi, g[ra].vi), g[rb].vi), 31)
+#define SPU_OP_ADDX \
+  g[rt].vi = _mm_add_epi32(_mm_add_epi32(g[ra].vi, g[rb].vi), _mm_and_si128(g[rt].vi, _mm_set1_epi32(1)))
+#define SPU_OP_SFX                                                                                       \
+  g[rt].vi = _mm_add_epi32(_mm_add_epi32(g[rb].vi, _mm_xor_si128(g[ra].vi, ::spu::ops::ones32())),        \
+                           _mm_and_si128(g[rt].vi, _mm_set1_epi32(1)))
+#define SPU_OP_CGX                                                                                       \
+  g[rt].vi = ::spu::ops::carry32(                                                                        \
+      g[ra].vi, g[rb].vi,                                                                                \
+      _mm_add_epi32(_mm_add_epi32(g[ra].vi, g[rb].vi), _mm_and_si128(g[rt].vi, _mm_set1_epi32(1))))
+#define SPU_OP_BGX                                                                                       \
+  {                                                                                                      \
+    const __m128i na_ = _mm_xor_si128(g[ra].vi, ::spu::ops::ones32());                                   \
+    g[rt].vi = ::spu::ops::carry32(                                                                      \
+        g[rb].vi, na_, _mm_add_epi32(_mm_add_epi32(g[rb].vi, na_), _mm_and_si128(g[rt].vi, _mm_set1_epi32(1)))); \
+  }
+#define SPU_OP_MPY g[rt].vi = _mm_madd_epi16(::spu::ops::lo16(g[ra].vi), g[rb].vi)
+#define SPU_OP_MPYU g[rt].vi = _mm_mullo_epi32(::spu::ops::lo16(g[ra].vi), ::spu::ops::lo16(g[rb].vi))
+#define SPU_OP_MPYI g[rt].vi = _mm_madd_epi16(g[ra].vi, _mm_set1_epi32(i10 & 0xffff))
+#define SPU_OP_MPYUI g[rt].vi = _mm_mullo_epi32(::spu::ops::lo16(g[ra].vi), _mm_set1_epi32(i10 & 0xffff))
+#define SPU_OP_MPYH \
+  g[rt].vi = _mm_slli_epi32(_mm_mullo_epi16(::spu::ops::hi16(g[ra].vi), g[rb].vi), 16)
+#define SPU_OP_MPYS g[rt].vi = _mm_srai_epi32(_mm_madd_epi16(::spu::ops::lo16(g[ra].vi), g[rb].vi), 16)
+#define SPU_OP_MPYHH \
+  g[rt].vi = _mm_madd_epi16(_mm_andnot_si128(_mm_set1_epi32(0xffff), g[ra].vi), g[rb].vi)
+#define SPU_OP_MPYHHU g[rt].vi = _mm_mullo_epi32(::spu::ops::hi16(g[ra].vi), ::spu::ops::hi16(g[rb].vi))
 #define SPU_OP_MPYHHA \
-  SPU_LOOP4S(g[rt].s32x[k] + s32(int16_t(g[ra].u32x[k] >> 16)) * s32(int16_t(g[rb].u32x[k] >> 16)))
+  g[rt].vi = _mm_add_epi32(g[rt].vi, _mm_madd_epi16(_mm_andnot_si128(_mm_set1_epi32(0xffff), g[ra].vi), g[rb].vi))
 #define SPU_OP_MPYHHAU \
-  SPU_LOOP4(g[rt].u32x[k] + u32(u16(g[ra].u32x[k] >> 16)) * u32(u16(g[rb].u32x[k] >> 16)))
+  g[rt].vi = _mm_add_epi32(g[rt].vi, _mm_mullo_epi32(::spu::ops::hi16(g[ra].vi), ::spu::ops::hi16(g[rb].vi)))
 #define SPU_OP_CLZ SPU_LOOP4(g[ra].u32x[k] ? u32(__builtin_clz(g[ra].u32x[k])) : 32u)
-#define SPU_OP_CNTB                                                                     \
-  {                                                                                     \
-    ppu::v128 r_;                                                                       \
-    for (int k = 0; k < 16; ++k) r_.u8x[k] = u8(__builtin_popcount(g[ra].u8x[k]));       \
-    g[rt] = r_;                                                                         \
-  }
-#define SPU_OP_FSMB                                                                      \
-  {                                                                                      \
-    u32 m_ = SPU_PREF(ra) & 0xffff;                                                      \
-    ppu::v128 r_;                                                                        \
-    for (int i = 0; i < 16; ++i) r_.u8x[15 - i] = (m_ & (0x8000 >> i)) ? 0xFF : 0;       \
-    g[rt] = r_;                                                                          \
-  }
-#define SPU_OP_FSMH                                                                      \
-  {                                                                                      \
-    u32 m_ = SPU_PREF(ra) & 0xff;                                                        \
-    ppu::v128 r_;                                                                        \
-    for (int i = 0; i < 8; ++i) r_.u16x[7 - i] = (m_ & (0x80 >> i)) ? 0xFFFF : 0;        \
-    g[rt] = r_;                                                                          \
-  }
-#define SPU_OP_FSM                                                                       \
-  {                                                                                      \
-    u32 m_ = SPU_PREF(ra) & 0xf;                                                         \
-    ppu::v128 r_;                                                                        \
-    for (int i = 0; i < 4; ++i) r_.u32x[3 - i] = (m_ & (0x8 >> i)) ? 0xFFFFFFFFu : 0;    \
-    g[rt] = r_;                                                                          \
-  }
+#define SPU_OP_CNTB g[rt].vi = ::spu::ops::cntb(g[ra].vi)
+#define SPU_OP_FSMB g[rt].vi = ::spu::ops::fsmb(SPU_PREF(ra) & 0xffff)
+#define SPU_OP_FSMH g[rt].vi = ::spu::ops::fsmh(SPU_PREF(ra) & 0xff)
+#define SPU_OP_FSM g[rt].vi = ::spu::ops::fsm(SPU_PREF(ra) & 0xf)
 #define SPU_OP_GBB                                                                        \
   {                                                                                       \
     /* LSB of host byte k (BE byte 15-k) -> bit k: BE byte 0 lands in bit 15 */           \
     u32 m_ = u32(_mm_movemask_epi8(_mm_slli_epi16(g[ra].vi, 7))) & 0xffff;                 \
     g[rt] = ::spu::ops::scalar(m_);                                                       \
   }
-#define SPU_OP_GBH                                                                        \
-  {                                                                                       \
-    u32 m_ = 0;                                                                           \
-    for (int i = 0; i < 8; ++i) m_ = (m_ << 1) | (g[ra].u16x[7 - i] & 1);                 \
-    g[rt] = ::spu::ops::scalar(m_);                                                       \
-  }
-#define SPU_OP_GB                                                                         \
-  {                                                                                       \
-    u32 m_ = 0;                                                                           \
-    for (int i = 0; i < 4; ++i) m_ = (m_ << 1) | (g[ra].u32x[3 - i] & 1);                 \
-    g[rt] = ::spu::ops::scalar(m_);                                                       \
-  }
+// gbh/gb: bit j of the result = LSB of host element j (packsswb keeps 0x8000 -> 0x80).
+#define SPU_OP_GBH \
+  g[rt] = ::spu::ops::scalar(u32(_mm_movemask_epi8(_mm_packs_epi16(_mm_slli_epi16(g[ra].vi, 15), _mm_setzero_si128()))))
+#define SPU_OP_GB g[rt] = ::spu::ops::scalar(u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(g[ra].vi, 31)))))
 #define SPU_OP_AVGB g[rt].vi = _mm_avg_epu8(g[ra].vi, g[rb].vi)
 #define SPU_OP_ABSDB g[rt].vi = _mm_sub_epi8(_mm_max_epu8(g[ra].vi, g[rb].vi), _mm_min_epu8(g[ra].vi, g[rb].vi))
-#define SPU_OP_SUMB                                                                        \
-  {                                                                                        \
-    ppu::v128 r_;                                                                          \
-    for (int k = 0; k < 4; ++k) {                                                          \
-      u32 sa_ = 0, sb_ = 0;                                                                \
-      for (int j = 0; j < 4; ++j) {                                                        \
-        sa_ += g[ra].u8x[4 * k + j];                                                       \
-        sb_ += g[rb].u8x[4 * k + j];                                                       \
-      }                                                                                    \
-      r_.u32x[k] = (sb_ << 16) | (sa_ & 0xffff);                                           \
-    }                                                                                      \
-    g[rt] = r_;                                                                            \
-  }
-#define SPU_OP_XSBH                                                                       \
-  {                                                                                       \
-    ppu::v128 r_;                                                                         \
-    for (int k = 0; k < 8; ++k) r_.s16x[k] = int16_t(s8(g[ra].u16x[k] & 0xff));           \
-    g[rt] = r_;                                                                           \
-  }
-#define SPU_OP_XSHW SPU_LOOP4S(s32(int16_t(g[ra].u32x[k] & 0xffff)))
-#define SPU_OP_XSWD                                                                       \
-  {                                                                                       \
-    ppu::v128 r_;                                                                         \
-    for (int k = 0; k < 2; ++k) r_.u64x[k] = u64(s64(s32(u32(g[ra].u64x[k]))));           \
-    g[rt] = r_;                                                                           \
-  }
+#define SPU_OP_SUMB \
+  g[rt].vi = _mm_or_si128(_mm_slli_epi32(::spu::ops::sum4b(g[rb].vi), 16), ::spu::ops::sum4b(g[ra].vi))
+#define SPU_OP_XSBH g[rt].vi = _mm_srai_epi16(_mm_slli_epi16(g[ra].vi, 8), 8)
+#define SPU_OP_XSHW g[rt].vi = _mm_srai_epi32(_mm_slli_epi32(g[ra].vi, 16), 16)
+// xswd: host u64 k = sign-extended host u32 2k (sign word copied into lane 2k+1)
+#define SPU_OP_XSWD \
+  g[rt].vi = _mm_blend_epi32(g[ra].vi, _mm_shuffle_epi32(_mm_srai_epi32(g[ra].vi, 31), 0xa0), 0xa)
 
 #define SPU_OP_AND g[rt].vi = _mm_and_si128(g[ra].vi, g[rb].vi)
 #define SPU_OP_ANDC g[rt].vi = _mm_andnot_si128(g[rb].vi, g[ra].vi)
@@ -399,64 +547,23 @@ inline __m128i xf_key(__m128 x) {
 #define SPU_OP_XORBI g[rt].vi = _mm_xor_si128(g[ra].vi, _mm_set1_epi8(s8(i10)))
 
 // Element shifts/rotates: count from rb elements (register form) or i7 (immediate form).
-#define SPU_SHL32(cnt) SPU_LOOP4(([&] { u32 n_ = (cnt) & 0x3f; return n_ > 31 ? 0u : g[ra].u32x[k] << n_; }()))
-#define SPU_OP_SHL SPU_SHL32(g[rb].u32x[k])
-#define SPU_OP_SHLI SPU_SHL32(u32(i7))
-#define SPU_SHL16(cnt)                                                                  \
-  {                                                                                     \
-    ppu::v128 r_;                                                                       \
-    for (int k = 0; k < 8; ++k) {                                                       \
-      u32 n_ = (cnt) & 0x1f;                                                            \
-      r_.u16x[k] = n_ > 15 ? 0 : u16(g[ra].u16x[k] << n_);                              \
-    }                                                                                   \
-    g[rt] = r_;                                                                         \
-  }
-#define SPU_OP_SHLH SPU_SHL16(u32(g[rb].u16x[k]))
-#define SPU_OP_SHLHI SPU_SHL16(u32(i7))
-#define SPU_ROT32(cnt) \
-  SPU_LOOP4(([&] { u32 n_ = (cnt) & 0x1f, x_ = g[ra].u32x[k]; return n_ ? (x_ << n_) | (x_ >> (32 - n_)) : x_; }()))
-#define SPU_OP_ROT SPU_ROT32(g[rb].u32x[k])
-#define SPU_OP_ROTI SPU_ROT32(u32(i7))
-#define SPU_ROT16(cnt)                                                                  \
-  {                                                                                     \
-    ppu::v128 r_;                                                                       \
-    for (int k = 0; k < 8; ++k) {                                                       \
-      u32 n_ = (cnt) & 0xf, x_ = g[ra].u16x[k];                                         \
-      r_.u16x[k] = u16(n_ ? (x_ << n_) | (x_ >> (16 - n_)) : x_);                       \
-    }                                                                                   \
-    g[rt] = r_;                                                                         \
-  }
-#define SPU_OP_ROTH SPU_ROT16(u32(g[rb].u16x[k]))
-#define SPU_OP_ROTHI SPU_ROT16(u32(i7))
-#define SPU_ROTM32(cnt) SPU_LOOP4(([&] { u32 n_ = (0u - (cnt)) & 0x3f; return n_ > 31 ? 0u : g[ra].u32x[k] >> n_; }()))
-#define SPU_OP_ROTM SPU_ROTM32(g[rb].u32x[k])
-#define SPU_OP_ROTMI SPU_ROTM32(u32(i7))
-#define SPU_ROTM16(cnt)                                                                 \
-  {                                                                                     \
-    ppu::v128 r_;                                                                       \
-    for (int k = 0; k < 8; ++k) {                                                       \
-      u32 n_ = (0u - (cnt)) & 0x1f;                                                     \
-      r_.u16x[k] = n_ > 15 ? 0 : u16(g[ra].u16x[k] >> n_);                              \
-    }                                                                                   \
-    g[rt] = r_;                                                                         \
-  }
-#define SPU_OP_ROTHM SPU_ROTM16(u32(g[rb].u16x[k]))
-#define SPU_OP_ROTHMI SPU_ROTM16(u32(i7))
-#define SPU_ROTMA32(cnt) \
-  SPU_LOOP4S(([&] { u32 n_ = (0u - (cnt)) & 0x3f; return g[ra].s32x[k] >> (n_ < 31 ? n_ : 31); }()))
-#define SPU_OP_ROTMA SPU_ROTMA32(g[rb].u32x[k])
-#define SPU_OP_ROTMAI SPU_ROTMA32(u32(i7))
-#define SPU_ROTMA16(cnt)                                                                \
-  {                                                                                     \
-    ppu::v128 r_;                                                                       \
-    for (int k = 0; k < 8; ++k) {                                                       \
-      u32 n_ = (0u - (cnt)) & 0x1f;                                                     \
-      r_.s16x[k] = int16_t(g[ra].s16x[k] >> (n_ < 15 ? n_ : 15));                       \
-    }                                                                                   \
-    g[rt] = r_;                                                                         \
-  }
-#define SPU_OP_ROTMAH SPU_ROTMA16(u32(g[rb].u16x[k]))
-#define SPU_OP_ROTMAHI SPU_ROTMA16(u32(i7))
+// Round 28: vector forms (were per-element loops; ROTI/ROTMI compiled to vpextrd + rorx + vpinsrd).
+#define SPU_OP_SHL g[rt].vi = ::spu::ops::shlv32(g[ra].vi, g[rb].vi)
+#define SPU_OP_SHLI g[rt].vi = ::spu::ops::shl32(g[ra].vi, u32(i7))
+#define SPU_OP_SHLH g[rt].vi = ::spu::ops::shlv16(g[ra].vi, g[rb].vi)
+#define SPU_OP_SHLHI g[rt].vi = ::spu::ops::shl16(g[ra].vi, u32(i7))
+#define SPU_OP_ROT g[rt].vi = ::spu::ops::rotv32(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTI g[rt].vi = ::spu::ops::rot32(g[ra].vi, u32(i7))
+#define SPU_OP_ROTH g[rt].vi = ::spu::ops::rotv16(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTHI g[rt].vi = ::spu::ops::rot16(g[ra].vi, u32(i7))
+#define SPU_OP_ROTM g[rt].vi = ::spu::ops::rotmv32(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTMI g[rt].vi = ::spu::ops::rotm32(g[ra].vi, u32(i7))
+#define SPU_OP_ROTHM g[rt].vi = ::spu::ops::rotmv16(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTHMI g[rt].vi = ::spu::ops::rotm16(g[ra].vi, u32(i7))
+#define SPU_OP_ROTMA g[rt].vi = ::spu::ops::rotmav32(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTMAI g[rt].vi = ::spu::ops::rotma32(g[ra].vi, u32(i7))
+#define SPU_OP_ROTMAH g[rt].vi = ::spu::ops::rotmav16(g[ra].vi, g[rb].vi)
+#define SPU_OP_ROTMAHI g[rt].vi = ::spu::ops::rotma16(g[ra].vi, u32(i7))
 
 // Quadword shifts/rotates.
 #define SPU_OP_ROTQBY g[rt] = ::spu::ops::rotqby(g[ra], SPU_PREF(rb) & 0xf)
@@ -504,48 +611,27 @@ inline __m128i xf_key(__m128 x) {
 #define SPU_OP_HGTI if (s32(SPU_PREF(ra)) > i10) ::spu::ops::halt(t, "hgti", pc, w)
 #define SPU_OP_HLGTI if (SPU_PREF(ra) > u32(i10)) ::spu::ops::halt(t, "hlgti", pc, w)
 
-// Floating point (single precision runs under RZ + FTZ/DAZ set by the SPU host thread).
-#define SPU_OP_FA g[rt].vf = ::spu::ops::xf_fix(0, g[ra].vf, g[rb].vf, g[rb].vf, _mm_add_ps(g[ra].vf, g[rb].vf))
-#define SPU_OP_FS g[rt].vf = ::spu::ops::xf_fix(1, g[ra].vf, g[rb].vf, g[rb].vf, _mm_sub_ps(g[ra].vf, g[rb].vf))
-#define SPU_OP_FM g[rt].vf = ::spu::ops::xf_fix(2, g[ra].vf, g[rb].vf, g[rb].vf, _mm_mul_ps(g[ra].vf, g[rb].vf))
-#define SPU_OP_FREST g[rt].vf = _mm_div_ps(_mm_set1_ps(1.0f), g[ra].vf)
+// Floating point (single precision runs under RZ + FTZ/DAZ set by the SPU host thread; SPU_XF
+// maps exponent-255 operands to +-FLT_MAX, see xf()).
+#define SPU_OP_FA SPU_FOP2(rt, _mm_add_ps, ra, rb)
+#define SPU_OP_FS SPU_FOP2(rt, _mm_sub_ps, ra, rb)
+#define SPU_OP_FM SPU_FOP2(rt, _mm_mul_ps, ra, rb)
+// SPU frest/frsqest of 0 (or a denormal) give the maximum magnitude, not Inf.
+#define SPU_OP_FREST g[rt].vf = ::spu::ops::xf(_mm_div_ps(_mm_set1_ps(1.0f), SPU_XF(ra)))
 #define SPU_OP_FRSQEST \
-  g[rt].vf = _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), g[ra].vf)))
+  g[rt].vf = ::spu::ops::xf(_mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), SPU_XF(ra)))))
 #define SPU_OP_FI g[rt] = g[rb]  // frest/frsqest already return the refined value
-#define SPU_OP_FCEQ g[rt].vi = _mm_cmpeq_epi32(::spu::ops::xf_key(g[ra].vf), ::spu::ops::xf_key(g[rb].vf))
-#define SPU_OP_FCGT g[rt].vi = _mm_cmpgt_epi32(::spu::ops::xf_key(g[ra].vf), ::spu::ops::xf_key(g[rb].vf))
-#define SPU_OP_FCMEQ g[rt].vi = _mm_cmpeq_epi32(::spu::ops::xf_mag(g[ra].vf), ::spu::ops::xf_mag(g[rb].vf))
-#define SPU_OP_FCMGT g[rt].vi = _mm_cmpgt_epi32(::spu::ops::xf_mag(g[ra].vf), ::spu::ops::xf_mag(g[rb].vf))
-#define SPU_OP_CFLTS                                                                                       \
-  {                                                                                                        \
-    double sc_ = ::spu::ops::pow2(int(173 - ((w >> 14) & 0xff)));                                           \
-    SPU_LOOP4S(([&] {                                                                                       \
-      double x_ = double(g[ra].fx[k]) * sc_;                                                               \
-      return std::isnan(x_) ? INT32_MIN : x_ >= 2147483647.0 ? INT32_MAX : x_ <= -2147483648.0 ? INT32_MIN : s32(x_); \
-    }()))                                                                                                   \
-  }
-#define SPU_OP_CFLTU                                                                                       \
-  {                                                                                                        \
-    double sc_ = ::spu::ops::pow2(int(173 - ((w >> 14) & 0xff)));                                           \
-    SPU_LOOP4(([&] {                                                                                        \
-      double x_ = double(g[ra].fx[k]) * sc_;                                                               \
-      return std::isnan(x_) || x_ <= 0 ? 0u : x_ >= 4294967295.0 ? UINT32_MAX : u32(x_);                   \
-    }()))                                                                                                   \
-  }
-#define SPU_OP_CSFLT                                                                                       \
-  {                                                                                                        \
-    float sc_ = float(::spu::ops::pow2(int((w >> 14) & 0xff) - 155));                                             \
-    ppu::v128 r_;                                                                                          \
-    for (int k = 0; k < 4; ++k) r_.fx[k] = float(g[ra].s32x[k]) * sc_;                                      \
-    g[rt] = r_;                                                                                            \
-  }
-#define SPU_OP_CUFLT                                                                                       \
-  {                                                                                                        \
-    float sc_ = float(::spu::ops::pow2(int((w >> 14) & 0xff) - 155));                                             \
-    ppu::v128 r_;                                                                                          \
-    for (int k = 0; k < 4; ++k) r_.fx[k] = float(g[ra].u32x[k]) * sc_;                                      \
-    g[rt] = r_;                                                                                            \
-  }
+#define SPU_OP_FCEQ g[rt].vi = _mm_cmpeq_epi32(::spu::ops::fkey(g[ra].vf), ::spu::ops::fkey(g[rb].vf))
+#define SPU_OP_FCGT g[rt].vi = _mm_cmpgt_epi32(::spu::ops::fkey(g[ra].vf), ::spu::ops::fkey(g[rb].vf))
+#define SPU_OP_FCMEQ g[rt].vi = _mm_cmpeq_epi32(::spu::ops::fmag(g[ra].vf), ::spu::ops::fmag(g[rb].vf))
+#define SPU_OP_FCMGT g[rt].vi = _mm_cmpgt_epi32(::spu::ops::fmag(g[ra].vf), ::spu::ops::fmag(g[rb].vf))
+// Round 28: vector forms (were per-element loops with scalar double/float converts).
+#define SPU_OP_CFLTS g[rt].vi = ::spu::ops::cflts(g[ra].vf, ::spu::ops::pow2d(int(173 - ((w >> 14) & 0xff))))
+#define SPU_OP_CFLTU g[rt].vi = ::spu::ops::cfltu(g[ra].vf, ::spu::ops::pow2d(int(173 - ((w >> 14) & 0xff))))
+#define SPU_OP_CSFLT \
+  g[rt].vf = _mm_mul_ps(_mm_cvtepi32_ps(g[ra].vi), _mm_set1_ps(::spu::ops::pow2f(int((w >> 14) & 0xff) - 155)))
+#define SPU_OP_CUFLT \
+  g[rt].vf = _mm_mul_ps(::spu::ops::u32_to_ps(g[ra].vi), _mm_set1_ps(::spu::ops::pow2f(int((w >> 14) & 0xff) - 155)))
 #define SPU_PD(r) _mm_castsi128_pd(g[r].vi)
 #define SPU_OP_DFA g[rt].vi = _mm_castpd_si128(_mm_add_pd(SPU_PD(ra), SPU_PD(rb)))
 #define SPU_OP_DFS g[rt].vi = _mm_castpd_si128(_mm_sub_pd(SPU_PD(ra), SPU_PD(rb)))
@@ -558,7 +644,9 @@ inline __m128i xf_key(__m128 x) {
 #define SPU_OP_FESD                                                                         \
   {                                                                                         \
     ppu::v128 r_;                                                                           \
-    double d0_ = double(g[ra].fx[3]), d1_ = double(g[ra].fx[1]);                            \
+    ppu::v128 a_;                                                                           \
+    a_.vf = SPU_XF(ra);                                                                     \
+    double d0_ = double(a_.fx[3]), d1_ = double(a_.fx[1]);                            \
     std::memcpy(&r_.u64x[1], &d0_, 8);                                                      \
     std::memcpy(&r_.u64x[0], &d1_, 8);                                                      \
     g[rt] = r_;                                                                             \
@@ -629,19 +717,120 @@ inline __m128i xf_key(__m128 x) {
                 i18 = ((W) >> 7) & 0x3ffff;                                                                \
   constexpr s32 i7 = s32(u32(W) << 11) >> 25, i10 = s32(u32(W) << 8) >> 22,                                \
                 s16 = s32(int16_t(u16(((W) >> 7) & 0xffff)));
-// Leaves the chunk to continue at `target` (dispatcher picks the next chunk). The chunk's
-// exit block (L_exit, written by the recompiler) stores its register copies back to t.gpr.
+// Leaves the chunk to continue at `target` (dispatcher picks the next chunk).
+// SPU_WB(): generated code with register caching stores its written registers back to t.gpr.
+#ifndef SPU_WB
+#define SPU_WB() ((void)0)
+#endif
+// Write-back base (round 28): the exit's stores go through a copy of t.gpr that the compiler cannot
+// see through, so they use base+offset addressing. Without it clang hoisted the ~60 addresses
+// &t.gpr[r] of a big chunk to its entry and kept them in stack slots (3 instructions per stored register).
+#define SPU_WB_BASE(p)       \
+  ppu::v128* p = tg_;        \
+  __asm__("" : "+r"(p))
+namespace spu::ops {
+// Channel access from recompiled code (round 27). The MFC parameter channels (LSA, EAH, EAL, size, tag)
+// and the result reads that complete at once (atomic status, a tag status already computed) are done
+// inline with exactly the state changes of rt::spu::write_channel / read_channel (diagnostic counters
+// included); everything else calls those. A DMA or lock-line command is six channel writes and a read,
+// and the DL manager kernel issues ~6 M of them a second: the out-of-line calls (large frames, Win64
+// callee-saved XMM registers) were a quarter of its time.
+inline void diag_ch(rt::spu::Thread& t, u32 ch, u32 v, bool write) {
+  if (__builtin_expect(rt::res::g_writer_diag, 0)) {
+    t.last_ch_op = ch;
+    t.last_ch_is_write = write;
+    if (write) ++t.ch_writes; else ++t.ch_reads;
+    if (ch < 32) {
+      auto& s = t.ch_stat[ch];
+      if (write) s.writes.store(s.writes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      else s.reads.store(s.reads.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      s.last_val.store(v, std::memory_order_relaxed);
+    }
+  }
+}
+inline void wrch(rt::spu::Thread& t, u32 ch, u32 v) {
+  if ((ch >= rt::spu::MFC_LSA && ch <= rt::spu::MFC_TagID) && !t.traced) {
+    diag_ch(t, ch, v, true);
+    switch (ch) {
+      case rt::spu::MFC_LSA: t.mfc_lsa = v; return;
+      case rt::spu::MFC_EAH: t.mfc_eah = v; return;
+      case rt::spu::MFC_EAL: t.mfc_eal = v; return;
+      case rt::spu::MFC_Size: t.mfc_size = v < 0xFFFF ? v : 0xFFFF; return;
+      default: t.mfc_tag = v & 0x1F; return;
+    }
+  }
+  if (ch == rt::spu::MFC_Cmd && !t.traced) {  // skip write_channel's switch on the DMA/atomic path
+    diag_ch(t, ch, v, true);
+    rt::spu::mfc_command(t, v);
+    return;
+  }
+  rt::spu::write_channel(t, ch, v);
+}
+inline u32 rdch(rt::spu::Thread& t, u32 ch) {
+  if (!t.traced && ((ch == rt::spu::MFC_RdAtomicStat && t.atomic_valid) || (ch == rt::spu::MFC_RdTagStat && t.tag_stat_valid))) {
+    u32 v;
+    if (ch == rt::spu::MFC_RdAtomicStat) {
+      t.atomic_valid = false;
+      v = t.atomic_stat;
+    } else {
+      t.tag_stat_valid = false;
+      v = t.tag_stat;
+    }
+    diag_ch(t, ch, v, false);
+    return v;
+  }
+  return rt::spu::read_channel(t, ch);
+}
+}  // namespace spu::ops
+
+#ifdef SPU_CHAIN
+#include "spu/spu_gen.h"
+namespace spu::ops {
+// Round 27 (recompiled code with SPU_CHAIN): a chunk exit continues straight into the next chunk when
+// the dispatcher would run it anyway - its lookup is cached and valid for this thread, no stop is
+// requested and interrupts are disabled (rt::spu::interpret's checks). Every 256th exit goes back to
+// the dispatcher (sampled diagnostics, last-execution stamp), which also bounds the chain.
+inline spu_gen::ChunkFn chain_next(rt::spu::Thread& t, u32 pc) {
+  if (t.stop_request.load(std::memory_order_relaxed) || t.int_enabled || !t.dcache || rt::spu::g_no_chain) return nullptr;
+  if ((++t.compiled_runs & 255) == 0) return nullptr;
+  rt::spu::Thread::FastEnt& f = t.fast[(pc >> 2) & 127];
+  if (__builtin_expect(f.pc == pc && f.c != nullptr && f.gen == t.code_gen, 1))
+    return static_cast<const spu_gen::Chunk*>(f.c)->fn;
+  const rt::spu::Thread::CacheEnt& e = t.dcache[(pc >> 2) & (rt::spu::kLsSize / 4 - 1)];
+  if (e.gen != t.code_gen || !e.fn) return nullptr;
+  f.pc = pc;
+  f.c = e.fn;
+  f.gen = t.code_gen;
+  return static_cast<const spu_gen::Chunk*>(e.fn)->fn;
+}
+}  // namespace spu::ops
+#define SPU_EXIT(target)                                                           \
+  {                                                                                \
+    const u32 next_pc_ = (target);                                                 \
+    t.pc = next_pc_;                                                               \
+    SPU_WB();                                                                      \
+    if (const ::spu_gen::ChunkFn next_ = ::spu::ops::chain_next(t, next_pc_))      \
+      [[clang::musttail]] return next_(t);                                         \
+    return true;                                                                   \
+  }
+#else
 #define SPU_EXIT(target) \
   {                      \
     t.pc = (target);     \
-    return true;          \
+    SPU_WB();            \
+    return true;         \
   }
+#endif
 // Taken backward branch inside a chunk: give the dispatcher a chance to stop or deliver
 // interrupts before looping. A branch to itself with interrupts disabled can only end from
 // outside (a stop): it sleeps briefly per pass (rt::spu::park_self_branch).
+// SPU_TEST_BACKEDGE: host differential tests bound loops with it (round 28); empty in the game.
+#ifndef SPU_TEST_BACKEDGE
+#define SPU_TEST_BACKEDGE
+#endif
 #define SPU_BACKEDGE(target, label)                                                  \
   {                                                                                  \
-    if (t.stop_request.load(std::memory_order_relaxed) || t.int_enabled) SPU_EXIT(target) \
+    if (t.stop_request.load(std::memory_order_relaxed) || t.int_enabled SPU_TEST_BACKEDGE) SPU_EXIT(target) \
     if ((target) == pc) ::rt::spu::park_self_branch(t);                              \
     goto label;                                                                      \
   }

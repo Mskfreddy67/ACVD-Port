@@ -2,8 +2,10 @@
 // thread-group lifecycle. Each SPU thread runs the SPU interpreter on its own host thread.
 // Behaviour follows local\research\spu_facts.md (section numbers referenced below).
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -129,24 +131,42 @@ struct Thread {
     u32 cmd, lsa, ea, size;
   } mfc_ring[16] = {};
   u32 mfc_ring_pos = 0;
-  u64 mfc_count = 0, ch_reads = 0, ch_writes = 0, intr_events = 0, stops = 0;
+  u64 mfc_count = 0, ch_reads = 0, ch_writes = 0, intr_events = 0, stops = 0, yields = 0;
   bool traced = false;  // --trace-spu matches this thread
   u64 op_hist[256] = {};  // executed instructions by decoded opcode (diagnostics)
 
-  // Recompiled-code support: 128-byte LS lines that held validated compiled code. A DMA or store
-  // into such a line bumps code_gen (every cached lookup must be checked again) and stamps the
-  // line with a new write sequence number; a cached chunk none of whose lines were written since
-  // its validation stays valid without comparing its code again (spu_interp.cpp).
+  // Recompiled-code support: 128-byte LS lines holding code whose lookup result is cached (a
+  // validated chunk, or "no compiled chunk here"). The thread's own DMA gets, GETLLARs and stores
+  // that change such a line drop only the cached lookups that depend on it (line_users, round 26;
+  // rewriting a line with the bytes it already holds - SPURS reloading the same job binary - drops
+  // nothing). Writes by other threads (sibling PUTs, PPU LS writes) bump code_gen, which drops every
+  // cached lookup (spu_interp.cpp).
   u64 code_lines[32] = {};
-  u64 code_gen = 1;
-  u64 write_seq = 1;
-  u64 line_seq[2048] = {};  // per 128-byte LS line: write_seq of the last write into it while marked
+  u8 code_map[kLsSize >> 7] = {};  // byte map of code_lines: line has cached code lookups
+  u64 code_gen = 1, lines_gen = 1;
   struct CacheEnt {
     u64 gen;
     const void* fn;  // compiled chunk (spu_gen::Chunk*) or nullptr
-    u64 seq;         // write_seq when fn was validated
+    u32 stamp;       // bumped at every validation: line_users items of older validations are stale
   };
   std::unique_ptr<CacheEnt[]> dcache;  // one entry per LS word, allocated on first run
+  struct LineUser {
+    u32 idx, stamp;  // dcache index and its stamp when it was validated
+  };
+  std::unique_ptr<std::vector<LineUser>[]> line_users;  // per LS line (owner thread only)
+  u32 next_stamp = 0;
+  // Small direct-mapped cache of chunk lookups for chain_next (L1/L2-resident; dcache is ~1.5 MiB).
+  // Invalidated when invalidate_code_line drops the cached chunk or when code_gen changes.
+  struct FastEnt {
+    u32 pc = ~0u;
+    const void* c = nullptr;
+    u64 gen = 0;
+  };
+  FastEnt fast[128];
+  u64 code_line_drops = 0, code_store_drops = 0, code_lookups_dropped = 0;  // diagnostics (ACVD_SPU_PROF)
+  // Event waits (SPU_RdEventStat / idle_until_event) that did not return at once: count, wall time,
+  // and how many ended after a long (>= 1 ms) sleep (diagnostics, ACVD_SPU_PROF).
+  u64 ev_waits = 0, ev_wait_us = 0, ev_wait_long = 0, ev_wait_long_us = 0;
   u64 compiled_runs = 0, interp_blocks = 0;
 
   // Diagnostics: channel & atomic & rate tracking
@@ -174,20 +194,57 @@ struct Thread {
   u64 prev_putllc_count = 0;
   u64 prev_res_lost_count = 0;
   double prev_rate_time = 0;
+  // GETLLAR polling (spu_channels.cpp): the last lines reserved with their data and how many GETLLARs
+  // of each found it unchanged since this thread's previous GETLLAR of it (reset by its own stores).
+  struct LlarSeen {
+    u32 line = ~0u;
+    u32 polls = 0;
+    alignas(16) u8 data[128];
+  } llar_seen[4];
+  u32 llar_seen_pos = 0;
+  u64 llar_sleeps = 0;
 };
 
-// Marks a write to [lsa, lsa+size) of a thread's LS (DMA, PPU LS writes) for code invalidation.
+// The bytes [a, b) of LS line `line` change (owner thread only; spu_interp.cpp): drops the cached
+// lookups that depend on them (chunks whose code ranges overlap them, "no chunk" results in the line).
+void invalidate_code_line(Thread& t, u32 line, u32 a, u32 b);
+// The thread's own write of `size` bytes from `src` to LS [lsa, lsa+size), called BEFORE the bytes are
+// copied: code lines whose bytes change drop their cached lookups (owner thread only).
+inline void note_own_ls_write(Thread& t, u32 lsa, const u8* src, u32 size) {
+  if (!size) return;
+  lsa &= kLsSize - 1;
+  const u32 end = lsa + size;
+  for (u32 l = lsa >> 7; l <= (end - 1) >> 7; ++l) {
+    const u32 li = l & ((kLsSize >> 7) - 1);
+    if (!t.code_map[li]) continue;
+    const u32 a = std::max(lsa, l << 7), b = std::min(end, (l + 1) << 7);
+    if (end > kLsSize || std::memcmp(t.ls + (a & (kLsSize - 1)), src + (a - lsa), b - a) != 0)
+      invalidate_code_line(t, li, end > kLsSize ? li << 7 : a, end > kLsSize ? (li + 1) << 7 : b);
+  }
+}
+// Marks a write to [lsa, lsa+size) of a thread's LS by another thread (sibling PUT, PPU LS writes)
+// for code invalidation.
 inline void note_ls_write(Thread& t, u32 lsa, u32 size) {
   if (!size) return;
   u32 first = (lsa & (kLsSize - 1)) >> 7, last = ((lsa + size - 1) & (kLsSize - 1)) >> 7;
   if (last < first) last = (kLsSize >> 7) - 1;  // wrapped: be conservative
-  bool hit = false;
   for (u32 l = first; l <= last; ++l)
-    if ((t.code_lines[l >> 6] >> (l & 63)) & 1) {
-      if (!hit) ++t.write_seq, ++t.code_gen, hit = true;
-      t.line_seq[l] = t.write_seq;
+    if (t.code_map[l]) {
+      ++t.code_gen;
+      return;
     }
 }
+
+// Diagnostics (ACVD_SPU_PROF): SPU_RdEventStat waits since the last call by thread, reserved line and
+// the writer that changed it (spu_channels.cpp), one line each.
+std::string evwait_report(double secs);
+
+// Recompiled code continues from chunk to chunk without the dispatcher (spu_ops.h chain_next) unless a
+// diagnostic needs every chunk entry to pass through it (ACVD_SPU_CODECHECK, ACVD_SPU_PROBE).
+extern const bool g_no_chain;
+
+// Executes one MFC command (channels.cpp): used by the inline MFC_Cmd path of recompiled code.
+void mfc_command(Thread& t, u32 cmd);
 
 // Name of a decoded opcode (spu_interp.cpp), for diagnostics.
 const char* op_name(u32 op);
