@@ -21,6 +21,7 @@
 
 namespace rt {
 namespace lv2 { void sleep_us(u64 us); }
+s32 sdata_open_by_fd(u32 fd, u64 offset, u32* out_fd);
 
 #pragma pack(push, 4)
 struct CellFsStat {
@@ -414,59 +415,14 @@ s32 cellFsSdataOpen(u32 path, s32 flags, Ptr<be32> fd, u32 arg, u64 size) {
 // cellFsSdataOpenByFd (RPCS3 sys_fs_fcntl 0x80000009): the SDATA starts at `offset` inside the open
 // file `mself_fd`; it is decrypted once into <prepared>/sdata/byfd/ and opened read-only.
 s32 cellFsSdataOpenByFd(u32 mself_fd, s32 flags, Ptr<be32> sdata_fd, u64 offset, u32 arg, u64 size) {
-  constexpr s32 CELL_EFSSPECIFIC = s32(0x80010038);
   LOG_I("fs", "cellFsSdataOpenByFd(fd %u, flags 0%o, offset 0x%llx, arg 0x%x, size 0x%llx)", mself_fd, flags,
         (unsigned long long)offset, arg, (unsigned long long)size);
   if (!sdata_fd) return CELL_EFAULT;
   *sdata_fd = u32(-1);
   if (mself_fd < 3) return CELL_EBADF;
   if (flags) return CELL_EINVAL;
-  vfs::Stat st;
-  if (vfs::fstat(mself_fd, &st) != CELL_OK || st.is_dir) return CELL_EBADF;
-  std::string gp = vfs::fd_path(mself_fd);
-  if (offset >= st.size) {
-    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): offset beyond the file end (0x%llx)", gp.c_str(), (unsigned long long)offset,
-          (unsigned long long)st.size);
-    return CELL_EFSSPECIFIC;
-  }
-  std::vector<u8> in(size_t(st.size - offset));
-  u64 got = 0;
-  if (vfs::pread(mself_fd, offset, in.data(), in.size(), &got) != CELL_OK || got != in.size()) return CELL_EFSSPECIFIC;
-  if (!sdata::is_sdata(in.data(), in.size())) {
-    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): no SDATA header there", gp.c_str(), (unsigned long long)offset);
-    return CELL_EFSSPECIFIC;
-  }
-  namespace fs = std::filesystem;
-  fs::path dir = fs::path(cfg().prepared) / "sdata" / "byfd";
-  char offs[40];
-  std::snprintf(offs, sizeof offs, "@%llx", (unsigned long long)offset);
-  fs::path dec = dir / (fs::path(gp).filename().string() + offs + "." + path_hash(gp) + "." + std::to_string(in.size()) + ".dec");
-  {
-    std::lock_guard lk(g_sdata_mu);
-    std::error_code ec;
-    if (!fs::exists(dec, ec)) {
-      std::vector<u8> plain;
-      std::string err;
-      if (!sdata::decrypt(in, plain, err)) {
-        LOG_E("fs", "SdataOpenByFd(%s @0x%llx): decryption failed: %s", gp.c_str(), (unsigned long long)offset, err.c_str());
-        return CELL_EFSSPECIFIC;
-      }
-      fs::create_directories(dir, ec);
-      fs::path tmp = dec;
-      tmp += ".tmp";
-      {
-        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-        o.write(reinterpret_cast<const char*>(plain.data()), std::streamsize(plain.size()));
-        if (!o) return CELL_EFSSPECIFIC;
-      }
-      fs::rename(tmp, dec, ec);
-      if (ec) return CELL_EFSSPECIFIC;
-      LOG_I("fs", "SdataOpenByFd(%s @0x%llx): decrypted %zu -> %zu bytes into %s", gp.c_str(), (unsigned long long)offset,
-            in.size(), plain.size(), dec.string().c_str());
-    }
-  }
   u32 out = 0;
-  s32 r = vfs::open_host(gp, dec, &out);
+  s32 r = ::rt::sdata_open_by_fd(mself_fd, offset, &out);
   if (r == CELL_OK) *sdata_fd = out;
   return r;
 }
@@ -522,7 +478,63 @@ hle::SyscallTable s_fs({
     SYSCALL(834, sys_fs_chmod),
 });
 
+
 }  // namespace
+
+// Decrypts the SDATA view at `offset` inside open file `fd` (used by cellFsSdataOpenByFd and the
+// control `sdatfd` test aid).
+s32 sdata_open_by_fd(u32 fd, u64 offset, u32* out_fd) {
+  constexpr s32 CELL_EFSSPECIFIC = s32(0x80010038);
+  vfs::Stat st;
+  if (vfs::fstat(fd, &st) != CELL_OK || st.is_dir) return CELL_EBADF;
+  std::string gp = vfs::fd_path(fd);
+  if (offset >= st.size) {
+    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): offset beyond the file end (0x%llx)", gp.c_str(), (unsigned long long)offset,
+          (unsigned long long)st.size);
+    return CELL_EFSSPECIFIC;
+  }
+  std::vector<u8> in(size_t(st.size - offset));
+  u64 got = 0;
+  if (vfs::pread(fd, offset, in.data(), in.size(), &got) != CELL_OK || got != in.size()) return CELL_EFSSPECIFIC;
+  if (!sdata::is_sdata(in.data(), in.size())) {
+    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): no SDATA header there", gp.c_str(), (unsigned long long)offset);
+    return CELL_EFSSPECIFIC;
+  }
+  namespace fs = std::filesystem;
+  fs::path dir = fs::path(cfg().prepared) / "sdata" / "byfd";
+  char offs[40];
+  std::snprintf(offs, sizeof offs, "@%llx", (unsigned long long)offset);
+  fs::path dec = dir / (fs::path(gp).filename().string() + offs + "." + path_hash(gp) + "." + std::to_string(in.size()) + ".dec");
+  {
+    std::lock_guard lk(g_sdata_mu);
+    std::error_code ec;
+    if (!fs::exists(dec, ec)) {
+      std::vector<u8> plain;
+      std::string err;
+      if (!sdata::decrypt(in, plain, err)) {
+        LOG_E("fs", "SdataOpenByFd(%s @0x%llx): decryption failed: %s", gp.c_str(), (unsigned long long)offset, err.c_str());
+        return CELL_EFSSPECIFIC;
+      }
+      fs::create_directories(dir, ec);
+      fs::path tmp = dec;
+      tmp += ".tmp";
+      {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(plain.data()), std::streamsize(plain.size()));
+        if (!o) return CELL_EFSSPECIFIC;
+      }
+      fs::rename(tmp, dec, ec);
+      if (ec) return CELL_EFSSPECIFIC;
+      LOG_I("fs", "SdataOpenByFd(%s @0x%llx): decrypted %zu -> %zu bytes into %s", gp.c_str(), (unsigned long long)offset,
+            in.size(), plain.size(), dec.string().c_str());
+    }
+  }
+  u32 out = 0;
+  s32 r = vfs::open_host(gp, dec, &out);
+  if (r == CELL_OK && out_fd) *out_fd = out;
+  return r;
+}
+
 
 static hle::Module s_module("sys_fs", {
     HLE_FN(cellFsAioFinish),
