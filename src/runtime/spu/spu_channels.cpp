@@ -19,6 +19,7 @@
 #include "runtime/log.h"
 #include "runtime/reservation.h"
 #include "runtime/rsx/rsx.h"
+#include "runtime/spu/jq_native.h"
 #include "runtime/spu/spu.h"
 #include "runtime/w1diag.h"
 
@@ -711,6 +712,7 @@ void prepare_start(Thread& t) {
 extern thread_local u32 g_ie_pc;
 u32 check_interrupt(Thread& t, u32 next) {
   if (!t.int_enabled) return next;
+  if (jq::worker_active()) return next;  // native job workers take no events; keep SPU_CHAIN off
   std::lock_guard lk(t.m);
   poll_locked(t);
   if (!t.event_count) return next;

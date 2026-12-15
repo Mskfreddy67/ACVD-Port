@@ -47,6 +47,7 @@
 #include "runtime/profiler.h"
 #include "runtime/spurs_jq_diag.h"
 #include "runtime/reservation.h"
+#include "runtime/spu/jq_native.h"
 #include "runtime/vfs.h"
 
 namespace rt {
@@ -336,6 +337,9 @@ int main(int argc, char** argv) {
                                    argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 0x1b6fc00);
   if (argc >= 2 && std::string(argv[1]) == "--fmod-selftest")  // tests, not the game (fmod_native.cpp)
     return rt::spu::fmod::selftest(argc >= 3 ? argv[2] : "local/game/BLUS31194/eboot.elf");
+  if (argc >= 2 && std::string(argv[1]) == "--jq-selftest")  // native Edge job runner self-test
+    return rt::spu::jq::selftest(argc >= 3 ? argv[2] : "local/game/BLUS31194/eboot.elf",
+                                 argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 0x1b6fc00);
   Config& c = cfg();
   fs::path root = fs::current_path();
   // Where everything machine-local lives: --data DIR (the launcher's data folder), by default

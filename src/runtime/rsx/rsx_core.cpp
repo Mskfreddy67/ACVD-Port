@@ -31,6 +31,8 @@ namespace rt::rsx {
 State g;
 std::atomic<u64> g_fifo_idle_us{0};
 std::atomic<u64> g_fifo_iters{0};  // W1 diag: FIFO loop iterations (a frozen value = the loop is stopped)
+std::atomic<u32> g_fifo_park_ea{0};  // guest EA of the jump-to-self slot the FIFO is waiting on
+u32 fifo_park_ea() { return g_fifo_park_ea.load(std::memory_order_acquire); }
 // W1 diag: the FIFO thread's current spot, coarse enough to stay cheap (one plain store) but fine
 // enough to separate the steps of a flip, which is where a stop is hardest to see otherwise.
 std::atomic<u32> g_stage{0};
@@ -466,6 +468,8 @@ void fifo_thread() {
       if (idle == 0) {
         idle_since = lv2::system_time_us();
         flow('J', get, get);
+        u32 park_ea = 0;
+        if (io_to_ea(get, &park_ea)) g_fifo_park_ea.store(park_ea, std::memory_order_release);
       }
       if (++idle < 64) {
         _mm_pause();
@@ -477,6 +481,7 @@ void fifo_thread() {
     }
     if (idle) g_fifo_idle_us.fetch_add(lv2::system_time_us() - idle_since, std::memory_order_relaxed);
     idle = 0;
+    if (g_fifo_park_ea.load(std::memory_order_relaxed)) g_fifo_park_ea.store(0, std::memory_order_release);
     if ((cmd & 0xe0000003) == 0x20000000) {  // old jump
       u32 to = cmd & 0x1ffffffc;
       // A jump to itself is a slot the SPU display-list/JobQueue jobs have not filled yet (rounds 11-13): wait on it,
@@ -486,6 +491,8 @@ void fifo_thread() {
           if (rtlog_on()) LOG_I("frame", "fifo waits on a jump to itself at %08x (put %08x)", get, put);
           step('S', get, to);
           guard_report(get);
+          u32 park_ea = 0;
+          if (io_to_ea(get, &park_ea)) g_fifo_park_ea.store(park_ea, std::memory_order_release);
         }
         get = to;
       } else {

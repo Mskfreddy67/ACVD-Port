@@ -66,6 +66,9 @@ extern const std::atomic<int>* const g_rtlog_frames;  // frames left to report (
 inline bool spu_notes_on() { return g_rtlog_frames->load(std::memory_order_relaxed) > 0 || w1_diag(); }
 // Blocks the calling thread until the FIFO's GET offset is outside [lo, hi] (io offsets).
 void wait_get_outside(u32 lo, u32 hi);
+// Guest EA where the FIFO is parked on a jump-to-self placeholder (0 if not parked). Used by the
+// native Edge job runner's ring-wait hook.
+u32 fifo_park_ea();
 
 // Debug statistics.
 std::string stats();
