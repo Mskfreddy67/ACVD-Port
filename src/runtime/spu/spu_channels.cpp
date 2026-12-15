@@ -613,8 +613,18 @@ void wait_event(Thread& t, u32 seq, u32 spins) {
       idle_k = p != std::string::npos && p + 28 < n.size() && n.back() != '0';
     }
     if (idle_k) {
-      std::unique_lock lk(t.m);
-      t.cv.wait_for(lk, std::chrono::milliseconds(2), [&] { return t.stop_request.load(std::memory_order_relaxed); });
+      // Sleep on the global reservation sequence (woken promptly by line writes / signals), with a
+      // 1 ms fallback poll for plain PPU stores and the decrementer deadline honoured.
+      u64 timeout_us = 1000;
+      {
+        std::lock_guard lk(t.m);
+        if ((__atomic_load_n(&t.event_mask, __ATOMIC_RELAXED) & EV_TM) && !t.dec_frozen) {
+          u64 now = now_tb();
+          u64 left = t.dec_next_tm > now ? (t.dec_next_tm - now) * 1000000ull / 79800000ull : 0;
+          timeout_us = std::min(timeout_us, left);
+        }
+      }
+      res::wait(seq, timeout_us);
       return;
     }
   }
