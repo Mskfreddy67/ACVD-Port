@@ -13,7 +13,12 @@
 // the recompiled code's, bit for bit (selftest() checks it on a million elements per function).
 #include "runtime/spu/edge_native.h"
 
+#include <array>
+#include <chrono>
+#include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -84,8 +89,11 @@ inline __m128i xf_enc4(__m256d v) {
   const __m256d x = xf_dec4(_mm_castps_si128(a)), y = xf_dec4(_mm_castps_si128(b)), z = xf_dec4(_mm_castps_si128(c));
   __m256d v;
   switch (op) {
+    case 0: v = _mm256_add_pd(x, y); break;
+    case 1: v = _mm256_sub_pd(x, y); break;
     case 2: v = _mm256_mul_pd(x, y); break;
     case 3: v = _mm256_add_pd(_mm256_mul_pd(x, y), z); break;
+    case 4: v = _mm256_sub_pd(_mm256_mul_pd(x, y), z); break;
     default: v = _mm256_sub_pd(z, _mm256_mul_pd(x, y)); break;  // 5
   }
   return _mm_castsi128_ps(_mm_blendv_epi8(_mm_castps_si128(r), xf_enc4(v), m));
@@ -99,6 +107,8 @@ inline __m128i xf_enc4(__m256d v) {
 }
 [[gnu::always_inline]] inline __m128 fm(__m128 a, __m128 b) { return xf(2, a, b, b, _mm_mul_ps(a, b)); }
 [[gnu::always_inline]] inline __m128 fma(__m128 a, __m128 b, __m128 c) { return xf(3, a, b, c, _mm_fmadd_ps(a, b, c)); }
+[[gnu::always_inline]] inline __m128 fs(__m128 a, __m128 b) { return xf(1, a, b, b, _mm_sub_ps(a, b)); }
+[[gnu::always_inline]] inline __m128 fms(__m128 a, __m128 b, __m128 c) { return xf(4, a, b, c, _mm_fmsub_ps(a, b, c)); }
 [[gnu::always_inline]] inline __m128 fnms(__m128 a, __m128 b, __m128 c) { return xf(5, a, b, c, _mm_fnmadd_ps(a, b, c)); }
 inline __m128 frest(__m128 a) { return _mm_div_ps(_mm_set1_ps(1.0f), a); }
 inline __m128i fcgt(__m128 a, __m128 b) { return _mm_cmpgt_epi32(ops::xf_key(a), ops::xf_key(b)); }
@@ -560,6 +570,301 @@ bool skin(Thread& t) {
   return true;
 }
 
+// ---- edgeGeomCullTriangles: the triangle loop (after the transform) ----
+// The function at +0x49C0 transforms the vertexes (TransformVertexesForCull at +0x45E0, or a
+// callback), then runs a software-pipelined loop over groups of four triangles and returns the
+// kept index count. The loop is replaced from +0x540C (return from the transform) or +0x4AE0
+// (return from the callback) up to its call of +0x190 (stores the new index buffer end in the
+// context), with the same LS writes, in the same order, and the registers that call and the
+// return read: r0, r3, r4, r80.
+//
+// Per group of four triangles (index buffer at ctx+0x50 word 0, 16-aligned, u16 indices; vertex
+// i at vbase + 16*i: screen x, screen y, clip flags, unused; vbase = (arg r5 << 4) + the
+// context's table entry ctx[0] & 15) the SPU code computes, per triangle (a, b, c):
+//   area   = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)        (FS, FM, FMS)
+//   front  = (area ^ winding) > 0                                 (FCGT)
+//   snap   = cflts(v * scale + 0.5) for x and y of a, b, c; flat = all x equal || all y equal
+//   and_f, or_f = AND and OR of the three clip flags
+//   onscreen = (and_f & 2) && !(or_f & 4)
+//   cull   = (and_f & 252) || (onscreen && flat) || (onscreen && front && backface culling)
+// The last bit comes from an FNMS on all-ones/zero masks (a trick with the SPU's float
+// saturation): its low bit is taken from the same helper the recompiled code uses.
+// Kept triangles are packed with the shuffle tables at +0x9E70 / +0x9F70 and written over the
+// index buffer at the running output position with three quadword stores (+0xA070: rotation by
+// the misalignment); the two later stores go to a stack scratch quadword near the buffer's end.
+// The SPU code starts with two pipeline-fill iterations (mask 15, zero indexes) whose stores
+// are repeated here.
+//
+// Only the variant with the cull mode (arg r4) 1, 2 or 3 and ctx[0x140] != 5 is native; the
+// other loop (+0x5020, ctx[0x140] == 5) and the rest run as SPU code. ACVD_EDGE_CULL=0 turns
+// this off.
+constexpr u32 kCullOff = 0x49c0, kCullLen = 0x5410 - 0x49c0;
+constexpr u64 kCullHash = 0x84f02a157754da94ull;
+constexpr u32 kCullResume = 0x540c, kCullResume2 = 0x4ae0;  // after the transform / the callback
+constexpr u32 kCullStoreEnd = 0x190, kCullAfter = 0x4fe4;     // the call at +0x4FE0 and its return
+
+std::atomic<u64> g_cull_native{0}, g_cull_declined{0};
+
+bool cull_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_EDGE_CULL");
+    return !e || std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
+bool code_ok(Thread& t, u32 pc, u32 len, u64 hash);  // below
+
+// The loop's constants and shuffle tables (+0x9B70..+0xA170): checked by hash like the code.
+constexpr u32 kCullTablesOff = 0x9b70, kCullTablesLen = 0x600;
+constexpr u64 kCullTablesHash = 0x7fe2dc4b56a1c842ull;
+
+// Low bit of the SPU code's FNMS(r8, r70, r3) for r8, r70, r3 each 0 or all ones (index
+// r8 << 2 | r70 << 1 | r3), from the recompiled code's own helper.
+const std::array<u8, 8>& fnms_lsb() {
+  static const std::array<u8, 8> tab = [] {
+    std::array<u8, 8> r{};
+    for (u32 i = 0; i < 8; ++i) {
+      const __m128 a = _mm_castsi128_ps(_mm_set1_epi32(i & 4 ? -1 : 0)), b = _mm_castsi128_ps(_mm_set1_epi32(i & 2 ? -1 : 0)),
+                   c = _mm_castsi128_ps(_mm_set1_epi32(i & 1 ? -1 : 0));
+      ppu::v128 v;
+      v.vf = ops::xf_fix(5, a, b, c, _mm_fnmadd_ps(a, b, c));
+      r[i] = u8(v.u32x[0] & 1);
+    }
+    return r;
+  }();
+  return tab;
+}
+
+// A group's cull bits (triangle j in bit 3 - j) from per-triangle masks with triangle j in bit
+// j: by[backface][front && onscreen][outside] | flat[flat && onscreen].
+struct CullBits {
+  u8 by[2][16][16];
+  u8 flat[16];
+};
+const CullBits& cull_bits() {
+  static const CullBits b = [] {
+    CullBits r{};
+    const auto& lsb = fnms_lsb();
+    for (u32 bf = 0; bf < 2; ++bf)
+      for (u32 fr = 0; fr < 16; ++fr)
+        for (u32 out = 0; out < 16; ++out) {
+          u32 m = 0;
+          for (u32 j = 0; j < 4; ++j) m |= u32(lsb[((fr >> j & 1) << 2) | (bf << 1) | (out >> j & 1)]) << (3 - j);
+          r.by[bf][fr][out] = u8(m);
+        }
+    for (u32 f = 0; f < 16; ++f) {
+      u32 m = 0;
+      for (u32 j = 0; j < 4; ++j) m |= (f >> j & 1) << (3 - j);
+      r.flat[f] = u8(m);
+    }
+    return r;
+  }();
+  return b;
+}
+
+// SHUFB with a fixed control on quadwords in LS byte order: two PSHUFB and the constant bytes
+// of the control's special codes (0x80: 0x00, 0xC0: 0xFF, 0xE0: 0x80), as ops::shufb.
+struct Shuf {
+  __m128i ia, ib, fill;
+};
+Shuf make_shuf(const u8* c) {
+  alignas(16) u8 a[16], b[16], f[16];
+  for (int i = 0; i < 16; ++i) {
+    const u8 x = c[i];
+    if (x & 0x80) {
+      a[i] = b[i] = 0x80;
+      f[i] = (x & 0xe0) == 0xe0 ? 0x80 : (x & 0xc0) == 0xc0 ? 0xff : 0;
+    } else {
+      f[i] = 0;
+      a[i] = (x & 0x10) ? 0x80 : x & 15;
+      b[i] = (x & 0x10) ? x & 15 : 0x80;
+    }
+  }
+  return {_mm_load_si128(reinterpret_cast<const __m128i*>(a)), _mm_load_si128(reinterpret_cast<const __m128i*>(b)),
+          _mm_load_si128(reinterpret_cast<const __m128i*>(f))};
+}
+[[gnu::always_inline]] inline __m128i shuf(__m128i a, __m128i b, const Shuf& s) {
+  return _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(a, s.ia), _mm_shuffle_epi8(b, s.ib)), s.fill);
+}
+
+struct CullTables {
+  Shuf rot[2];     // index groups at offset 0 / 8 in their quadword (+0x9CC0, ^ +0x9B80)
+  Shuf pack1[16];  // kept triangles' indexes, bytes 0-15 (+0x9E70)
+  Shuf pack2[16];  // bytes 16-23 (+0x9F70)
+  Shuf rot_out[16];  // rotation by the output misalignment (+0xA070)
+  Shuf first[16];    // the first store: the old bytes below the misalignment, then rot_out
+};
+// Built once from the hash-checked bytes of the first job image seen (they are constants).
+const CullTables& cull_tables(const u8* job) {
+  static const CullTables tabs = [job] {
+    CullTables r;
+    const u8* ident = job + 0x9cc0;
+    u8 c[16];
+    r.rot[0] = make_shuf(ident);
+    for (int i = 0; i < 16; ++i) c[i] = ident[i] ^ job[0x9b80 + i];
+    r.rot[1] = make_shuf(c);
+    for (int k = 0; k < 16; ++k) {
+      r.pack1[k] = make_shuf(job + 0x9e70 + 16 * k);
+      r.pack2[k] = make_shuf(job + 0x9f70 + 16 * k);
+      const u8* rot = job + 0xa070 + 16 * k;
+      r.rot_out[k] = make_shuf(rot);
+      for (int i = 0; i < 16; ++i) c[i] = i < k ? ident[i] : rot[i];
+      r.first[k] = make_shuf(c);
+    }
+    return r;
+  }();
+  return tabs;
+}
+
+// Quadword access in LS byte order with the SPU's address wrap; stores mark overwritten code
+// as ops::store_ls does.
+[[gnu::always_inline]] inline __m128i lq(const Thread& t, u32 a) {
+  return _mm_loadu_si128(reinterpret_cast<const __m128i*>(t.ls + (a & 0x3fff0)));
+}
+[[gnu::always_inline]] inline void stq(Thread& t, u32 a, __m128i v) {
+  a &= 0x3fff0;
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(t.ls + a), v);
+  if ((t.code_lines[a >> 13] >> ((a >> 7) & 63)) & 1) {
+    t.line_seq[a >> 7] = ++t.write_seq;
+    ++t.code_gen;
+  }
+}
+
+// CFLTS with scale 0 as the recompiled code computes it (double, saturating, NaN -> INT32_MIN).
+inline __m128i cflts0(__m128 x) {
+  const __m128i r = _mm_cvttps_epi32(x);
+  return _mm_blendv_epi8(r, _mm_set1_epi32(INT32_MAX), _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(2147483648.0f))));
+}
+
+inline u32 rotl32(u32 v, int n) { return (v << n) | (v >> (32 - n)); }
+
+struct CullGroup {
+  __m128i a, b;  // the SPU code's r47 (indexes 0-7) and r48 (8-11 in bytes 0-7), LS byte order
+};
+
+bool cull(Thread& t) {
+  const u32 base = t.pc >= kSlotB ? kSlotB : kSlotA;
+  ppu::v128* g = t.gpr;
+  const u32 mode = g[80].u32x[3], ctx = g[81].u32x[3];
+  if ((ctx & 15) || ctx > kLsSize - 0x200) return false;
+  const u8* c = t.ls + ctx;
+  const u8 fmt = c[0x140];
+  if (fmt == 5 || mode < 1 || mode > 3) {
+    const u64 n = ++g_cull_declined;
+    if (n <= 10 || (n & (n - 1)) == 0)
+      LOG_I("edge", "cull loop left to the SPU code (%llu times): mode %u, ctx[0x140] %u", (unsigned long long)n, mode, fmt);
+    return false;
+  }
+  const u32 ptr = be32(c + 0x50);
+  if (ptr & 15) return false;
+  if (!code_ok(t, base + kCullTablesOff, kCullTablesLen, kCullTablesHash)) return false;
+  const CullTables& tab = cull_tables(t.ls + base);
+  const CullBits& bits = cull_bits();
+  const u32 ni = (u32(c[0x190]) << 8) | c[0x191];
+  const u32 tris = u32((u64(ni) * 0xaaaaaaabull) >> 33) & 0xffff;
+  const u32 groups = (tris + 3) >> 2;
+  const u32 tail = (tris & 3) ? 15u >> (tris & 3) : 0;
+  const u32 end = ptr + ((6 * tris + 15) & ~15u);
+  const s32 lim2 = s32(end - 17), lim3 = s32(end - 33);
+  const u32 vbase = (g[82].u32x[3] << 4) + be32(c + 16 + 4 * (c[0] & 15));
+  const u32 scratch = g[1].u32x[3] + 32;
+  const __m128 scale = _mm_set1_ps(fmt == 3 || fmt == 4 ? 2.0f : 1.0f), half = _mm_set1_ps(0.5f);
+  const u32 f6 = c[6] >> 4;
+  const __m128i winding = _mm_set1_epi32(s32(((mode == 2 ? 0u : 0x80000000u) ^ (f6 == 0 || f6 == 2 ? 0x80000000u : 0u))));
+  const u32 bf = mode == 1 ? 0 : 1;  // backface culling (r70 all ones)
+  const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+
+  // Index groups as the SPU code loads them: two aligned quadwords, rotated by 0 or 8 bytes.
+  auto load_group = [&](u32 k) {
+    const u32 off = 24 * k;
+    const __m128i lo = lq(t, ptr + off), hi = lq(t, ptr + 16 + off);
+    const Shuf& r = tab.rot[k & 1];
+    return CullGroup{shuf(lo, hi, r), shuf(hi, hi, r)};
+  };
+  // Cull bits of a group, triangle 0 in bit 3.
+  auto cull_mask = [&](const CullGroup& q) {
+    alignas(16) u32 w[8];
+    _mm_store_si128(reinterpret_cast<__m128i*>(w), _mm_shuffle_epi8(q.a, bswap));
+    _mm_store_si128(reinterpret_cast<__m128i*>(w + 4), _mm_shuffle_epi8(q.b, bswap));
+    __m128 v[12];
+    for (int h = 0; h < 12; ++h) {
+      const u32 word = w[h >> 1];
+      const u32 addr = (vbase + ((h & 1) ? rotl32(word, 4) : rotl32(word, 20))) & 0x3fff0;
+      v[h] = load_be(t.ls + addr);
+    }
+    __m128 ax = v[0], ay = v[3], az = v[6], aw = v[9];
+    _MM_TRANSPOSE4_PS(ax, ay, az, aw);
+    __m128 bx = v[1], by = v[4], bz = v[7], bw = v[10];
+    _MM_TRANSPOSE4_PS(bx, by, bz, bw);
+    __m128 cx = v[2], cy = v[5], cz = v[8], cw = v[11];
+    _MM_TRANSPOSE4_PS(cx, cy, cz, cw);
+    const __m128 dbx = fs(bx, ax), dcx = fs(cx, ax), dby = fs(by, ay), dcy = fs(cy, ay);
+    const __m128 area = fms(dbx, dcy, fm(dby, dcx));
+    const __m128i front = fcgt(_mm_castsi128_ps(_mm_xor_si128(_mm_castps_si128(area), winding)), _mm_setzero_ps());
+    const __m128i sax = cflts0(fma(ax, scale, half)), sbx = cflts0(fma(bx, scale, half)), scx = cflts0(fma(cx, scale, half));
+    const __m128i say = cflts0(fma(ay, scale, half)), sby = cflts0(fma(by, scale, half)), scy = cflts0(fma(cy, scale, half));
+    const __m128i flat = _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi32(sax, sbx), _mm_cmpeq_epi32(sbx, scx)),
+                                      _mm_and_si128(_mm_cmpeq_epi32(say, sby), _mm_cmpeq_epi32(sby, scy)));
+    const __m128i fa = _mm_castps_si128(az), fb = _mm_castps_si128(bz), fc = _mm_castps_si128(cz);
+    const __m128i and_f = _mm_and_si128(_mm_and_si128(fa, fb), fc), or_f = _mm_or_si128(_mm_or_si128(fa, fb), fc);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i onscreen = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(and_f, _mm_set1_epi32(2)), zero),
+                                              _mm_cmpeq_epi32(_mm_and_si128(or_f, _mm_set1_epi32(4)), zero));
+    const u32 in_m = u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(and_f, _mm_set1_epi32(252)), zero))));
+    const u32 fr_m = u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(front, onscreen))));
+    const u32 fl_m = u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(flat, onscreen))));
+    return u32(bits.by[bf][fr_m][in_m ^ 15] | bits.flat[fl_m]);
+  };
+
+  u32 out = ptr, kept = 0;
+  // One compaction step of the SPU loop: pack the kept triangles of q (cull bits m) and store
+  // them at the output position.
+  auto store_group = [&](const CullGroup& q, u32 m) {
+    const u32 mis = out & 15;
+    const __m128i packed = shuf(q.a, q.b, tab.pack1[m]), rest = shuf(q.b, q.b, tab.pack2[m]);
+    const __m128i old = lq(t, out);
+    stq(t, out, shuf(old, packed, tab.first[mis]));
+    stq(t, (s32(out) > lim2 ? scratch : out) + 16, shuf(packed, rest, tab.rot_out[mis]));
+    stq(t, (s32(out) > lim3 ? scratch : out) + 32, shuf(rest, rest, tab.rot_out[mis]));
+    const u32 n = 4 - __builtin_popcount(m);
+    kept += n;
+    out += 6 * n;
+  };
+
+  // Group k + 1 is read before group k's stores (they can reach its first bytes), groups 0 and 1
+  // before the fill stores, as in the SPU code's pipeline.
+  CullGroup cur = load_group(0);
+  const CullGroup second = load_group(1), none{_mm_setzero_si128(), _mm_setzero_si128()};
+  store_group(none, 15);  // the two pipeline-fill iterations
+  store_group(none, 15);
+  for (u32 k = 0; k < groups; ++k) {
+    const u32 m = cull_mask(cur) | (k + 1 == groups ? tail : 0);
+    const CullGroup after = k == 0 ? second : k + 1 < groups ? load_group(k + 1) : none;
+    store_group(cur, m);
+    cur = after;
+  }
+
+  // +0x4FB0..+0x4FE0: count to ctx+0x190, call +0x190 (ctx, aligned end).
+  const u32 n3 = 3 * kept;
+  ppu::v128 q = ops::load_ls(t, ctx + 0x190);
+  const u32 at = g[1].u32x[3] & 0xe;
+  q.u8x[15 - at] = u8(n3 >> 8);
+  q.u8x[14 - at] = u8(n3);
+  ops::store_ls(t, ctx + 0x190, q);
+  const ppu::v128 r18 = ops::load_ls(t, ctx + 0x50);
+  for (int k = 0; k < 4; ++k) g[4].u32x[k] = (r18.u32x[k] + 2 * n3 + 15) & ~15u;
+  g[80].vi = _mm_set1_epi32(s32(n3));
+  g[3] = g[81];
+  g[0] = ops::scalar(base + kCullAfter);
+  t.pc = base + kCullStoreEnd;
+  const u64 n = ++g_cull_native;
+  if (n == 1 || (n >= 65536 && (n & (n - 1)) == 0))
+    LOG_I("edge", "cull loop run natively %llu times (left to the SPU code %llu; ACVD_EDGE_CULL=0 turns it off)", (unsigned long long)n,
+          (unsigned long long)g_cull_declined.load());
+  return true;
+}
+
 // ---- dispatch ----
 struct Fn {
   u32 off, len;
@@ -576,7 +881,7 @@ struct Checked {
   u64 gen = 0;
   bool ok = false;
 };
-thread_local Checked t_checked[12];  // the hooked functions and their callees, both slots
+thread_local Checked t_checked[16];  // the hooked functions and their callees, both slots
 
 bool enabled() {
   static const bool on = [] {
@@ -610,6 +915,10 @@ bool call(Thread& t) {
   if (!enabled()) return false;
   const u32 pc = t.pc;
   const u32 off = pc >= kSlotB ? pc - kSlotB : pc - kSlotA;
+  if (off == kCullResume || off == kCullResume2) {
+    if (!cull_enabled() || !code_ok(t, pc - off + kCullOff, kCullLen, kCullHash)) return false;
+    return cull(t);  // sets t.pc itself (the call of +0x190)
+  }
   for (const Fn& f : kFns) {
     if (f.off != off) continue;
     if (!code_ok(t, pc, f.len, f.hash) || !f.run(t)) return false;
@@ -958,6 +1267,132 @@ int test_skin(Rig& g, u32 slot, std::mt19937& rng) {
   return bad ? 1 : 0;
 }
 
+// The cull loop: random contexts, index buffers and screen-space vertexes (snapped coordinates
+// that coincide, all clip flag combinations, extended-range numbers); the SPU code from +0x4AE0
+// to the call of +0x190 against the native loop; the whole LS and the registers r0, r1, r3, r4,
+// r80, r81 compared.
+int test_cull(Rig& g, u32 slot, std::mt19937& rng) {
+  constexpr u32 kCtx = 0x13000, kIdx = 0x14000, kVtx = 0x24000, kSp = 0x3fe00;
+  u64 cases = 0, tris_total = 0, kept_total = 0, bad = 0, declined = 0, declined_expected = 0;
+  double spu_s = 0, nat_s = 0, spu3 = 0, nat3 = 0;  // time of the runs that both did (all, plain numbers)
+  u64 tris3 = 0;
+  using clk = std::chrono::steady_clock;
+  std::uniform_real_distribution<float> u(0.0f, 1.0f);
+  Thread& ref = *g.ref;
+  Thread& nat = *g.nat;
+  {  // a random background for everything outside the job image
+    std::vector<u8> bg(kLsSize);
+    for (auto& b : bg) b = u8(rng());
+    std::memcpy(ref.ls, bg.data(), slot);
+    const u32 job_end = slot + (kSlotB - kSlotA);
+    if (job_end < kLsSize) std::memcpy(ref.ls + job_end, bg.data() + job_end, kLsSize - job_end);
+  }
+  while (tris_total < 3000000) {
+    const u32 tris = cases < 64 ? u32(cases) : rng() % 4 == 0 ? rng() % 16 : rng() % 1500;
+    const u32 ni = 3 * tris + (rng() % 4 == 0 ? rng() % 3 : 0);
+    const u32 nverts = 1 + rng() % 600;
+    const int kind = int(rng() % 4);  // 0 mixed, 1 small screen (many flat triangles), 2 edges, 3 plain
+    const u32 v0 = rng() % 16;
+    u8* c = ref.ls + kCtx;
+    for (u32 i = 0; i < 0x200; ++i) c[i] = u8(rng());
+    c[0x190] = u8(ni >> 8), c[0x191] = u8(ni);
+    put_be(c + 0x50, kIdx);
+    const bool misaligned = rng() % 64 == 0;
+    if (misaligned) put_be(c + 0x50, kIdx + 8);
+    for (u32 k = 0; k < 16; ++k) put_be(c + 16 + 4 * k, kVtx);
+    static const u8 kFmt[] = {0, 0, 0, 0, 1, 2, 3, 4, 6, 255, 5};
+    c[0x140] = kFmt[rng() % (cases < 64 ? 10 : 11)];
+    static const u32 kMode[] = {1, 2, 3, 1, 2, 3, 4, 0x80000001u};
+    const u32 mode = kMode[rng() % (cases < 64 ? 6 : 8)];
+    // Vertexes: x, y in pixels, clip flags, w.
+    auto coord = [&](float range) -> u32 {
+      if (kind == 2 && rng() % 3 == 0) return edge_float(rng);
+      if (kind == 0 && rng() % 32 == 0) return edge_float(rng);
+      const float f = kind == 1 ? float(rng() % 6) + (rng() % 2 ? 0.5f : u(rng)) : (u(rng) * 1.2f - 0.1f) * range;
+      return fbits(rng() % 8 == 0 ? std::floor(f) - 0.5f : f);
+    };
+    for (u32 i = 0; i < nverts + 16; ++i) {
+      u8* v = ref.ls + kVtx + 16 * i;
+      put_be(v, coord(1280.0f));
+      put_be(v + 4, coord(720.0f));
+      u32 flags = (rng() % 5 ? 2u : 0u) | (rng() % 8 == 0 ? 4u : 0u) | (rng() % 3 == 0 ? (rng() & 0xf8u) : 0u);
+      if (rng() % 64 == 0) flags = rng();
+      put_be(v + 8, flags);
+      put_be(v + 12, rng());
+    }
+    // Indexes, with repeats (degenerate triangles), and the bytes after them.
+    const u32 idx_bytes = 6 * tris + 64;
+    for (u32 i = 0; i < idx_bytes; i += 2) {
+      u32 x = rng() % nverts;
+      if (i >= 2 && rng() % 8 == 0) x = (u32(ref.ls[kIdx + i - 2]) << 8) | ref.ls[kIdx + i - 1];
+      if (rng() % 512 == 0) x = rng() & 0xffff;
+      ref.ls[kIdx + i] = u8(x >> 8), ref.ls[kIdx + i + 1] = u8(x);
+    }
+    for (int r = 0; r < 128; ++r)
+      for (int k = 0; k < 4; ++k) ref.gpr[r].u32x[k] = rng();
+    ref.gpr[80].u32x[3] = mode;
+    ref.gpr[81].u32x[3] = kCtx;
+    ref.gpr[82].u32x[3] = v0;
+    ref.gpr[126] = ops::scalar(slot);
+    ref.gpr[1] = ops::scalar(kSp);
+    std::memcpy(nat.ls, ref.ls, kLsSize);
+    std::memcpy(nat.gpr, ref.gpr, sizeof ref.gpr);
+    ref.pc = slot + kCullResume2;
+    nat.pc = slot + ((cases & 1) ? kCullResume : kCullResume2);
+    const bool expect = !misaligned && c[0x140] != 5 && mode >= 1 && mode <= 3;
+    const auto t0 = clk::now();
+    const bool ran = call(nat);
+    const auto t1 = clk::now();
+    if (!ran) {
+      ++declined;
+      if (!expect) ++declined_expected;
+      else if (bad++ < 5) std::printf("cull: case %llu: the native loop declined (mode %u, fmt %u)\n", (unsigned long long)cases, mode, c[0x140]);
+      ++cases;
+      continue;
+    }
+    if (!expect && bad++ < 5) std::printf("cull: case %llu: ran natively but should not have\n", (unsigned long long)cases);
+    const auto t2 = clk::now();
+    const bool done = run_to(ref, slot + kCullStoreEnd, 1u << 22);
+    spu_s += std::chrono::duration<double>(clk::now() - t2).count();
+    nat_s += std::chrono::duration<double>(t1 - t0).count();
+    if (kind == 3) {
+      spu3 += std::chrono::duration<double>(clk::now() - t2).count();
+      nat3 += std::chrono::duration<double>(t1 - t0).count();
+      tris3 += tris;
+    }
+    if (!done) {
+      std::printf("cull: the SPU code did not reach +0x190 (case %llu, %u triangles)\n", (unsigned long long)cases, tris);
+      return 1;
+    }
+    bool same = nat.pc == ref.pc;
+    for (int r : {0, 1, 3, 4, 80, 81}) same = same && std::memcmp(&nat.gpr[r], &ref.gpr[r], 16) == 0;
+    const bool ls_same = std::memcmp(nat.ls, ref.ls, kLsSize) == 0;
+    if ((!same || !ls_same) && bad++ < 5) {
+      std::printf("cull: case %llu: %u triangles, mode %u, fmt %u, kind %d: pc %05x/%05x, r80 %08x/%08x, regs %s\n",
+                  (unsigned long long)cases, tris, mode, c[0x140], kind, ref.pc, nat.pc, ref.gpr[80].u32x[3], nat.gpr[80].u32x[3],
+                  same ? "same" : "differ");
+      for (u32 a = 0; a < kLsSize; a += 16)
+        if (std::memcmp(nat.ls + a, ref.ls + a, 16)) {
+          std::printf("  LS %05x: SPU", a);
+          for (int k = 0; k < 16; ++k) std::printf(" %02x", ref.ls[a + k]);
+          std::printf("\n           native");
+          for (int k = 0; k < 16; ++k) std::printf(" %02x", nat.ls[a + k]);
+          std::printf("\n");
+          break;
+        }
+    }
+    kept_total += ref.gpr[80].u32x[3] / 3;
+    tris_total += tris;
+    ++cases;
+  }
+  std::printf("cull, slot %05x: %llu calls, %llu triangles (%llu kept), %llu declined (%llu as expected), %llu differ; "
+              "per 1000 triangles: SPU code %.1f us, native %.1f us (plain numbers: %.1f / %.1f)\n", slot,
+              (unsigned long long)cases, (unsigned long long)tris_total, (unsigned long long)kept_total,
+              (unsigned long long)declined, (unsigned long long)declined_expected, (unsigned long long)bad,
+              spu_s * 1e9 / double(tris_total), nat_s * 1e9 / double(tris_total), spu3 * 1e9 / double(tris3), nat3 * 1e9 / double(tris3));
+  return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int selftest(const std::string& eboot, u64 job_offset) {
@@ -1011,6 +1446,7 @@ int selftest(const std::string& eboot, u64 job_offset) {
     rc |= test_normalize(g, slot, rng);
     rc |= test_transform(g, slot, rng);
     rc |= test_skin(g, slot, rng);
+    rc |= test_cull(g, slot, rng);
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
   return rc;
