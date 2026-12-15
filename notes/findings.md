@@ -1319,3 +1319,25 @@ watch on given addresses).
   drift no longer tilts the view (vertical 0.23 → 0.05). Not yet felt in play: user to check.
 - eac64e6: tools/make_icon.ps1 makes local/acvd.ico from PS3_GAME/ICON0.PNG; the build embeds it
   when present. GDI+'s Icon class reads PNG entries below 256 px as noise, hence DIB entries there.
+
+## 2026-12-15: launcher back, for Verdict Day; what still blocks a release
+
+- src/launcher and src/prep restored from AC4's history (5710a71^) and made Verdict Day only:
+  disc BLUS31194 01.00 (EU BLES01898 refused with a reason), EBOOT.elf checked by SHA-256
+  (58242fdd..., 31446192 bytes; EBOOT.BIN d832c502...), 11 modules (libspurs_jq added at
+  0x0c800000), flashATRAC.pic and flashMP3.pic (adbd9934..., 69695 bytes). The Game update
+  (regulation) row is gone. Names: ACVD-Launcher.exe, acvd-prep/-recomp/-spurecomp, acvd.exe,
+  data/ppu_hooks.txt, Saved Games\ARMORED CORE VERDICT DAY, "ACVD Port" in Local AppData.
+  acvd-prep import checked on the real disc and EBOOT (a wrong EBOOT is refused); the modules
+  were not at hand (no decrypted .prx left), so a full import was not run. The launcher's window
+  was not opened.
+- Blockers for a release (the launcher regenerates everything on the player's PC):
+  1. Fresh `acvd-recomp emit` differs from local/gen/ppu in 11 files: 10 are diagnostics only
+     (probes; 221 line endings), but ppu_gen_100 carries a hand edit that changes behaviour, the
+     trophy-check bypass in f_0091f410 (dialog 30004). It must become a recompiler patch rule
+     (today's --patches rewrites immediates only) or an HLE fix.
+  2. No data/spu_manifest.txt for Verdict Day: a fresh setup runs all SPU code in the interpreter.
+     acvd-recomp/gen_spu_manifest.py exists, untested (no working python here).
+  3. No data/shader_manifest.txt: shaders compile while playing.
+  4. src/runtime/sdata.cpp holds the EDAT/SDAT keys, against the port's "no keys" rule (README,
+     launcher text): the scripts' SDATA needs another way (the player's decryption).

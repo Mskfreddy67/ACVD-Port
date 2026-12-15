@@ -135,3 +135,49 @@ if(ACVD_GEN_SRC)
   target_link_libraries(acvd PRIVATE acvd_ppu_gen acvd_spu_gen ac4_spu ac4_ppu ac4_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
                         synchronization hid setupapi)
 endif()
+
+# ---- preparation tool ----
+add_executable(acvd-prep
+  src/prep/main.cpp
+  src/prep/import.cpp
+  src/prep/prx.cpp
+  src/prep/sfo.cpp
+  src/prep/spu_records.cpp
+  ${AC4_UTF8_RC})
+target_link_libraries(acvd-prep PRIVATE ac4_common)
+target_compile_options(acvd-prep PRIVATE -Wall -Wextra)
+add_executable(ac4-prep ALIAS acvd-prep)
+
+# ---- launcher (players' setup and start; no game data or game-derived code) ----
+add_executable(acvd-launcher WIN32
+  src/launcher/main.cpp
+  src/launcher/setup.cpp
+  src/launcher/inputs.cpp
+  src/launcher/process.cpp
+  src/launcher/rpcs3.cpp
+  src/launcher/download.cpp
+  src/launcher/source.cpp
+  src/launcher/install.cpp
+  src/launcher/launcher.rc)
+# The launcher's file version (its properties): the numbers of VERSION, for its resource file only.
+string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" ac4_version_numbers "${AC4_VERSION}")
+set(acvd_launcher_rc_defs "AC4_VERSION_MAJOR=${CMAKE_MATCH_1};AC4_VERSION_MINOR=${CMAKE_MATCH_2};AC4_VERSION_PATCH=${CMAKE_MATCH_3}")
+if(EXISTS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+  list(APPEND acvd_launcher_rc_defs ACVD_HAVE_ICON)
+endif()
+set_source_files_properties(src/launcher/launcher.rc PROPERTIES COMPILE_DEFINITIONS "${acvd_launcher_rc_defs}")
+# A release launcher carries the port's sources (a zip of the exported tree, made by
+# tools/release/export.py) and unpacks them into its install folder (src/launcher/source.h).
+set(AC4_SOURCE_ZIP "" CACHE FILEPATH "Zip of the port's sources to embed in the launcher (releases)")
+if(AC4_SOURCE_ZIP)
+  file(TO_CMAKE_PATH "${AC4_SOURCE_ZIP}" ac4_source_zip)
+  file(WRITE ${CMAKE_BINARY_DIR}/launcher_source.rc "2 RCDATA \"${ac4_source_zip}\"\n")
+  target_sources(acvd-launcher PRIVATE ${CMAKE_BINARY_DIR}/launcher_source.rc)
+  set_source_files_properties(${CMAKE_BINARY_DIR}/launcher_source.rc PROPERTIES OBJECT_DEPENDS "${ac4_source_zip}")
+endif()
+target_include_directories(acvd-launcher PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 ole32 uuid advapi32)
+target_link_options(acvd-launcher PRIVATE -municode)
+target_compile_options(acvd-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+set_target_properties(acvd-launcher PROPERTIES OUTPUT_NAME ACVD-Launcher)
+add_executable(ac4-launcher ALIAS acvd-launcher)
