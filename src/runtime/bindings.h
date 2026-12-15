@@ -33,6 +33,9 @@ struct MouseSettings {
   double sensitivity_x = 1.0, sensitivity_y = 1.0;  // scale on raw counts: turning, looking up and down
   bool invert_x = false, invert_y = false;
   MouseMode mode = MouseMode::Stick;
+  // The stick deflection the slowest movement gets (past the game's dead zone), and the curve on
+  // the speed (below 1: small movements answer more strongly, for fine aim).
+  double deadzone = 0.2, curve = 0.65;
 };
 
 // Input codes: Windows virtual-key codes 1-255, mouse buttons kMouse + 0..4, wheel up/down.
