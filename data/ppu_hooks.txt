@@ -7,3 +7,5 @@
 0x01a57e04 setjmp   # stub -> 0x0018f708
 0x01a667e4 setjmp   # stub -> 0x0018f708
 0x0018f82c longjmp
+# Null-object guards (src/runtime/guest_guards.cpp).
+0x01172f4c skip_null_this   # AC model piece draw; this = 0 while the garage changes a part
