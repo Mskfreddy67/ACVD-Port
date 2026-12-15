@@ -125,7 +125,7 @@ void accept(Dlg* d) {
     case ui::DialogView::Question: finish(d, d->v.button == 1 ? 0 : 1); break;
     case ui::DialogView::Text:
       if (d->v.edit.empty()) {
-        d->v.text = "A name is required. Type text, then press Enter.";
+        d->v.text = "A name is required.";
         return;
       }
       finish(d, 1);
@@ -409,8 +409,7 @@ bool text_input(const std::string& prompt, const std::u16string& initial, u32 ma
   }
   Dlg d;
   d.v.kind = ui::DialogView::Text;
-  d.v.heading = "TEXT INPUT";
-  d.v.text = prompt;
+  for (char c : prompt) d.v.heading += char(std::toupper(static_cast<unsigned char>(c)));  // as the game's own headings
   d.v.edit = initial.substr(0, max_chars);
   d.v.edit_selected = !d.v.edit.empty();
   d.v.max_chars = max_chars;
@@ -486,7 +485,7 @@ bool confirm(const std::string& text) {
   }
   Dlg d;
   d.v.kind = ui::DialogView::Question;
-  d.v.heading = "SAVED DATA UTILITY";
+  d.v.heading = "CONFIRM";
   d.v.text = text;
   d.v.button = 0;  // YES
   LOG_I("sysdlg", "question '%s' shown", text.c_str());
@@ -507,7 +506,7 @@ void message(const std::string& text) {
   }
   Dlg d;
   d.v.kind = ui::DialogView::Message;
-  d.v.heading = "SAVED DATA UTILITY";
+  d.v.heading = "CAUTION";
   d.v.text = text;
   d.v.button = 0;
   LOG_I("sysdlg", "message '%s' shown", text.c_str());

@@ -5,7 +5,7 @@
 #include <xinput.h>
 #include <d3d11_1.h>
 #include <d2d1_1.h>
-#include <dwrite.h>
+#include <dwrite_1.h>
 
 #include <algorithm>
 #include <atomic>
@@ -379,9 +379,10 @@ Canvas canvas_for(int w, int h) {
   return c;
 }
 
-// System dialogs on the same canvas: a framed panel over the dimmed game, its heading and rule,
-// then the list (rows, the highlighted row's details), the question's or message's text, or the
-// text entry (prompt, typed text, on-screen keyboard, help); buttons at the bottom right.
+// System dialogs in the style of the game's own CAUTION / CONFIRM windows: a dark band across the
+// whole picture between two orange rules, the heading in blue in its top strip, the text (or list,
+// or the text entry with its on-screen keyboard) below, and the buttons centred at the bottom.
+// Canvas units; the band's x range is the centre column (the band itself is drawn edge to edge).
 struct Box {
   float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
   bool has(float x, float y) const { return x >= x0 && x < x1 && y >= y0 && y < y1; }
@@ -394,43 +395,65 @@ struct DialogLayout {
   Box buttons[2];
   int buttons_n = 0;
 };
-constexpr float kDlgRowPitch = 44, kDlgRowH = 37, kDlgKeyPitch = 46, kDlgKeyH = 40, kDlgButtonW = 160;
+constexpr float kDlgX0 = 340, kDlgX1 = 940, kDlgColumnX0 = 400, kDlgColumnX1 = 880;
+constexpr float kDlgHeadH = 26, kDlgBodyTop = 42, kDlgLineH = 19;
+constexpr float kDlgButtonW = 139, kDlgButtonH = 24, kDlgRowH = 26, kDlgRowPitch = 30, kDlgKeyH = 26, kDlgKeyPitch = 30;
+// Lines the body text takes at the body font (an estimate: about 9 units a character).
+int text_lines(const std::string& s) {
+  int n = 0;
+  for (size_t i = 0;;) {
+    size_t j = s.find('\n', i);
+    size_t len = (j == std::string::npos ? s.size() : j) - i;
+    n += std::max(1, int((float(len) * 9.0f + (kDlgX1 - kDlgX0) - 1) / (kDlgX1 - kDlgX0)));
+    if (j == std::string::npos) break;
+    i = j + 1;
+  }
+  return n;
+}
 DialogLayout dialog_layout(const DialogView& v) {
   DialogLayout L;
-  bool tall = v.kind == DialogView::List || v.kind == DialogView::Text;
-  L.panel = tall ? Box{190, 96, 1090, 664} : Box{290, 220, 990, 500};
-  float x0 = L.panel.x0 + 36, x1 = L.panel.x1 - 36;
-  L.heading = {x0, L.panel.y0 + 16, x1, L.panel.y0 + 56};
-  L.rule_y = L.panel.y0 + 64;
-  float by0 = L.panel.y1 - 58, by1 = by0 + kDlgRowH;
-  if (v.kind == DialogView::Message) {
-    L.buttons_n = 1;
-    L.buttons[0] = {x1 - kDlgButtonW, by0, x1, by1};
+  const float x0 = kDlgX0, x1 = kDlgX1;
+  const int key_rows = (int(v.keys.size()) + kDialogKeyCols - 1) / kDialogKeyCols;
+  float body = 0;
+  switch (v.kind) {
+    case DialogView::List: body = kDialogListRows * kDlgRowPitch + 46; break;
+    case DialogView::Question:
+    case DialogView::Message: body = float(text_lines(v.text)) * kDlgLineH; break;
+    case DialogView::Text: body = 24 + 30 + 12 + float(key_rows) * kDlgKeyPitch + 38; break;
+  }
+  const float h = kDlgBodyTop + body + 18 + kDlgButtonH + 20;
+  const float top = std::floor((kH - h) / 2);
+  L.panel = {x0, top, x1, top + h};
+  L.heading = {x0, top, x1, top + kDlgHeadH};
+  L.rule_y = top + kDlgHeadH;
+  const float y = top + kDlgBodyTop, by0 = L.panel.y1 - 20 - kDlgButtonH;
+  L.buttons_n = v.kind == DialogView::Message ? 1 : 2;
+  if (L.buttons_n == 1) {
+    L.buttons[0] = {kW / 2 - kDlgButtonW / 2, by0, kW / 2 + kDlgButtonW / 2, by0 + kDlgButtonH};
   } else {
-    L.buttons_n = 2;
-    L.buttons[0] = {x1 - 2 * kDlgButtonW - 10, by0, x1 - kDlgButtonW - 10, by1};
-    L.buttons[1] = {x1 - kDlgButtonW, by0, x1, by1};
+    for (int b = 0; b < 2; ++b) {
+      float cx = kW / 2 + (b ? 85.0f : -85.0f);
+      L.buttons[b] = {cx - kDlgButtonW / 2, by0, cx + kDlgButtonW / 2, by0 + kDlgButtonH};
+    }
   }
   switch (v.kind) {
     case DialogView::List: {
-      float top = L.rule_y + 16;
       int n = std::min(kDialogListRows, int(v.rows.size()) - v.scroll);
-      for (int i = 0; i < n; ++i) L.rows.push_back({x0, top + float(i) * kDlgRowPitch, x1 - 26, top + float(i) * kDlgRowPitch + kDlgRowH});
-      L.detail = {x0 + 14, top + kDialogListRows * kDlgRowPitch + 4, x1, by0 - 8};
+      for (int i = 0; i < n; ++i) L.rows.push_back({x0, y + float(i) * kDlgRowPitch, x1 - 26, y + float(i) * kDlgRowPitch + kDlgRowH});
+      L.detail = {x0 + 10, y + kDialogListRows * kDlgRowPitch + 4, x1, by0 - 8};
       break;
     }
     case DialogView::Question:
-    case DialogView::Message: L.text = {x0, L.rule_y + 16, x1, by0 - 10}; break;
+    case DialogView::Message: L.text = {x0, y, x1, y + body}; break;
     case DialogView::Text: {
-      L.text = {x0, L.rule_y + 12, x1, L.rule_y + 76};
-      L.edit = {x0, L.rule_y + 84, x1, L.rule_y + 126};
-      int n = int(v.keys.size()), cols = kDialogKeyCols, rows = (n + cols - 1) / cols;
-      float kw = (x1 - x0) / float(cols), ky = L.rule_y + 140;
-      for (int i = 0; i < n; ++i) {
-        float kx = x0 + float(i % cols) * kw, y = ky + float(i / cols) * kDlgKeyPitch;
-        L.keys.push_back({kx + 2, y, kx + kw - 2, y + kDlgKeyH});
+      L.text = {x0, y, x1, y + 20};
+      L.edit = {x0, y + 24, x1, y + 54};
+      const float kw = (x1 - x0) / float(kDialogKeyCols), ky = y + 66;
+      for (int i = 0; i < int(v.keys.size()); ++i) {
+        float kx = x0 + float(i % kDialogKeyCols) * kw, ty = ky + float(i / kDialogKeyCols) * kDlgKeyPitch;
+        L.keys.push_back({kx + 2, ty, kx + kw - 2, ty + kDlgKeyH});
       }
-      L.help = {x0, ky + float(rows) * kDlgKeyPitch + 6, x1, by0 - 6};
+      L.help = {x0, ky + float(key_rows) * kDlgKeyPitch + 2, x1, ky + float(key_rows) * kDlgKeyPitch + 36};
       break;
     }
   }
@@ -1014,9 +1037,11 @@ struct Gfx {
   IDWriteTextFormat *title = nullptr, *subtitle = nullptr, *label = nullptr, *value = nullptr, *small = nullptr, *help = nullptr,
                     *tab = nullptr, *button = nullptr;
   // System dialogs: heading, wrapped text, list rows, dates, on-screen keys.
-  IDWriteTextFormat *dlg_title = nullptr, *body = nullptr, *row = nullptr, *date = nullptr, *key = nullptr;
+  IDWriteTextFormat *dlg_title = nullptr, *body = nullptr, *row = nullptr, *date = nullptr, *key = nullptr, *dlg_button = nullptr,
+                    *dlg_help = nullptr;
   ID2D1SolidColorBrush* brush = nullptr;
   ID2D1LinearGradientBrush* select = nullptr;
+  ID2D1LinearGradientBrush* dlg_select = nullptr;  // the game's highlighted button: blue, lighter at the top
   ID3DDeviceContextState* state = nullptr;
 };
 Gfx g_gfx;
@@ -1071,17 +1096,24 @@ bool init_gfx(ID3D11Device* dev) {
   g_gfx.help = text_format(sans, 20, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
   g_gfx.tab = text_format(sans, 17, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
   g_gfx.button = text_format(serif, 25, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
-  g_gfx.dlg_title = text_format(serif, 34, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.body = text_format(sans, 19, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+  // System dialogs: the game's windows set everything in one plain sans, tracked out.
+  g_gfx.dlg_title = text_format(sans, 17, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+  g_gfx.dlg_button = text_format(sans, 15, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+  g_gfx.dlg_help = text_format(sans, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+  if (g_gfx.dlg_help) {
+    g_gfx.dlg_help->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    g_gfx.dlg_help->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+  }
+  g_gfx.body = text_format(sans, 14, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
   if (g_gfx.body) {
     g_gfx.body->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     g_gfx.body->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
   }
-  g_gfx.row = text_format(sans, 20, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.date = text_format(sans, 16, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  g_gfx.key = text_format(sans, 18, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+  g_gfx.row = text_format(sans, 14, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+  g_gfx.date = text_format(sans, 12, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  g_gfx.key = text_format(sans, 14, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
   if (!g_gfx.title || !g_gfx.subtitle || !g_gfx.label || !g_gfx.value || !g_gfx.small || !g_gfx.help || !g_gfx.tab || !g_gfx.button ||
-      !g_gfx.dlg_title || !g_gfx.body || !g_gfx.row || !g_gfx.date || !g_gfx.key)
+      !g_gfx.dlg_title || !g_gfx.body || !g_gfx.row || !g_gfx.date || !g_gfx.key || !g_gfx.dlg_button || !g_gfx.dlg_help)
     return false;
   g_gfx.dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_gfx.brush);
   D2D1_GRADIENT_STOP stops[2] = {{0, D2D1::ColorF(0.27f, 0.32f, 0.37f, 1)}, {1, D2D1::ColorF(0.10f, 0.12f, 0.15f, 1)}};
@@ -1091,7 +1123,12 @@ bool init_gfx(ID3D11Device* dev) {
     g_gfx.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}), sc, &g_gfx.select);
     sc->Release();
   }
-  if (!g_gfx.brush || !g_gfx.select) return false;
+  D2D1_GRADIENT_STOP blue[2] = {{0, D2D1::ColorF(0.11f, 0.47f, 0.75f, 1)}, {1, D2D1::ColorF(0.02f, 0.16f, 0.29f, 1)}};
+  if (SUCCEEDED(g_gfx.dc->CreateGradientStopCollection(blue, 2, &sc)) && sc) {
+    g_gfx.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}), sc, &g_gfx.dlg_select);
+    sc->Release();
+  }
+  if (!g_gfx.brush || !g_gfx.select || !g_gfx.dlg_select) return false;
   LOG_I("ui", "PC SETTINGS drawing ready (Direct2D; fonts %ls / %ls)", serif, sans);
   return true;
 }
@@ -1264,9 +1301,45 @@ std::wstring wide(const std::string& s) {
   MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
   return w;
 }
-void wtext(const std::wstring& w, IDWriteTextFormat* f, const Box& b, float g) {
+// Colours of the game's windows.
+const D2D1_COLOR_F kDlgBlue = {0.12f, 0.62f, 0.98f, 1}, kDlgOrange = {1.0f, 0.38f, 0.18f, 1}, kDlgRule = {0.66f, 0.25f, 0.11f, 1},
+                   kDlgText = {0.83f, 0.86f, 0.88f, 1}, kDlgDim = {0.50f, 0.53f, 0.56f, 1};
+
+void fill(float x0, float y0, float x1, float y1, D2D1_COLOR_F c) {
+  g_gfx.brush->SetColor(c);
+  g_gfx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), g_gfx.brush);
+}
+void hline(float x0, float x1, float y, D2D1_COLOR_F c) {
+  g_gfx.brush->SetColor(c);
+  g_gfx.dc->DrawLine({x0, y + 0.5f}, {x1, y + 0.5f}, g_gfx.brush, 1.0f);
+}
+void outline(const Box& b, float g) {
   color(g);
-  g_gfx.dc->DrawText(w.c_str(), UINT32(w.size()), f, D2D1::RectF(b.x0, b.y0, b.x1, b.y1), g_gfx.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  g_gfx.dc->DrawRectangle(D2D1::RectF(b.x0 + 0.5f, b.y0 + 0.5f, b.x1 - 0.5f, b.y1 - 0.5f), g_gfx.brush, 1.0f);
+}
+void dlg_selected(const Box& b) {
+  g_gfx.dlg_select->SetStartPoint({0, b.y0});
+  g_gfx.dlg_select->SetEndPoint({0, b.y1});
+  g_gfx.dc->FillRectangle(D2D1::RectF(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y1 - 1), g_gfx.dlg_select);
+}
+// Text as the game sets it, tracked out by `spacing`; `centred` puts the block (its widest line)
+// in the middle of the box, lines still starting at its left edge.
+void game_text(const std::wstring& w, IDWriteTextFormat* f, const Box& b, D2D1_COLOR_F col, float spacing, bool centred = false) {
+  IDWriteTextLayout* tl = nullptr;
+  if (w.empty() || b.x1 <= b.x0 || b.y1 <= b.y0 ||
+      FAILED(g_gfx.dw->CreateTextLayout(w.c_str(), UINT32(w.size()), f, b.x1 - b.x0, b.y1 - b.y0, &tl)))
+    return;
+  IDWriteTextLayout1* tl1 = nullptr;
+  if (SUCCEEDED(tl->QueryInterface(__uuidof(IDWriteTextLayout1), reinterpret_cast<void**>(&tl1)))) {
+    tl1->SetCharacterSpacing(0, spacing, 0, {0, UINT32(w.size())});
+    tl1->Release();
+  }
+  float x = b.x0;
+  DWRITE_TEXT_METRICS m{};
+  if (centred && SUCCEEDED(tl->GetMetrics(&m))) x += std::max(0.0f, (b.x1 - b.x0 - m.width) / 2);
+  g_gfx.brush->SetColor(col);
+  g_gfx.dc->DrawTextLayout({x, b.y0}, tl, g_gfx.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  tl->Release();
 }
 
 void draw_dialog(const DialogView& v, u32 w, u32 h) {
@@ -1274,66 +1347,69 @@ void draw_dialog(const DialogView& v, u32 w, u32 h) {
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
   dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
   dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  g_gfx.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));  // the game, dimmed, behind
-  dc->FillRectangle(D2D1::RectF(0, 0, float(w), float(h)), g_gfx.brush);
+  fill(0, 0, float(w), float(h), {0, 0, 0, 0.45f});  // the game, dimmed, behind
   Canvas c = canvas_for(int(w), int(h));
   dc->SetTransform(D2D1::Matrix3x2F::Scale(c.scale, c.scale) * D2D1::Matrix3x2F::Translation(c.ox, c.oy));
+  const float ex0 = -c.ox / c.scale, ex1 = (float(w) - c.ox) / c.scale;  // the picture's edges
   DialogLayout L = dialog_layout(v);
   const Box& p = L.panel;
-  g_gfx.brush->SetColor(D2D1::ColorF(0.035f, 0.04f, 0.05f, 0.97f));
-  dc->FillRectangle(D2D1::RectF(p.x0, p.y0, p.x1, p.y1), g_gfx.brush);
-  frame(p.x0, p.y0, p.x1, p.y1, 0.55f, 0.28f);
-  wtext(wide(v.heading), g_gfx.dlg_title, L.heading, 0.86f);
-  line(L.heading.x0, L.rule_y + 0.5f, L.heading.x1, L.rule_y + 0.5f, 0.62f);
+  fill(ex0, p.y0, ex1, p.y1, {0.012f, 0.016f, 0.024f, 0.94f});
+  fill(kDlgColumnX0, L.rule_y + 8, kDlgColumnX1, p.y1, {0.035f, 0.040f, 0.050f, 0.85f});
+  hline(ex0, ex1, p.y0, kDlgRule);
+  hline(ex0, ex1, L.rule_y, kDlgRule);
+  hline(ex0, ex1, L.rule_y + 8, {0.20f, 0.22f, 0.24f, 1});
+  hline(ex0, ex1, p.y1 - 1, {0.20f, 0.22f, 0.24f, 1});
+  game_text(wide(v.heading), g_gfx.dlg_title, L.heading, kDlgBlue, 1.5f);
   switch (v.kind) {
     case DialogView::List: {
       for (size_t i = 0; i < L.rows.size(); ++i) {
         int r = v.scroll + int(i);
         const Box& b = L.rows[i];
-        if (r == v.focus) selected_fill(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y1 - 1);
-        frame(b.x0, b.y0, b.x1, b.y1, 0.55f, 0.28f);
-        wtext(wide(v.rows[size_t(r)]), g_gfx.row, Box{b.x0 + 16, b.y0, b.x1 - 200, b.y1}, 0.86f);
-        if (size_t(r) < v.dates.size()) wtext(wide(v.dates[size_t(r)]), g_gfx.date, Box{b.x1 - 200, b.y0, b.x1 - 16, b.y1}, 0.62f);
+        if (r == v.focus) dlg_selected(b);
+        outline(b, r == v.focus ? 0.62f : 0.30f);
+        game_text(wide(v.rows[size_t(r)]), g_gfx.row, Box{b.x0 + 12, b.y0, b.x1 - 150, b.y1}, kDlgText, 1.0f);
+        if (size_t(r) < v.dates.size()) game_text(wide(v.dates[size_t(r)]), g_gfx.date, Box{b.x1 - 150, b.y0, b.x1 - 12, b.y1}, kDlgDim, 0.5f);
       }
       if (!L.rows.empty()) {
-        if (v.scroll > 0) triangle(L.rows.front().x1 + 13, L.rows.front().y0 + 12, 0, -1, 0.5f);
-        if (v.scroll + kDialogListRows < int(v.rows.size())) triangle(L.rows.back().x1 + 13, L.rows.back().y1 - 12, 0, 1, 0.5f);
+        if (v.scroll > 0) triangle(L.rows.front().x1 + 13, L.rows.front().y0 + 9, 0, -1, 0.5f);
+        if (v.scroll + kDialogListRows < int(v.rows.size())) triangle(L.rows.back().x1 + 13, L.rows.back().y1 - 9, 0, 1, 0.5f);
       }
-      if (v.focus >= 0 && size_t(v.focus) < v.details.size()) wtext(wide(v.details[size_t(v.focus)]), g_gfx.body, L.detail, 0.72f);
+      if (v.focus >= 0 && size_t(v.focus) < v.details.size()) game_text(wide(v.details[size_t(v.focus)]), g_gfx.body, L.detail, kDlgDim, 1.0f);
       break;
     }
     case DialogView::Question:
-    case DialogView::Message: wtext(wide(v.text), g_gfx.body, L.text, 0.86f); break;
+    case DialogView::Message: game_text(wide(v.text), g_gfx.body, L.text, kDlgText, 1.5f, true); break;
     case DialogView::Text: {
-      wtext(wide(v.text), g_gfx.body, L.text, 0.8f);
+      game_text(wide(v.text), g_gfx.body, L.text, kDlgOrange, 1.2f, true);  // what is missing, when OK was refused
       const Box& e = L.edit;
-      if (v.edit_selected) selected_fill(e.x0 + 1, e.y0 + 1, e.x1 - 1, e.y1 - 1);  // replaced by the first key
-      frame(e.x0, e.y0, e.x1, e.y1, 0.55f, 0.28f);
+      fill(e.x0, e.y0, e.x1, e.y1, v.edit_selected ? D2D1_COLOR_F{0.42f, 0.25f, 0.11f, 0.95f} : D2D1_COLOR_F{0.03f, 0.08f, 0.12f, 0.95f});
+      outline(e, 0.45f);
       std::wstring typed(v.edit.begin(), v.edit.end());
-      wtext(v.edit_selected ? typed : typed + L"_", g_gfx.row, Box{e.x0 + 16, e.y0, e.x1 - 110, e.y1}, 0.9f);
-      wtext(std::to_wstring(v.edit.size()) + L" / " + std::to_wstring(v.max_chars), g_gfx.date, Box{e.x1 - 110, e.y0, e.x1 - 16, e.y1}, 0.55f);
+      game_text(v.edit_selected ? typed : typed + L"_", g_gfx.row, Box{e.x0 + 14, e.y0, e.x1 - 90, e.y1}, {1, 1, 1, 1}, 1.5f);
+      game_text(std::to_wstring(v.edit.size()) + L" / " + std::to_wstring(v.max_chars), g_gfx.date, Box{e.x1 - 90, e.y0, e.x1 - 12, e.y1},
+                kDlgDim, 0.5f);
       for (size_t i = 0; i < L.keys.size(); ++i) {
         const Box& b = L.keys[i];
         bool on = int(i) == v.key;
-        if (on) selected_fill(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y1 - 1);
-        color(on ? 0.75f : 0.35f);
-        dc->DrawRectangle(D2D1::RectF(b.x0 + 0.5f, b.y0 + 0.5f, b.x1 - 0.5f, b.y1 - 0.5f), g_gfx.brush, 1.0f);
+        if (on) dlg_selected(b);
+        outline(b, on ? 0.62f : 0.28f);
         std::wstring label = v.keys[i] == u' ' ? L"SPACE" : std::wstring(1, wchar_t(v.keys[i]));
-        wtext(label, g_gfx.key, b, on ? 0.95f : 0.8f);
+        game_text(label, g_gfx.key, b, on ? D2D1_COLOR_F{1, 1, 1, 1} : kDlgText, 0.5f);
       }
-      wtext(L"Keyboard: type, BACKSPACE deletes, ENTER is OK, ESC goes back.  Controller: D-pad and A type, X deletes, "
-            L"Y adds a space, START is OK, B goes back.",
-            g_gfx.body, L.help, 0.58f);
+      game_text(L"Keyboard: type, Backspace deletes, Enter is OK, Esc cancels.\n"
+                L"Controller: D-pad and A type, X deletes, Y adds a space, START is OK, B cancels.",
+                g_gfx.dlg_help, L.help, kDlgDim, 0.5f);
       break;
     }
   }
-  static const char* const kNames[3][2] = {{"OK", "BACK"}, {"YES", "NO"}, {"OK", ""}};
+  static const char* const kNames[3][2] = {{"OK", "Cancel"}, {"Yes", "No"}, {"OK", ""}};
   const char* const* names = kNames[v.kind == DialogView::Question ? 1 : v.kind == DialogView::Message ? 2 : 0];
   for (int b = 0; b < L.buttons_n; ++b) {
     const Box& r = L.buttons[b];
-    if (v.button == b) selected_fill(r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1);
-    frame(r.x0, r.y0, r.x1, r.y1, 0.55f, 0.28f);
-    text(names[b], g_gfx.button, r.x0, r.y0, r.x1, r.y1, 0.86f);
+    if (v.button == b) dlg_selected(r);
+    else fill(r.x0, r.y0, r.x1, r.y1, {0, 0, 0, 0.9f});
+    outline(r, v.button == b ? 0.70f : 0.50f);
+    game_text(wide(names[b]), g_gfx.dlg_button, r, kDlgOrange, 1.2f);
   }
 }
 
