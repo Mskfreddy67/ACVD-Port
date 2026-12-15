@@ -3,6 +3,7 @@
 // bits).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <immintrin.h>
 
 #include "runtime/hle.h"
 #include "runtime/log.h"
@@ -18,6 +19,8 @@ s32 event_flag_set_from_spu(u32 id, u64 bits);
 }  // namespace rt::lv2
 
 namespace rt::spu {
+std::string pc_history();
+std::string ls_watch_history();
 
 constexpr u64 SYS_SPU_THREAD_EVENT_USER_KEY = 0xFFFFFFFF53505501ull;
 
@@ -120,7 +123,13 @@ bool stop_and_signal(Thread& t, u32 code) {
     case 0x100: {  // SYS_SPU_THREAD_STOP_YIELD
       u32 dummy;
       if (take_out_mbox(t, &dummy)) LOG_W("spu", "SPU %s: yield with outbound mailbox data 0x%x", t.name.c_str(), dummy);
-      SwitchToThread();
+      // A hint only (RPCS3 continues at once). Under Wine every SwitchToThread is a server-side
+      // NtYieldExecution (sched_yield + getrusage): ~20 % of the SPURS kernels' CPU in the AC Test
+      // spawn view (round 25), so only every 32nd yield reaches the host scheduler. With few logical
+      // processors every yield still goes to the host (a spinning SPU takes the time others need).
+      static const bool kFewCpus = res::host_processors() <= 8;
+      if (kFewCpus || (++t.yields & 31) == 0) SwitchToThread();
+      else _mm_pause();
       t.pc += 4;
       return true;
     }
@@ -188,6 +197,23 @@ bool stop_and_signal(Thread& t, u32 code) {
     default:
       LOG_E("spu", "SPU %s: unhandled stop code 0x%x at pc 0x%05x; stopping the thread", t.name.c_str(), code, t.pc);
       t.exit_status = code;
+      if (std::getenv("ACVD_LS_DUMP")) {  // W1 diag (round 13): what killed the thread (LS + registers for offline disassembly)
+        std::string rl;
+        for (int k = 0; k < 8; ++k) rl += ac4::strprintf(" r%d=%08x", k, t.gpr[k].u32x[3]);
+        LOG_E("spu", "SPU %s: dead at pc 0x%05x:%s", t.name.c_str(), t.pc, rl.c_str());
+        LOG_E("spu", "SPU %s: last blocks:%s", t.name.c_str(), pc_history().c_str());
+        LOG_E("spu", "SPU %s: ls stores:%s", t.name.c_str(), ls_watch_history().c_str());
+        std::string p = ac4::strprintf("ls_dead_%x.bin", t.id);
+        if (FILE* f = std::fopen(p.c_str(), "wb")) {
+          std::fwrite(t.ls, 1, 0x40000, f);
+          std::fclose(f);
+        }
+        p = ac4::strprintf("gpr_dead_%x.bin", t.id);
+        if (FILE* f = std::fopen(p.c_str(), "wb")) {
+          std::fwrite(t.gpr, 1, sizeof(t.gpr), f);
+          std::fclose(f);
+        }
+      }
       return false;
   }
 }

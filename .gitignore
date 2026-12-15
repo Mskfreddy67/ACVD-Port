@@ -27,3 +27,4 @@ tail_*
 *.suo
 Thumbs.db
 .DS_Store
+__pycache__/

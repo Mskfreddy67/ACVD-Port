@@ -96,6 +96,13 @@ void thread_dump() {
     u32 lr = t->call_lr ? t->call_lr : u32(t->ctx.lr);
     u32 sp = t->call_sp ? t->call_sp : u32(t->ctx.r[1]);
     const char* st = t->state == 0 ? "created" : t->state == 1 ? "running" : "exited";
+    // W1 diag: the libgcm "wait for frame" helper (LR 0x00f5b390) polls GCM label 0xff at
+    // 0x40300ff0; print the guest registers that hold the expected value and the game's counter.
+    if (lr == 0x00f5b390u) {
+      u32 r27 = u32(t->ctx.r[27]), r28 = u32(t->ctx.r[28]), r29 = u32(t->ctx.r[29]);
+      LOG_I("watchdog", "  waitframe 0x%x '%s': label255 0x%08x r27 0x%08x [r27] 0x%08x r28 0x%08x r29 0x%08x [r29] 0x%08x [r29+8] 0x%08x",
+            id, t->name.c_str(), ppu::r32(0x40300ff0), r27, ppu::r32(r27), r28, r29, ppu::r32(r29), ppu::r32(r29 + 8));
+    }
     if (call) {
       std::string wait_what;
       std::string_view c(call);

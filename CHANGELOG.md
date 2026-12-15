@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 (2026-12-15) — Tester package with the 60 fps and sun fixes
+
+- 60 fps everywhere: Workshop, AC Test and missions run at 60 fps with unchanged game speed; the
+  tester settings default to `display.fps = 60` (P2).
+- Sun glare no longer washes out the scene, matching the console reference (P3).
+- Tester package: updated README-TESTER.txt (60 fps everywhere, no feedback address; Make-Report
+  stays a local tool), hooks list ships the vsync/frame_dt hooks as text.
+
 ## Unreleased (since 0.8.0-acvd, to 2026-12-11)
 
 The game now gets past Setup into the World Menu, Workshop and Sortie, plays missions and the AC

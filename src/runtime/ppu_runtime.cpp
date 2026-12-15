@@ -2,10 +2,15 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <unordered_set>
+#include <unordered_map>
+#include <vector>
+#include <cstdlib>
 
 #include "common/file.h"
 #include "runtime/config.h"
@@ -32,11 +37,16 @@ extern const size_t g_func_count;
 namespace rt {
 namespace res {
 Stripe g_stripes[kStripes];
-std::atomic<u32> g_seq{0}, g_waiters{0};
+Seq g_seq;
+std::atomic<u32> g_sleepers{0};
+bool g_writer_diag = std::getenv("ACVD_SPU_PROF") != nullptr;
+std::atomic<u32> g_line_writer[kStripes];
 
 void notify_slow() {
-  g_seq.fetch_add(1, std::memory_order_seq_cst);
-  WakeByAddressAll(&g_seq);
+  g_seq.v.fetch_add(1, std::memory_order_seq_cst);
+  // A sleeper counts itself before WaitOnAddress compares g_seq: either it sees the new sequence
+  // and does not sleep, or this load sees it and wakes it (both sequentially consistent).
+  if (g_sleepers.load(std::memory_order_seq_cst)) WakeByAddressAll(&g_seq.v);
 }
 
 u32 host_processors() {
@@ -83,6 +93,7 @@ void watch_add(u32 begin, u32 size) {
   if (g_watch_ring.empty()) g_watch_ring.resize(1u << 20);
   g_watch.push_back({begin, begin + size});
   g_watch_ranges.store(int(g_watch.size()));
+  g_watch_ranges_fast.store(int(g_watch.size()), std::memory_order_relaxed);
 }
 void watch_record(char kind, u32 thread, u32 ea, bool ok, const u8* before, const u8* after) {
   WatchEntry e{};
@@ -134,13 +145,15 @@ void watch_dump(const std::string& path) {
 }
 
 void wait(u32 seq, u64 timeout_us) {
-  if (g_seq.load(std::memory_order_seq_cst) != seq) return;
+  if (g_seq.v.load(std::memory_order_seq_cst) != seq) return;
   if (timeout_us < 1000) {  // below the wait granularity: yield instead
     SwitchToThread();
     return;
   }
   u32 expected = seq;
-  WaitOnAddress(&g_seq, &expected, sizeof(expected), DWORD(std::min<u64>(timeout_us / 1000, 100)));
+  g_sleepers.fetch_add(1, std::memory_order_seq_cst);
+  WaitOnAddress(&g_seq.v, &expected, sizeof(expected), DWORD(std::min<u64>(timeout_us / 1000, 100)));
+  g_sleepers.fetch_sub(1, std::memory_order_seq_cst);
 }
 }  // namespace res
 namespace {
@@ -151,6 +164,32 @@ std::vector<HleImport> g_imports;
 std::mutex g_imp_mu;
 std::vector<std::pair<uintptr_t, u32>> g_host_sorted;  // host fn address -> guest address
 LARGE_INTEGER g_qpf, g_qpc0;
+
+// Round 28: timebase from the invariant TSC. Under Wine QueryPerformanceCounter goes to the unix side
+// (clock_gettime) and the QPC -> 79.8 MHz scaling took two 64-bit divisions: 1-4 % of the SPU threads
+// (decrementer reads, event polls). The first 250 ms use QPC; then one thread calibrates the TSC rate
+// against it and anchors the TSC formula at that instant (tb1 at tsc1), so the value continues where the
+// QPC formula was. ACVD_TB_QPC=1 keeps QPC for the whole run (A/B).
+struct TscTimebase {
+  u64 tsc0 = 0;                // TSC at g_qpc0
+  u64 tsc1 = 0, tb1 = 0;       // anchor of the TSC formula
+  u64 mult = 0;                // timebase ticks per TSC tick, 0.64 fixed point
+  std::atomic<int> state{0};   // 0 = QPC, 1 = calibrating, 2 = TSC ready, 3 = QPC for good
+};
+TscTimebase g_tsc_tb;
+
+bool invariant_tsc() {
+  int r[4];
+  __cpuid(r, int(0x80000000u));
+  if (u32(r[0]) < 0x80000007u) return false;
+  __cpuid(r, int(0x80000007u));
+  return (r[3] >> 8) & 1;
+}
+
+u64 qpc_timebase(u64 ticks) {
+  const u64 q = u64(g_qpf.QuadPart);
+  return (ticks / q) * 79800000ull + (ticks % q) * 79800000ull / q;
+}
 
 void dump_ctx(const ppu::Ctx& c, std::string& s) {
   for (int i = 0; i < 32; i += 4)
@@ -163,6 +202,28 @@ void dump_ctx(const ppu::Ctx& c, std::string& s) {
 std::string thread_desc() {
   PpuThread* t = cur_thread();
   return t ? ac4::strprintf("thread 0x%x '%s'", t->id, t->name.c_str()) : std::string("non-guest thread");
+}
+
+// --trace-hle: log each new (function, caller backchain) pair once per guest thread, including the
+// "noisy" sync calls the per-call trace hides, so a newly executed code path shows up as "callsite]".
+void note_callsite(const char* name, const ppu::Ctx& ctx) {
+  if (!cfg().trace_hle) return;
+  thread_local std::unordered_set<u64>* seen = nullptr;
+  if (!seen) seen = new std::unordered_set<u64>();
+  u32 lr = u32(ctx.lr);
+  u32 frames[4] = {};
+  u32 sp = u32(ctx.r[1]);
+  for (int d = 0; d < 4 && sp >= 0x00010000u && sp < 0xF0000000u && !(sp & 7); ++d) {
+    u32 next = u32(ppu::r64(sp));
+    if (next <= sp || next >= 0xF0000000u) break;
+    frames[d] = u32(ppu::r64(next + 16));
+    sp = next;
+  }
+  u64 h = u64(uintptr_t(name)) * 0x9E3779B97F4A7C15ull ^ lr;
+  for (u32 f : frames) h = h * 0x100000001B3ull ^ f;
+  if (!seen->insert(h).second) return;
+  LOG_I("callsite", "%s lr 0x%08x chain 0x%08x 0x%08x 0x%08x 0x%08x args 0x%llx 0x%llx [%s]", name, lr, frames[0], frames[1],
+        frames[2], frames[3], (unsigned long long)ctx.r[3], (unsigned long long)ctx.r[4], thread_desc().c_str());
 }
 
 LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
@@ -209,6 +270,24 @@ LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
       s += ac4::strprintf("  ctr: HLE import %s::%s\n", imp.module.c_str(), imp.name.c_str());
     }
     s += "  guest backtrace:" + guest_backtrace(c) + "\n";
+    {  // W1 r15: stack scan for return-address-like words, and the object in r31
+      u32 sp = u32(c.r[1]);
+      if (sp >= 0x00010000u && sp < 0xF0000000u && !(sp & 3)) {
+        s += "  stack scan:";
+        int n = 0;
+        for (u32 o = 0; o < 0x700 && n < 48; o += 4) {
+          u32 v = ppu::r32(sp + o);
+          if (v >= g_tab_base && v < g_tab_end && !(v & 3)) s += ac4::strprintf(" [+%x]%08x", o, v), ++n;
+        }
+        s += "\n";
+      }
+      u32 o31 = u32(c.r[31]);
+      if (o31 >= 0x10000u && o31 < 0xF0000000u) {
+        s += ac4::strprintf("  r31 obj %08x:", o31);
+        for (u32 o = 0; o < 0x50; o += 4) s += ac4::strprintf(" %08x", ppu::r32(o31 + o));
+        s += "\n";
+      }
+    }
   }
   fatal(s);
 }
@@ -220,6 +299,8 @@ void ppu_runtime_init() {
   if (!vm::alloc_fixed(vm::Area::Main, kHleCodeBase, kHleAreaEnd - kHleCodeBase)) fatal("cannot map HLE area");
   QueryPerformanceFrequency(&g_qpf);
   QueryPerformanceCounter(&g_qpc0);
+  g_tsc_tb.tsc0 = __rdtsc();
+  if (std::getenv("ACVD_TB_QPC") || !invariant_tsc()) g_tsc_tb.state.store(3);
   u32 lo = ~0u, hi = 0;
   for (size_t i = 0; i < ppu::g_func_count; ++i) {
     lo = std::min(lo, ppu::g_funcs[i].addr);
@@ -343,11 +424,12 @@ void icall(Ctx& ctx, u32 target) {
         LOG_I("input-callsite", "cellPadGetData call %u at 0x%08x lr=0x%08llx port=%llu in %s", n + 1, ctx.cia,
               (unsigned long long)ctx.lr, (unsigned long long)ctx.r[3], thread_desc().c_str());
     }
-    if (imp->lle_opd) {  // call into a natively run firmware module: the callee runs with its own TOC
+    if (imp->lle_opd) {  // call into a natively run firmware module (traced and/or with an argument tweak): the callee runs with its own TOC
+      if (imp->lle_pre) imp->lle_pre(ctx);
       if (cfg().trace_hle)
         LOG_I("lle", "%s::%s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) lr=0x%08llx in %s", imp->module.c_str(), imp->name.c_str(),
-            (unsigned long long)ctx.r[3], (unsigned long long)ctx.r[4], (unsigned long long)ctx.r[5], (unsigned long long)ctx.r[6],
-            (unsigned long long)ctx.r[7], (unsigned long long)ctx.lr, thread_desc().c_str());
+              (unsigned long long)ctx.r[3], (unsigned long long)ctx.r[4], (unsigned long long)ctx.r[5], (unsigned long long)ctx.r[6],
+              (unsigned long long)ctx.r[7], (unsigned long long)ctx.lr, thread_desc().c_str());
       ctx.r[2] = ppu::r32(imp->lle_opd + 4);
       u32 code = ppu::r32(imp->lle_opd);
       Fn f = find_function(code);
@@ -395,6 +477,7 @@ void icall(Ctx& ctx, u32 target) {
     }
 
     u64 a0 = ctx.r[3], a1 = ctx.r[4], a2 = ctx.r[5], a3 = ctx.r[6];
+    note_callsite(imp->name.c_str(), ctx);
     {
       CallScope scope(imp->name.c_str(), ctx);
       imp->fn(ctx);
@@ -447,6 +530,7 @@ void syscall(Ctx& ctx) {
   }
 
   u64 a0 = ctx.r[3], a1 = ctx.r[4], a2 = ctx.r[5], a3 = ctx.r[6];
+  note_callsite(e->name, ctx);
   {
     CallScope scope(e->name, ctx);
     e->fn(ctx);
@@ -471,14 +555,8 @@ void bad_switch(Ctx& ctx, u32 pc, u32 target) {
   fatal(s);
 }
 
-u64 timebase() {
-  // Cell timebase runs at 79.8 MHz.
-  LARGE_INTEGER now;
-  QueryPerformanceCounter(&now);
-  u64 ticks = u64(now.QuadPart - g_qpc0.QuadPart);
-  u64 q = u64(g_qpf.QuadPart);
-  u64 tb = (ticks / q) * 79800000ull + (ticks % q) * 79800000ull / q;
-
+namespace {
+void timebase_diag(u64 tb, s64 qpc) {
   static std::atomic<int> s_tb_logged{0};
   if (rt::g_draw_dropped_to_one.load(std::memory_order_relaxed)) {
     int count = s_tb_logged.load(std::memory_order_relaxed);
@@ -488,11 +566,50 @@ u64 timebase() {
         u64 delta_tb = s_prev_tb ? (tb - s_prev_tb) : 0;
         double delta_ms = s_prev_tb ? (double(delta_tb) / 79800.0) : 0.0;
         LOG_I("tb-diag", "timebase #%02d: tb=%llu ticks (delta=%llu ticks, %.4f ms, QPC=%lld)",
-              count + 1, tb, delta_tb, delta_ms, now.QuadPart);
+              count + 1, tb, delta_tb, delta_ms, qpc);
         s_prev_tb = tb;
       }
     }
   }
+}
+}  // namespace
+
+s64 timebase_drift() {  // TSC formula minus QPC formula now (0 while QPC is used); ACVD_TB_CHECK diag
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  const u64 tb = timebase();
+  return s64(tb - qpc_timebase(u64(now.QuadPart - g_qpc0.QuadPart)));
+}
+
+u64 timebase() {
+  // Cell timebase runs at 79.8 MHz.
+  int st = g_tsc_tb.state.load(std::memory_order_acquire);
+  if (__builtin_expect(st == 2, 1)) {
+    const u64 d = __rdtsc() - g_tsc_tb.tsc1;
+    const u64 tb = g_tsc_tb.tb1 + u64((unsigned __int128)d * g_tsc_tb.mult >> 64);
+    timebase_diag(tb, 0);
+    return tb;
+  }
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  const u64 tsc_now = __rdtsc();
+  u64 ticks = u64(now.QuadPart - g_qpc0.QuadPart);
+  u64 tb = qpc_timebase(ticks);
+  if (st == 0 && ticks >= u64(g_qpf.QuadPart) / 4 && g_tsc_tb.state.compare_exchange_strong(st, 1)) {
+    const u64 dtsc = tsc_now - g_tsc_tb.tsc0;
+    if (dtsc > tb && tb > 0) {  // TSC faster than 79.8 MHz: mult < 2^64
+      g_tsc_tb.mult = u64(((unsigned __int128)tb << 64) / dtsc);
+      g_tsc_tb.tsc1 = tsc_now;
+      g_tsc_tb.tb1 = tb;
+      g_tsc_tb.state.store(2, std::memory_order_release);
+      LOG_I("ppu", "timebase: invariant TSC, %.1f MHz (calibrated against QPC over %.0f ms)", double(dtsc) * 79.8 / double(tb),
+            double(tb) / 79800.0);
+    } else {
+      g_tsc_tb.state.store(3, std::memory_order_release);
+    }
+  }
+
+  timebase_diag(tb, now.QuadPart);
   return tb;
 }
 
@@ -555,7 +672,18 @@ bool store_conditional(Ctx& ctx, u32 ea, T v) {
       rt::res::watch_record('C', t ? t->id : 0, ea, ok, ok ? before : ctx.res_line, mem() + line);
     }
   }
-  if (ok) rt::res::notify();
+  if (ok) {
+    if (rt::res::g_writer_diag) {
+      rt::PpuThread* t = rt::cur_thread();
+      rt::res::note_writer(line, 'C', t ? t->id : 0);
+      static const u32 log_line = std::getenv("ACVD_LINE_LOG") ? u32(std::strtoul(std::getenv("ACVD_LINE_LOG"), nullptr, 16)) : 0;
+      static std::atomic<u32> logged{0};
+      static const double at = std::getenv("ACVD_EVLOG_AT") ? std::atof(std::getenv("ACVD_EVLOG_AT")) : 1e30;
+      if (line == log_line && rt::log_time() >= at && logged.fetch_add(1, std::memory_order_relaxed) < 6000)
+        LOG_I("evwait", "PPU stcx line %08x+%02x by %s lr %08llx", line, ea & 127, t ? t->name.c_str() : "?", (unsigned long long)ctx.lr);
+    }
+    rt::res::notify_after_rmw(line);
+  }
   return ok;
 }
 }  // namespace

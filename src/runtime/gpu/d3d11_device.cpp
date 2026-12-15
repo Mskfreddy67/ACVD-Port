@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -164,6 +165,29 @@ bool device_init(void* hwnd) {
   D3D11_FEATURE_DATA_D3D11_OPTIONS opt{};
   if (SUCCEEDED(g_dev.dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &opt, sizeof opt)))
     g_dev.no_overwrite_srv = opt.MapNoOverwriteOnDynamicBufferSRV;
+  {
+    // The loaded d3d11.dll is DXVK when its image holds a DXVK-only string; Wine's own d3d11 is a
+    // thin front for wined3d.dll (which Wine may load for other reasons, so its presence says nothing).
+    bool dxvk = false, wined3d = GetModuleHandleA("wined3d.dll") != nullptr;
+    char path[MAX_PATH] = "?";
+    if (HMODULE m = GetModuleHandleA("d3d11.dll")) {
+      GetModuleFileNameA(m, path, sizeof path);
+      const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+      const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(m) + dos->e_lfanew);
+      const char* base = reinterpret_cast<const char*>(m);
+      const size_t n = sizeof "DXVK_CONFIG" - 1;
+      const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+      for (unsigned s = 0; s < nt->FileHeader.NumberOfSections && !dxvk; ++s) {
+        if ((sec[s].Characteristics & IMAGE_SCN_MEM_DISCARDABLE) || memcmp(sec[s].Name, ".rdata", 6) != 0) continue;
+        const char* p = base + sec[s].VirtualAddress;
+        const size_t len = sec[s].Misc.VirtualSize;
+        for (size_t i = 0; i + n <= len && !dxvk; ++i)
+          if (p[i] == 'D' && std::memcmp(p + i, "DXVK_CONFIG", n) == 0) dxvk = true;
+      }
+    }
+    LOG_I("gpu", "D3D11 implementation: %s (d3d11.dll = %s)",
+          dxvk ? "DXVK" : wined3d ? "wined3d" : "native D3D11 driver", path);
+  }
   LOG_I("gpu", "D3D11 device on '%s' (%llu MB VRAM); no-overwrite maps of shader-resource buffers %s", name,
         (unsigned long long)(ad.DedicatedVideoMemory >> 20), g_dev.no_overwrite_srv ? "supported" : "not supported");
   if (hwnd) {
@@ -349,6 +373,21 @@ bool exclusive_mode_size(int* w, int* h) {
   return true;
 }
 
+namespace {
+std::condition_variable g_shot_cv;
+bool g_shot_waiting = false, g_shot_done = false, g_shot_ok = false;
+std::vector<u8> g_shot_rgba;
+u32 g_shot_w = 0, g_shot_h = 0;
+
+void serve_screenshot() {  // on the presenting thread
+  std::lock_guard lk(g_shot_mu);
+  if (!g_shot_waiting || g_shot_done) return;
+  g_shot_ok = read_back_texture(g_last, g_shot_rgba, g_shot_w, g_shot_h);
+  g_shot_done = true;
+  g_shot_cv.notify_all();
+}
+}  // namespace
+
 void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
   auto* c = g_dev.ctx;
   // Keep a copy for captures (same size as the source).
@@ -445,9 +484,24 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
     g_dev.swap->Present(0, display::present_flags());
     display::after_present(g_dev.swap);
   }
+  serve_screenshot();
 }
 
-bool read_back_last_frame(std::vector<u8>& rgba, u32& w, u32& h) { return read_back_texture(g_last, rgba, w, h); }
+// The immediate context belongs to the presenting thread (DXVK crashes when two threads use it): a
+// screenshot asked for on another thread is served there, right after the next present.
+bool read_back_last_frame(std::vector<u8>& rgba, u32& w, u32& h) {
+  std::unique_lock lk(g_shot_mu);
+  if (g_shot_waiting) return false;  // one request at a time
+  g_shot_waiting = true;
+  g_shot_done = false;
+  const bool served = g_shot_cv.wait_for(lk, std::chrono::seconds(3), [] { return g_shot_done; });
+  g_shot_waiting = false;
+  if (!served) return false;  // nothing presented for 3 s: no screenshot rather than a racing one
+  rgba = std::move(g_shot_rgba);
+  w = g_shot_w;
+  h = g_shot_h;
+  return g_shot_ok;
+}
 void request_shot(const std::string& path) {
   std::lock_guard lk(g_shot_mu);
   g_shot_path = path;

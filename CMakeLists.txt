@@ -77,6 +77,18 @@ target_link_libraries(acvd-spurecomp PRIVATE ac4_spu)
 target_compile_options(acvd-spurecomp PRIVATE -Wall -Wextra)
 add_executable(ac4-spurecomp ALIAS acvd-spurecomp)
 
+# ---- preparation of the player's inputs, settings defaults, feedback report (tester setup) ----
+add_executable(acvd-prep
+  src/prep/main.cpp
+  src/prep/import.cpp
+  src/prep/prx.cpp
+  src/prep/sfo.cpp
+  src/prep/spu_records.cpp
+  src/prep/tester.cpp
+  ${AC4_UTF8_RC})
+target_link_libraries(acvd-prep PRIVATE ac4_common dxgi)
+target_compile_options(acvd-prep PRIVATE -Wall -Wextra)
+
 # ---- recompiler ----
 add_executable(acvd-recomp
   src/recomp/main.cpp
@@ -104,6 +116,7 @@ if(ACVD_GEN_SRC)
     ${CMAKE_SOURCE_DIR}/src/runtime/hle/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/lv2/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/rsx/*.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/game/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/gpu/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/audio/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/media/*.cpp
@@ -117,8 +130,17 @@ if(ACVD_GEN_SRC)
   endif()
   add_library(acvd_spu_gen STATIC ${ACVD_SPU_GEN_SRC})
   target_include_directories(acvd_spu_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_compile_options(acvd_spu_gen PRIVATE -O2 ${AC4_CPU_FLAGS} -fno-strict-aliasing -w)
+  # -frounding-math: no constant folding of FA/FM under round-to-nearest (the SPU threads run with
+  # MXCSR round-to-zero), as the development AOT library is built (spu_aot16.sh since round 23).
+  target_compile_options(acvd_spu_gen PRIVATE -O2 ${AC4_CPU_FLAGS} -fno-strict-aliasing -frounding-math -w)
   add_library(ac4_spu_gen ALIAS acvd_spu_gen)
+  # A prebuilt SPU AOT library (game-derived too) can stand in for local/gen/spu.
+  set(ACVD_SPU_LIB "" CACHE FILEPATH "Prebuilt SPU AOT static library; replaces acvd_spu_gen when set")
+  if(ACVD_SPU_LIB)
+    set(ACVD_SPU_GEN_LINK ${ACVD_SPU_LIB})
+  else()
+    set(ACVD_SPU_GEN_LINK acvd_spu_gen)
+  endif()
 
   add_executable(acvd ${ACVD_RT_SRC} ${AC4_UTF8_RC} src/runtime/game.rc)
   if(NOT AC4_DEV)  # players' builds open no console window (the run log holds every message)
@@ -126,7 +148,10 @@ if(ACVD_GEN_SRC)
   endif()
   target_include_directories(acvd PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_compile_options(acvd PRIVATE ${AC4_CPU_FLAGS} -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -g)
+  if(ACVD_SPU_LIB)
+    target_compile_definitions(acvd PRIVATE ACVD_SPU_DUAL=1)
+  endif()
   # Whole-archive: the function table references everything anyway; keeps HLE registrars alive.
-  target_link_libraries(acvd PRIVATE acvd_ppu_gen acvd_spu_gen ac4_spu ac4_ppu ac4_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
+  target_link_libraries(acvd PRIVATE acvd_ppu_gen ${ACVD_SPU_GEN_LINK} ac4_spu ac4_ppu ac4_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
                         synchronization hid setupapi)
 endif()

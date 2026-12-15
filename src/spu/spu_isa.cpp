@@ -106,8 +106,15 @@ u32 branch_target(Op op, u32 w, u32 pc) {
   return (absolute ? u32(s16 << 2) : pc + u32(s16 << 2)) & (kLsSize - 4);
 }
 
-Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns) {
+Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns, std::vector<u32>* split_points,
+                     const std::vector<u32>* force_split) {
   Chunk c;
+  auto forced = [&](u32 pc) {
+    if (!force_split) return false;
+    for (u32 x : *force_split)
+      if (x == pc) return true;
+    return false;
+  };
   c.entry = entry & (kLsSize - 4);
   std::set<u32> seen, calls, rets;
   std::vector<u32> work{c.entry};
@@ -115,6 +122,10 @@ Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns) {
     u32 pc = work.back();
     work.pop_back();
     while (pc < kLsSize && !seen.count(pc) && seen.size() < max_insns) {
+      if (pc != c.entry && forced(pc)) {
+        if (split_points) split_points->push_back(pc);
+        break;
+      }
       u32 w = ls_word(ls, pc);
       Op op = decode(w);
       Flow f = flow(op);
@@ -123,13 +134,26 @@ Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns) {
       seen.insert(pc);
       bool cont = true;
       switch (f) {
-        case Flow::Jump:
-          work.push_back(branch_target(op, w, pc));
+        case Flow::Jump: {
+          const u32 tgt = branch_target(op, w, pc);
+          if (split_points && (tgt > pc || forced(tgt))) {
+            split_points->push_back(tgt);
+            cont = false;
+            break;
+          }
+          work.push_back(tgt);
           cont = false;
           break;
-        case Flow::CondJump:
-          work.push_back(branch_target(op, w, pc));
+        }
+        case Flow::CondJump: {
+          const u32 tgt = branch_target(op, w, pc);
+          if (split_points && (tgt > pc || forced(tgt))) {
+            split_points->push_back(tgt);
+            break;  // fall through in this chunk; the target is a new chunk
+          }
+          work.push_back(tgt);
           break;
+        }
         case Flow::Call:
           calls.insert(branch_target(op, w, pc));
           rets.insert(pc + 4);

@@ -22,12 +22,13 @@ const auto g_t0 = std::chrono::steady_clock::now();
 
 bool is_verbose_chan(const char* chan) {
   if (!chan) return false;
+  // W1 diag: "dump" (the watchdog's RSX/SPU state) is always logged; it is the tool that names a
+  // stopped FIFO host thread, and --verbose-diag also turns on the per-send traces that change timing.
   return std::strcmp(chan, "sync-sig") == 0 ||
          std::strcmp(chan, "state-watch") == 0 ||
          std::strcmp(chan, "tb-diag") == 0 ||
          std::strcmp(chan, "call-trace") == 0 ||
          std::strcmp(chan, "state-mgr") == 0 ||
-         std::strcmp(chan, "dump") == 0 ||
          std::strcmp(chan, "spu0-sec") == 0;
 }
 

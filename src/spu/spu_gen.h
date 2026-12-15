@@ -8,9 +8,17 @@ namespace rt::spu {
 struct Thread;
 }
 
+// Chunk functions chain to each other with musttail, so they use clang's preserve_none convention:
+// no callee-saved registers, no per-chunk save/restore of xmm6-15 / rbx / rbp / r12-r15.
+#if defined(__clang__) && defined(__x86_64__)
+#define SPU_CHUNK_CC __attribute__((preserve_none))
+#else
+#define SPU_CHUNK_CC
+#endif
+
 namespace spu_gen {
 
-using ChunkFn = bool (*)(rt::spu::Thread&);  // false: the SPU thread must stop
+using ChunkFn = bool (* SPU_CHUNK_CC)(rt::spu::Thread&);  // false: the SPU thread must stop
 
 struct Chunk {
   u32 entry;
@@ -24,3 +32,10 @@ extern const Chunk g_chunks[];
 extern const u32 g_chunk_count;
 
 }  // namespace spu_gen
+
+// AVX-512 (32 vector registers) variant of the same chunks, generated with SPU_GEN_NS=spu_gen_avx512;
+// selected at runtime when the CPU supports it (ACVD_SPU_DUAL), baseline x86-64-v3 otherwise.
+namespace spu_gen_avx512 {
+extern const spu_gen::Chunk g_chunks[];
+extern const u32 g_chunk_count;
+}  // namespace spu_gen_avx512

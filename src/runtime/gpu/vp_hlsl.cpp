@@ -166,10 +166,10 @@ class Emitter {
       if (!m.empty()) out += dst + "." + m + " = " + val + "." + m + "; ";
       return out;
     }
-    std::string ccr = "cc[" + std::to_string(in.cc_reg()) + "].";
+    std::string ccr = snap_cc_ ? "ccs." : "cc[" + std::to_string(in.cc_reg()) + "].";
     for (int c = 0; c < 4; ++c) {
       if (!(mask & (8 >> c))) continue;
-      out += "if (" + cond_expr(ccr + kComp[in.cc_swz(c)], in.cond()) + ") " + dst + "." + kComp[c] + " = " + val + "." +
+      out += "[branch] if (" + cond_expr(ccr + kComp[in.cc_swz(c)], in.cond()) + ") " + dst + "." + kComp[c] + " = " + val + "." +
              kComp[c] + "; ";
     }
     return out;
@@ -256,6 +256,10 @@ class Emitter {
     if (vop != V_NOP) out += "s0 = " + src(in, 0) + "; s1 = " + src(in, 1) + "; ";
     if (vop != V_NOP || sca_alu) out += "s2 = " + src(in, 2) + "; ";
     std::string writes;
+    // The condition is tested once, before any write: an instruction that also updates the CC register
+    // tests its components from a snapshot, so a later write does not see an earlier one's CC result.
+    snap_cc_ = in.cond_test() && in.cond_update();
+    if (snap_cc_) out += "ccs = cc[" + std::to_string(in.cc_reg()) + "]; ";
     if (vop == V_ARL) {
       writes += write(in, "a[" + std::to_string(in.vec_dst_tmp() & 1) + "]", "int4(floor(s0))", in.vec_mask());
     } else if (vop != V_NOP) {
@@ -297,6 +301,7 @@ class Emitter {
  private:
   VpInfo* info_;
   u32 max_r_ = 0;
+  bool snap_cc_ = false;
 };
 
 }  // namespace
@@ -411,7 +416,7 @@ std::string vp_to_hlsl(const u32* slots, u32 start, VpInfo* info) {
   s += "  float4 o[16];\n  [unroll] for (int oi = 0; oi < 16; ++oi) o[oi] = float4(0, 0, 0, 1);\n";
   s += "  float4 cc[2] = { float4(0, 0, 0, 0), float4(0, 0, 0, 0) };\n";
   s += "  int4 a[2] = { int4(0, 0, 0, 0), int4(0, 0, 0, 0) };\n";
-  s += "  float4 s0 = 0, s1 = 0, s2 = 0, vres = 0, sres = 0;\n";
+  s += "  float4 s0 = 0, s1 = 0, s2 = 0, vres = 0, sres = 0, ccs = 0;\n";
   s += body;
   // RSX viewport transform, then D3D NDC for the render target (y down in memory = y up in NDC).
   s += "  VsOut res;\n";

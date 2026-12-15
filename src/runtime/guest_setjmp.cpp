@@ -6,6 +6,7 @@
 
 #include "ppu/ppu_recomp.h"
 #include "runtime/log.h"
+#include "runtime/ppu_runtime.h"
 
 namespace ppu {
 namespace {
@@ -44,7 +45,8 @@ void hook_longjmp(Ctx& ctx, Fn orig) {
   u32 buf = u32(ctx.r[3]);
   static std::atomic<u32> logged{0};
   if (logged.fetch_add(1) < 20)
-    LOG_I("ppu", "guest longjmp to 0x%08x (value %d) from 0x%08x", buf, int(s32(ctx.r[4])), u32(ctx.lr));
+    LOG_I("ppu", "guest longjmp to 0x%08x (value %d) from 0x%08x chain%s", buf, int(s32(ctx.r[4])), u32(ctx.lr),
+          rt::guest_backtrace(ctx).c_str());
   for (size_t i = t_sj.size(); i-- > 0;) {
     if (t_sj[i].buf != buf) continue;
     t_pending_buf = buf;
