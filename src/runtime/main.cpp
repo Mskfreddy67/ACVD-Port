@@ -7,13 +7,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
+#include <vector>
 
 #include "ac4_version.h"  // AC4_VERSION (generated from VERSION)
 #include "common/file.h"
@@ -36,12 +40,14 @@
 #include "runtime/lv2/lv2.h"
 #include "runtime/lv2/memory.h"
 #include "runtime/log.h"
+#include "runtime/w1diag.h"
 #include "runtime/memory.h"
 #include "runtime/ppu_runtime.h"
 #include "runtime/ppu_thread.h"
 #include "runtime/profiler.h"
 #include "runtime/spurs_jq_diag.h"
 #include "runtime/reservation.h"
+#include "runtime/vfs.h"
 
 namespace rt {
 Config& cfg() {
@@ -53,10 +59,12 @@ std::string audio_report();  // cellAudio.cpp: output statistics since the last 
 void lv2_init();  // lv2 subsystems that need setup after memory/loader
 namespace lv2 {
 void spu_dump();
+void spu_ls_dump_all();
 void spu_log_second(double now);
 void sync_dump();
 }
 void lwmutex_dump();
+s32 sdata_open_by_fd(u32 fd, u64 offset, u32* out_fd);  // hle/sys_fs.cpp (cellFsSdataOpenByFd)
 namespace gpu {
 extern std::atomic<int> g_capture_requests;
 }
@@ -84,6 +92,240 @@ void prune_runs(const fs::path& runs, unsigned keep) {
     ac4::guard_write(dirs[i]);
     fs::remove_all(dirs[i], ec);
   }
+}
+
+// --control FILE: commands appended to FILE while the game runs, one per line (scripted input for
+// automated runs; every command is logged with its time):
+//   pad BUTTON[+BUTTON...] [MS]   hold pad buttons on port 0 (cross circle square triangle start
+//                                 select up down left right l1 r1 l2 r2 l3 r3), default 200 ms
+//   key NAME [MS]                 a key press through the window (system dialogs, PC SETTINGS):
+//                                 names as in the settings file (Enter, Escape, Up, ...) or a letter
+//   shot PATH                     save the last presented frame as PNG
+//   memscan / memnext / memset / memw / memfind / memdump   dev aids: guest memory search, poke and dump
+//   quit                          stop the run
+std::string g_control_path;
+std::streamoff g_control_pos = 0;
+struct PendingKeyUp {
+  u32 vk;
+  std::chrono::steady_clock::time_point at;
+};
+std::vector<PendingKeyUp> g_key_ups;
+
+LPARAM key_lparam(u32 vk, bool up) {
+  LPARAM lp = 1 | (LPARAM(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) << 16);
+  if (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME ||
+      vk == VK_END || vk == VK_INSERT || vk == VK_DELETE)
+    lp |= LPARAM(1) << 24;
+  if (up) lp |= (LPARAM(1) << 30) | (LPARAM(1) << 31);
+  return lp;
+}
+
+// Runs the commands added since the previous call; true when "quit" was read.
+bool control_poll(double el) {
+  auto now = std::chrono::steady_clock::now();
+  HWND hwnd = HWND(gpu::window_handle());
+  for (auto it = g_key_ups.begin(); it != g_key_ups.end();) {
+    if (now >= it->at) {
+      if (hwnd) PostMessageW(hwnd, WM_KEYUP, it->vk, key_lparam(it->vk, true));
+      it = g_key_ups.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (g_control_path.empty()) return false;
+  std::ifstream f(g_control_path, std::ios::binary);
+  if (!f) return false;
+  f.seekg(0, std::ios::end);
+  std::streamoff end = f.tellg();
+  if (end < g_control_pos) g_control_pos = 0;  // the file was replaced
+  if (end == g_control_pos) return false;
+  f.seekg(g_control_pos);
+  std::string chunk(size_t(end - g_control_pos), '\0');
+  f.read(chunk.data(), std::streamsize(chunk.size()));
+  size_t last_nl = chunk.rfind('\n');
+  if (last_nl == std::string::npos) return false;  // wait for a complete line
+  g_control_pos += std::streamoff(last_nl + 1);
+  chunk.resize(last_nl + 1);
+  std::istringstream lines(chunk);
+  bool quit = false;
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::istringstream ws(line);
+    std::string cmd, arg;
+    ws >> cmd >> arg;
+    if (cmd.empty() || cmd[0] == '#') continue;
+    u32 ms = 200;
+    if (std::string m; ws >> m) ms = u32(std::strtoul(m.c_str(), nullptr, 10));
+    if (cmd == "pad") {
+      static const struct { const char* n; u16 d1, d2; } kButtons[] = {
+          {"select", 0x1, 0}, {"l3", 0x2, 0}, {"r3", 0x4, 0}, {"start", 0x8, 0}, {"up", 0x10, 0}, {"right", 0x20, 0},
+          {"down", 0x40, 0}, {"left", 0x80, 0}, {"l2", 0, 0x1}, {"r2", 0, 0x2}, {"l1", 0, 0x4}, {"r1", 0, 0x8},
+          {"triangle", 0, 0x10}, {"circle", 0, 0x20}, {"cross", 0, 0x40}, {"square", 0, 0x80}};
+      u16 d1 = 0, d2 = 0;
+      bool ok = !arg.empty();
+      std::istringstream parts(arg);
+      for (std::string b; std::getline(parts, b, '+');) {
+        bool found = false;
+        for (const auto& k : kButtons)
+          if (b == k.n) d1 |= k.d1, d2 |= k.d2, found = true;
+        ok = ok && found;
+      }
+      if (!ok) {
+        LOG_W("control", "[%.2fs] unknown pad button in '%s'", el, line.c_str());
+        continue;
+      }
+      pad_inject(d1, d2, ms);
+      LOG_I("control", "[%.2fs] pad %s for %u ms (d1=0x%04x d2=0x%04x)", el, arg.c_str(), ms, d1, d2);
+    } else if (cmd == "stick") {  // "stick lx,ly,rx,ry [ms]": 0..255 (128 centre, y down), '-' leaves an axis alone
+      int v[4] = {-1, -1, -1, -1}, n = 0;
+      std::istringstream parts(arg);
+      for (std::string a; n < 4 && std::getline(parts, a, ','); ++n) v[n] = a == "-" || a.empty() ? -1 : std::atoi(a.c_str());
+      if (n != 4) {
+        LOG_W("control", "[%.2fs] stick needs lx,ly,rx,ry in '%s'", el, line.c_str());
+        continue;
+      }
+      stick_inject(v[0], v[1], v[2], v[3], ms);
+      LOG_I("control", "[%.2fs] stick %d,%d,%d,%d for %u ms", el, v[0], v[1], v[2], v[3], ms);
+    } else if (cmd == "key") {
+      u32 vk = arg.size() == 1 && std::isalnum(u8(arg[0])) ? u32(std::toupper(u8(arg[0]))) : bindings::key_code(arg);
+      if (!vk || vk >= 0x100 || !hwnd) {
+        LOG_W("control", "[%.2fs] cannot press key '%s'", el, arg.c_str());
+        continue;
+      }
+      PostMessageW(hwnd, WM_KEYDOWN, vk, key_lparam(vk, false));
+      g_key_ups.push_back({vk, now + std::chrono::milliseconds(ms)});
+      LOG_I("control", "[%.2fs] key %s (vk 0x%02x) for %u ms", el, arg.c_str(), vk, ms);
+    } else if (cmd == "shot") {
+      std::vector<u8> rgba;
+      u32 w = 0, h = 0;
+      if (gpu::read_back_last_frame(rgba, w, h) && gpu::write_png(arg, w, h, rgba))
+        LOG_I("control", "[%.2fs] saved screenshot (%ux%u) to %s", el, w, h, arg.c_str());
+      else
+        LOG_W("control", "[%.2fs] screenshot to %s failed", el, arg.c_str());
+    } else if (cmd == "lsdump") {
+      lv2::spu_ls_dump_all();
+    } else if (cmd == "rtlog") {
+      int n = std::clamp(std::atoi(arg.c_str()), 1, 30);
+      rsx::rtlog_request(n);
+      LOG_I("control", "[%.2fs] frame report for %d frame(s)", el, n);
+    } else if (cmd == "rtdump") {
+      u32 off = arg.size() >= 6 ? u32(std::strtoul(arg.c_str(), nullptr, 16)) : 0;
+      int n = off ? 1 : std::clamp(std::atoi(arg.c_str()), 1, 4);
+      rsx::rtdump_request(n, off);
+      LOG_I("control", "[%.2fs] surface dumps for %d frame(s) %s", el, n, arg.c_str());
+    } else if (cmd == "memfind") {  // dev: "memfind w0,w1,..." (hex big-endian words) in main and local memory
+      std::vector<u32> pat;
+      std::istringstream parts(arg);
+      for (std::string w; std::getline(parts, w, ',');) pat.push_back(u32(std::strtoul(w.c_str(), nullptr, 16)));
+      u32 hits = 0;
+      for (u64 base : {0x00010000ull, 0xC0000000ull})
+        for (u64 a = base; a < (base == 0xC0000000ull ? 0xD0000000ull : 0x40000000ull) && hits < 32; a += 0x10000)
+          if (!pat.empty() && vm::committed(u32(a), 0x10000))
+            for (u32 o = 0; o + 4 * pat.size() <= 0x10000 && hits < 32; o += 4) {
+              bool ok = true;
+              for (size_t k = 0; k < pat.size() && ok; ++k) ok = ppu::r32(u32(a + o + 4 * k)) == pat[k];
+              if (ok) {
+                LOG_I("control", "memfind %s at %08x", arg.c_str(), u32(a + o));
+                if (hits < 4)
+                  for (u32 r = u32(a + o) - 0x40; r < u32(a + o) + 0x40; r += 32) {
+                    std::string line;
+                    for (u32 k = 0; k < 32; k += 4)
+                      line += vm::committed(r + k, 4) ? ac4::strprintf(" %08x", ppu::r32(r + k)) : std::string(" --------");
+                    LOG_I("control", "  %08x:%s", r, line.c_str());
+                  }
+                ++hits;
+              }
+            }
+      LOG_I("control", "[%.2fs] memfind %s: %u hit(s)", el, arg.c_str(), hits);
+    } else if (cmd == "memscan" || cmd == "memnext" || cmd == "memset") {
+      // dev (round 29): value search in main memory. "memscan u32|u16|f32,VALUE" starts a candidate list,
+      // "memnext VALUE" keeps the candidates that hold VALUE now, "memset VALUE" writes VALUE to all of them (<= 64).
+      static std::vector<u32> cand;
+      static int width = 4;
+      static bool is_f32 = false;
+      std::string v = arg;
+      if (cmd == "memscan") {
+        size_t c = arg.find(',');
+        std::string ty = arg.substr(0, c);
+        v = c == std::string::npos ? "" : arg.substr(c + 1);
+        width = ty == "u16" ? 2 : 4;
+        is_f32 = ty == "f32";
+      }
+      u32 want = 0;
+      if (is_f32) {
+        float fv = std::strtof(v.c_str(), nullptr);
+        std::memcpy(&want, &fv, 4);
+      } else {
+        want = u32(std::strtoul(v.c_str(), nullptr, 0));
+      }
+      auto rd = [&](u32 a) { return width == 2 ? u32(ppu::r16(a)) : ppu::r32(a); };
+      if (cmd == "memscan") {
+        cand.clear();
+        for (u64 a = 0x00010000ull; a < 0x40000000ull; a += 0x10000)
+          if (vm::committed(u32(a), 0x10000))
+            for (u32 o = 0; o < 0x10000; o += u32(width))
+              if (rd(u32(a + o)) == want) cand.push_back(u32(a + o));
+      } else if (cmd == "memnext") {
+        std::vector<u32> keep;
+        for (u32 a : cand)
+          if (vm::committed(a, 4) && rd(a) == want) keep.push_back(a);
+        cand.swap(keep);
+      } else if (cand.size() <= 64) {
+        for (u32 a : cand)
+          if (vm::committed(a, 4)) width == 2 ? ppu::w16(a, u16(want)) : ppu::w32(a, want);
+      }
+      std::string list;
+      for (size_t k = 0; k < cand.size() && k < 16; ++k) list += ac4::strprintf(" %08x", cand[k]);
+      LOG_I("control", "[%.2fs] %s %s: %zu candidate(s)%s", el, cmd.c_str(), arg.c_str(), cand.size(), list.c_str());
+    } else if (cmd == "memw") {  // dev (round 29): "memw addr,value" (hex) writes one big-endian word
+      u32 a = u32(std::strtoul(arg.c_str(), nullptr, 16)) & ~3u, v = 0;
+      if (size_t c = arg.find(','); c != std::string::npos) v = u32(std::strtoul(arg.c_str() + c + 1, nullptr, 16));
+      if (a >= 0x10000 && vm::committed(a, 4)) {
+        ppu::w32(a, v);
+        LOG_I("control", "[%.2fs] memw %08x = %08x", el, a, v);
+      }
+    } else if (cmd == "memdump") {  // dev: "memdump addr,bytes" (hex): big-endian words, 8 per line
+      u32 a = u32(std::strtoul(arg.c_str(), nullptr, 16)), n = 0x100;
+      if (size_t c = arg.find(','); c != std::string::npos) n = std::min<u32>(u32(std::strtoul(arg.c_str() + c + 1, nullptr, 16)), 0x2000);
+      a &= ~3u;
+      for (u32 o = 0; o < n; o += 32) {
+        std::string line;
+        for (u32 k = 0; k < 32; k += 4)
+          line += vm::committed(a + o + k, 4) ? ac4::strprintf(" %08x", ppu::r32(a + o + k)) : std::string(" --------");
+        LOG_I("control", "memdump %08x:%s", a + o, line.c_str());
+      }
+    } else if (cmd == "sdatfd") {  // test aid: "sdatfd <guest path>,<hex offset>" = cellFsSdataOpenByFd on that file
+      size_t c = arg.find(',');
+      std::string path = arg.substr(0, c);
+      u64 off = c == std::string::npos ? 0 : std::strtoull(arg.c_str() + c + 1, nullptr, 16);
+      u32 fd = 0, sfd = 0;
+      s32 r = vfs::open(path, 0, &fd);
+      s32 r2 = r == CELL_OK ? sdata_open_by_fd(fd, off, &sfd) : r;
+      u64 total = 0, h = 0xcbf29ce484222325ull;  // FNV-1a 64 over the decrypted bytes, read through the new fd
+      std::string head;
+      if (r2 == CELL_OK) {
+        std::vector<u8> buf(1 << 16);
+        for (u64 got = 0; vfs::read(sfd, buf.data(), buf.size(), &got) == CELL_OK && got; total += got)
+          for (u64 i = 0; i < got; ++i) {
+            if (total + i < 16) head += ac4::strprintf("%02x", buf[i]);
+            h = (h ^ buf[i]) * 0x100000001b3ull;
+          }
+        vfs::close(sfd);
+      }
+      if (r == CELL_OK) vfs::close(fd);
+      LOG_I("control", "[%.2fs] sdatfd %s @0x%llx -> 0x%x, %llu bytes, fnv1a64 %016llx, head %s", el, path.c_str(),
+            (unsigned long long)off, u32(r2), (unsigned long long)total, (unsigned long long)h, head.c_str());
+    } else if (cmd == "fpprobe") {
+      rsx::fp_probe_request(arg);
+      LOG_I("control", "[%.2fs] fragment program probe %s", el, arg.c_str());
+    } else if (cmd == "quit") {
+      LOG_I("control", "[%.2fs] quit", el);
+      quit = true;
+    } else {
+      LOG_W("control", "[%.2fs] unknown command '%s'", el, line.c_str());
+    }
+  }
+  return quit;
 }
 
 }  // namespace
@@ -193,6 +435,7 @@ int main(int argc, char** argv) {
     else if (a == "--auto-confirm") c.auto_confirm = true;
     else if (a == "--auto-name") c.auto_name = next();
     else if (a == "--diag-shots") c.diag_shots = true;
+    else if (a == "--control") g_control_path = next();
     else if (a == "--windowed") c.fullscreen = false, c.windowed = true;
     else if (a == "--fullscreen") c.fullscreen = true;
     else if (a == "--priority") c.priority = next();
@@ -201,6 +444,7 @@ int main(int argc, char** argv) {
     // ---- ACVD / diagnostic flags (Stage 1.1) ----
     else if (a == "--lenient") c.lenient = true;
     else if (a == "--trace-hle") c.trace_hle = true;
+    else if (a == "--trace-lle") c.trace_lle = true;
     else if (a == "--trace-rsx") {
       // Optional numeric level: --trace-rsx [N]. If the next token starts with '-' or is absent,
       // treat it as a flag (level = 1) so --trace-rsx --lenient doesn't swallow --lenient.
@@ -261,6 +505,19 @@ int main(int argc, char** argv) {
   log_set_level(level == "trace" ? Level::Trace : level == "debug" ? Level::Debug : Level::Info);
   LOG_I("main", "Armored Core: Verdict Day PC port %s", AC4_VERSION);
   LOG_I("main", "run dir %s", c.run_dir.c_str());
+  if (const char* w = std::getenv("ACVD_WATCH_LINES")) {  // W1 diag (round 13): "begin:size,..." hex, atomics on those lines
+    std::string v = w;
+    size_t i = 0;
+    while (i < v.size()) {
+      size_t j = v.find(',', i);
+      if (j == std::string::npos) j = v.size();
+      std::string it = v.substr(i, j - i);
+      size_t c2 = it.find(':');
+      if (c2 != std::string::npos)
+        rt::res::watch_add(u32(std::stoul(it.substr(0, c2), nullptr, 16)), u32(std::stoul(it.substr(c2 + 1), nullptr, 16)));
+      i = j + 1;
+    }
+  }
   if (c.affinity) {  // --affinity MASK (hex): fewer logical CPUs, to estimate smaller machines
     if (SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(c.affinity)))
       LOG_I("main", "--affinity: limited to logical CPUs 0x%llx (%d of them)", c.affinity, __builtin_popcountll(c.affinity));
@@ -350,11 +607,6 @@ int main(int argc, char** argv) {
     else if (!c.windowed && d.mode == ac4::settings::Mode::Fullscreen)  // exclusive fullscreen from the first frame
       gpu::request_exclusive(true, u32(d.fs_width), u32(d.fs_height), u32(d.fs_hz));
   }
-  // ACVD: Disable trophy installation check (standalone PC runtime without PS3 XMB trophy database)
-  if (ppu::mem()) {
-    ppu::mem()[0x01e3ae0b] = 1;
-    LOG_I("main", "applied ACVD compatibility: Trophy.Disable = true");
-  }
   start_main_thread(ex.entry_opd, ex.primary_stack, ex.primary_prio, ex.tls_vaddr, ex.tls_filesz, ex.tls_memsz,
                     ex.malloc_pagesize, "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN");
   auto t0 = std::chrono::steady_clock::now();
@@ -394,6 +646,22 @@ int main(int argc, char** argv) {
   };
   // Watchdog: the time limit and log flushing keep working while the main thread is busy in a
   // modal system dialog (or stuck), so bounded runs stay bounded and keep their logs.
+  if (std::getenv("ACVD_STALLDUMP")) {  // diagnostics (T004): the PPU threads' state while the frame counter stands still > 100 ms
+    std::thread([] {
+      u64 seen = rsx::flips();
+      int still = 0, dumps = 0;
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        u64 f = rsx::flips();
+        if (f != seen) seen = f, still = 0;
+        else if (++still == 6 && rsx::initialized() && dumps < 12) {
+          ++dumps;
+          LOG_I("stalldump", "no flip for 120 ms (flips %llu)", (unsigned long long)f);
+          thread_dump();
+        }
+      }
+    }).detach();
+  }
   std::thread([&] {
     u64 last_flips = 0;
     double last_fps_at = 0;
@@ -406,10 +674,19 @@ int main(int argc, char** argv) {
         last_spu_sec_log = now;
         lv2::spu_log_second(now);
       }
-      if (g_draw_dropped_to_one.load(std::memory_order_acquire)) {
+      static const bool dump_always = std::getenv("ACVD_DUMP_ALWAYS") != nullptr;
+      // W1 diag: the dump block reads the RSX control register and label area; before cellGcmInit
+      // (rsx::init) the device area is not mapped yet, and a dump at startup faulted here.
+      if ((dump_always || (g_draw_dropped_to_one.load(std::memory_order_acquire) && w1_diag())) && rsx::initialized()) {
         if (last_black_screen_dump_at == 0 || now - last_black_screen_dump_at >= 5.0) {
           last_black_screen_dump_at = now;
           LOG_I("watchdog", "=== WATCHDOG 5s BLACK SCREEN DUMP (t=%.2fs) ===", now);
+          LOG_I("watchdog", "fifo put 0x%08x get 0x%08x label0xff 0x%08x flips %llu lastflip_us %llu",
+                ppu::r32(rsx::kControlAddr), ppu::r32(rsx::kControlAddr + 4), ppu::r32(rsx::kLabelAddr + 0xff0),
+                (unsigned long long)rsx::flips(), (unsigned long long)rsx::last_flip_time());
+          rsx::dump();
+          LOG_I("watchdog", "label0xff 0x%08x flips %llu lastflip_us %llu", ppu::r32(rsx::kLabelAddr + 0xff0),
+                (unsigned long long)rsx::flips(), (unsigned long long)rsx::last_flip_time());
           LOG_I("watchdog", "SPURS JQ PUSHES: BEFORE MARKER = %llu | AFTER MARKER = %llu (TOTAL = %llu)",
                 (unsigned long long)g_jq_push_before_marker.load(),
                 (unsigned long long)g_jq_push_after_marker.load(),
@@ -418,6 +695,7 @@ int main(int argc, char** argv) {
           lwmutex_dump();
           lv2::sync_dump();
           lv2::spu_dump();
+          if (std::getenv("ACVD_WATCH_LINES")) rt::res::watch_dump(c.run_dir + "/watch_atomics.txt");
           LOG_I("watchdog", "=== END WATCHDOG DUMP ===");
         }
       }
@@ -476,6 +754,13 @@ int main(int argc, char** argv) {
       }
     }
     if (std::string req; input_take_shot_request(&req)) gpu::request_shot(req);  // DIAG: ACVD_CTRL "shot <path>"
+    {
+      static double s_next_control = 0;
+      if (el >= s_next_control) {
+        s_next_control = el + 0.1;
+        if (control_poll(el)) stop("quit requested in the control file");
+      }
+    }
     if (!s_shot_taken && !c.shot_path.empty() && el >= 10.0) {
       s_shot_taken = true;
       std::vector<u8> rgba;

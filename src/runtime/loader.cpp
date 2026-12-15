@@ -1,6 +1,7 @@
 #include "runtime/loader.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -47,6 +48,21 @@ void link_variable(const std::string& lib, u32 vnid, u32 refs, u32 value) {
   }
 }
 
+// The game's display-list SPURS instance asks for 4 SPUs (priority 16): the manager job holds SPU 0
+// and its job chains (contention up to 5) get 3 workers. A PC has more cores than a PS3 has SPUs,
+// so the instance can be given more (ACVD_DL_SPUS, 4..8): same kernels, same workloads, more workers.
+void spurs_attr_pre(ppu::Ctx& ctx) {
+  static const unsigned want = [] {
+    const char* s = std::getenv("ACVD_DL_SPUS");
+    unsigned n = s ? unsigned(std::atoi(s)) : 4u;
+    return n < 4u ? 4u : (n > 8u ? 8u : n);
+  }();
+  if (ctx.r[6] == 4 && ctx.r[7] == 16 && want != 4) {
+    LOG_I("loader", "SPURS display-list instance: %u SPUs instead of 4", want);
+    ctx.r[6] = want;
+  }
+}
+
 // Binds one import stub table [begin, end): every slot receives an OPD address. With `trace`,
 // imports resolved to firmware modules go through a logging forwarder (--trace-lle).
 void bind_imports(u32 begin, u32 end, size_t* total, size_t* unimpl, size_t* unknown, size_t* lle, bool trace = false) {
@@ -60,13 +76,16 @@ void bind_imports(u32 begin, u32 end, size_t* total, size_t* unimpl, size_t* unk
       u32 fnid = ppu::r32(nids + 4 * k);
       u32 opd = 0;
       if (find_lle_export(mod, fnid, &opd)) {
-        if ((trace || mod == "cellSail") && mod != "cellSpurs") {  // cellSail is always traced: Setup/Finish depends on cellSailPlayerStop's result  // SPURS calls are too frequent to trace usefully
+        hle::Resolved r;
+        const bool known = hle::find(mod, fnid, r);
+        void (*pre)(ppu::Ctx&) = (known && mod == "cellSpurs" && r.name == "_cellSpursAttributeInitialize") ? spurs_attr_pre : nullptr;
+        if (((trace || mod == "cellSail") && mod != "cellSpurs") || pre) {  // cellSail is always traced; SPURS LLE calls only with --trace-lle or a tweak
           HleImport imp;
           imp.module = mod;
           imp.fnid = fnid;
-          hle::Resolved r;
-          imp.name = hle::find(mod, fnid, r) ? r.name : ac4::strprintf("fn_%08x", fnid);
+          imp.name = known ? r.name : ac4::strprintf("fn_%08x", fnid);
           imp.lle_opd = opd;
+          imp.lle_pre = pre;
           opd = hle_register_import(imp);
         }
         ppu::w32(slots + 4 * k, opd);

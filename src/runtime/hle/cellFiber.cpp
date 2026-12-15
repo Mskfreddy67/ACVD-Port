@@ -7,11 +7,13 @@ namespace rt {
 namespace {
 
 u32 cellFiberPpuSelf() { return 0; }  // NULL: not called from a fiber
+s32 cellFiberPpuWaitSignal() { return s32(0x80760009); }  // CELL_FIBER_ERROR_PERM: not in a fiber
 
 }  // namespace
 
 static hle::Module s_module("cellFiber", {
     HLE_FN(cellFiberPpuSelf),
+    HLE_FN(cellFiberPpuWaitSignal),
 });
 
 }  // namespace rt

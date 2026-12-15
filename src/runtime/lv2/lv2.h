@@ -141,5 +141,7 @@ inline u32 pick_waiter(std::vector<u32>& q, u32 protocol) {
 
 u64 system_time_us();  // microseconds since process start (LV2 system time)
 std::string name8(const void* p);  // 8-byte object names
+std::string spu_rates_line();      // W1 round 16: per SPU thread AOT vs interpreter rates since the last call
+std::string waitprof_line();       // W1 round 26: ACVD_WAITPROF=1 sampled thread states since the last call ("" when off)
 
 }  // namespace rt::lv2

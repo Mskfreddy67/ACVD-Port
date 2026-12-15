@@ -18,6 +18,11 @@ void input_thread_started(const std::string& name);
 bool input_quit_requested();
 // DIAG: a "shot <path>" line from the ACVD_CTRL control file (sys_io.cpp), taken once.
 bool input_take_shot_request(std::string* path);
+// Scripted pad buttons on port 0 (cellPad digital words), held for `ms` (--control "pad ...").
+void pad_inject(u16 d1, u16 d2, u32 ms);
+// Scripted analog sticks on port 0 (0..255, 128 = centre; -1 leaves that axis to the other inputs),
+// held for `ms` (--control "stick lx,ly,rx,ry ms"). PS3 axes: y grows downwards.
+void stick_inject(int lx, int ly, int rx, int ry, u32 ms);
 
 // Mouse, while the window has captured it (click into the window; F1 or focus loss releases it).
 // Movement is raw input: device counts, unaffected by the Windows pointer speed and acceleration.

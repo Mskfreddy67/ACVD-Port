@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 
 #include "common/file.h"
 #include "runtime/hle.h"
@@ -28,6 +29,7 @@ std::vector<Mount> g_mounts;
 fs::path g_disc, g_overlay;  // test overlay over the disc (vfs.h)
 std::mutex g_overlay_mu;
 std::map<std::string, fs::path> g_replaced;  // disc-relative path (lower case, '/') -> host file (vfs.h)
+std::shared_mutex g_replaced_mu;             // replace() runs on guest threads while others resolve
 
 std::string lower_generic(const fs::path& p) {
   std::string s = p.generic_string();
@@ -241,9 +243,12 @@ static bool resolve_use(const std::string& gp, Resolved& out, ModUse use) {
   }
   out = {h, best->writable, best->prefix};
   bool replaced = false;
-  if (!g_replaced.empty() && !best->writable && (best->prefix == "/dev_bdvd" || best->prefix == "/app_home")) {
-    auto it = g_replaced.find(lower_generic(h.lexically_relative(g_disc)));
-    if (it != g_replaced.end()) out.host = it->second, replaced = true;
+  if (!best->writable && (best->prefix == "/dev_bdvd" || best->prefix == "/app_home")) {
+    std::shared_lock lk(g_replaced_mu);
+    if (!g_replaced.empty()) {
+      auto it = g_replaced.find(lower_generic(h.lexically_relative(g_disc)));
+      if (it != g_replaced.end()) out.host = it->second, replaced = true;
+    }
   }
   // A mod, for reading (the port's own copies of disc files, such as the SYSTEM menu with the PC
   // SETTINGS row, stay).
@@ -299,7 +304,10 @@ static bool resolve_use(const std::string& gp, Resolved& out, ModUse use) {
 }
 
 void replace(const std::string& disc_relative, const std::string& host) {
-  g_replaced[lower_generic(fs::path(disc_relative))] = fs::path(host);
+  {
+    std::unique_lock lk(g_replaced_mu);
+    g_replaced[lower_generic(fs::path(disc_relative))] = fs::path(host);
+  }
   LOG_I("vfs", "%s is served from %s", disc_relative.c_str(), host.c_str());
 }
 

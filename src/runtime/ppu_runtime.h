@@ -22,7 +22,8 @@ struct HleImport {
   std::string module, name;
   u32 fnid = 0;
   hle::Handler fn = nullptr;
-  u32 lle_opd = 0;  // traced forward to a natively run firmware function (--trace-lle)
+  u32 lle_opd = 0;  // forward to a natively run firmware function (--trace-lle logs it)
+  void (*lle_pre)(ppu::Ctx&) = nullptr;  // runs before the forwarded firmware function (argument tweaks)
   u64 calls = 0;
 };
 

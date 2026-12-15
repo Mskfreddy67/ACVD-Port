@@ -59,6 +59,17 @@ const std::map<u16, Entry>& table() {
   return t;
 }
 
+// Ids at or above 0xf000 that are public SDK modules and load through cellSysmoduleLoadModule
+// (the firmware's loadable set; e.g. 0xf035 = CELL_SYSMODULE_SYSUTIL_NP_TROPHY,
+// 0xf02b = NP_COMMERCE2, 0xf02e = NP_UTIL, 0xf034 = SAIL_REC). Every other id in that range is
+// internal and only loads through cellSysmoduleLoadModuleInternal.
+bool public_high_id(u16 id) {
+  static const std::set<u16> s = {0xf00a, 0xf010, 0xf019, 0xf01b, 0xf01d, 0xf01e, 0xf023,
+                                  0xf028, 0xf029, 0xf02a, 0xf02b, 0xf02c, 0xf02e, 0xf02f,
+                                  0xf030, 0xf034, 0xf035, 0xf044, 0xf054};
+  return s.count(id) != 0;
+}
+
 std::recursive_mutex g_mu;  // held across module_start/stop like the firmware's lwmutex
 std::map<u16, u32> g_count;
 
@@ -91,7 +102,7 @@ s32 load(ppu::Ctx& ctx, u16 id) {
   std::lock_guard lk(g_mu);
   auto it = table().find(id);
   if (it == table().end()) {
-    if (id >= kInternalBase) {
+    if (id >= kInternalBase && !public_high_id(id)) {
       LOG_W("sysmodule", "load internal module 0x%04x: not in this port's module table", id);
       return CELL_SYSMODULE_ERROR_UNKNOWN;
     }
@@ -137,11 +148,11 @@ s32 unload(ppu::Ctx& ctx, u16 id) {
 s32 cellSysmoduleInitialize() { return CELL_OK; }
 s32 cellSysmoduleFinalize() { return CELL_OK; }
 s32 cellSysmoduleLoadModule(ppu::Ctx& ctx, u16 id) {
-  if (id >= kInternalBase) return CELL_SYSMODULE_ERROR_UNKNOWN;
+  if (id >= kInternalBase && !public_high_id(id)) return CELL_SYSMODULE_ERROR_UNKNOWN;
   return load(ctx, id);
 }
 s32 cellSysmoduleUnloadModule(ppu::Ctx& ctx, u16 id) {
-  if (id >= kInternalBase) return CELL_SYSMODULE_ERROR_UNKNOWN;
+  if (id >= kInternalBase && !public_high_id(id)) return CELL_SYSMODULE_ERROR_UNKNOWN;
   return unload(ctx, id);
 }
 s32 cellSysmoduleLoadModuleInternal(ppu::Ctx& ctx, u16 id) {

@@ -1,16 +1,26 @@
 ﻿// HLE: sys_fs (cellFs*) and LV2 file syscalls 801-834, both on top of rt::vfs.
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <mutex>
+#include <set>
+#include <span>
 
 #include "runtime/config.h"
 #include "runtime/hle.h"
+#include "runtime/lv2/lv2.h"
 #include "runtime/ppu_thread.h"
 #include "runtime/sdata.h"
 #include "runtime/vfs.h"
 
 namespace rt {
+namespace lv2 { void sleep_us(u64 us); }
 
 #pragma pack(push, 4)
 struct CellFsStat {
@@ -114,6 +124,14 @@ bool is_disc(const std::string& p) {
 // <prepared>/sdata/<name>.<encrypted size>.dec and opened read-only; a file that is not SDATA
 // opens as it is.
 std::mutex g_sdata_mu;
+// FNV-1a 64 of the guest path: same-named SDATs in different directories get different cache files.
+std::string path_hash(const std::string& p) {
+  u64 h = 0xcbf29ce484222325ull;
+  for (unsigned char ch : p) h = (h ^ ch) * 0x100000001b3ull;
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+  return b;
+}
 s32 sdata_open(const std::string& p, s32 flags, u32* fd) {
   namespace fs = std::filesystem;
   if ((flags & 3) != 0) return CELL_EINVAL;  // read-only
@@ -124,7 +142,7 @@ s32 sdata_open(const std::string& p, s32 flags, u32* fd) {
   std::vector<u8> enc((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (!sdata::is_sdata(enc.data(), enc.size())) return vfs::open(p, flags, fd);
   fs::path dir = fs::path(cfg().prepared) / "sdata";
-  fs::path dec = dir / (r.host.filename().string() + "." + std::to_string(enc.size()) + ".dec");
+  fs::path dec = dir / (r.host.filename().string() + "." + path_hash(p) + "." + std::to_string(enc.size()) + ".dec");
   {
     std::lock_guard lk(g_sdata_mu);
     std::error_code ec;
@@ -167,10 +185,136 @@ s32 cellFsOpen(u32 path, s32 flags, Ptr<be32> fd, u32 arg, u64 size) {
   LOG_I("fs", "cellFsOpen('%s', 0x%x) -> 0x%x fd %u", p.c_str(), flags, u32(r), f);
   return r;
 }
+// ---- PS3 HDD read timing (RPCS3 PR #19593 "Emulate HDD Read Speed", lv2_file::schedule_read) ----
+// Reads of /dev_hdd0 and /dev_hdd1 files take as long as on the console's HDD: 63 MiB/s, 70 us per request, a seek
+// (13 ms hdd0, 10 ms hdd1) unless the read continues the previous one within 1 MiB of read-ahead, UFS indirect-block
+// lookups (11.1 ms) for hdd0 blocks past the first 12, an LRU of recently read 64 KiB blocks that costs no seek, and
+// one queue (busy_until) for all readers. Why: ACVD streams FMOD sound banks from the installed bind archive
+// (/dev_hdd0/game/BLUS31194_INSTALL); at host speed the new banks are allocated before the audio worker frees the old
+// ones and the game panics in MOFmodCallback.cpp(800) ("memory allocation failed in the FMOD callback", MaxFree <
+// allocSize) and writes to 0 (W1 round 24, run 20261213-015935; RPCS3 issue 13546). ACVD_HDD_TIMING=0 turns it off.
+struct HddBlock {
+  std::string path;
+  u64 offset = 0, age = 0;
+};
+struct HddState {
+  std::mutex mu;
+  u64 busy_until = 0;
+  std::array<HddBlock, 96> cache;  // hdd0: [0, 32), hdd1: [32, 96)
+  std::array<HddBlock, 24> lookup;
+  u64 age = 0;
+  std::string last_path;
+  u64 last_end_offset = 0, last_end_time = 0;
+};
+HddState g_hdd;
+
+bool hdd_timing_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_HDD_TIMING");
+    bool v = !(e && e[0] == '0');
+    LOG_I("fs", "PS3 HDD read timing %s (ACVD_HDD_TIMING)", v ? "on" : "off");
+    return v;
+  }();
+  return on;
+}
+
+// When a read of `size` bytes at file `offset`, issued at `start` (system time, us), completes.
+u64 hdd_schedule_read(const std::string& path, bool hdd0, u64 size, u64 start, u64 offset) {
+  if (!size) return 0;
+  constexpr u64 kRate = 63'000 * 1024, kBlock = 0x10000, kReadAhead = 0x100000;
+  u64 duration = 70 + size * 1'000'000 / kRate;
+  std::lock_guard lk(g_hdd.mu);
+  std::span<HddBlock> cache(g_hdd.cache.data() + (hdd0 ? 0 : 32), hdd0 ? 32 : 64);
+  std::span<HddBlock> lookup(g_hdd.lookup);
+  auto find = [&](std::span<HddBlock> e, u64 block) {
+    return std::find_if(e.begin(), e.end(), [&](const HddBlock& b) { return b.age && b.offset == block && b.path == path; });
+  };
+  auto touch = [&](std::span<HddBlock> e, u64 block) {
+    auto it = find(e, block);
+    if (it == e.end()) {
+      it = std::min_element(e.begin(), e.end(), [](const HddBlock& a, const HddBlock& b) { return a.age < b.age; });
+      it->path = path;
+      it->offset = block;
+    }
+    it->age = ++g_hdd.age;
+  };
+  const u64 first = offset & ~(kBlock - 1), last = (offset + size - 1) & ~(kBlock - 1);
+  u64 first_missing = ~0ull;
+  for (u64 block = first; block <= last; block += kBlock) {
+    if (find(cache, block) == cache.end()) {
+      if (first_missing == ~0ull) first_missing = std::max(block, offset);
+      if (hdd0 && block >= 12 * 0x4000) {  // UFS: indirect blocks locate data past the first 12 blocks
+        u64 missing[3] = {}, n = 0, index = (block / 0x4000 - 12) / 2048;
+        for (u64 level = 1; level <= 3; ++level) {
+          const u64 key = (1ull << 63) | (index << 2) | level;
+          if (find(lookup, key) != lookup.end()) {
+            touch(lookup, key);
+            break;
+          }
+          missing[n++] = key;
+          if (!index) break;
+          index = (index - 1) / 2048;
+        }
+        while (n) {
+          touch(lookup, missing[--n]);
+          duration += 11'111;
+        }
+      }
+      if (hdd0) touch(lookup, block);
+    }
+    touch(cache, block);
+  }
+  const bool cached = first_missing == ~0ull;
+  if (!cached) {
+    u64 seek = hdd0 ? 13'000 : 10'000;
+    if (g_hdd.last_path == path && first_missing >= g_hdd.last_end_offset && first_missing - g_hdd.last_end_offset < kReadAhead) {
+      const u64 skipped = (first_missing - g_hdd.last_end_offset) * 1'000'000 / kRate;
+      const u64 idle = start > g_hdd.last_end_time ? start - g_hdd.last_end_time : 0;
+      seek = skipped > idle ? skipped - idle : 0;
+    }
+    duration += seek;
+  }
+  static const double scale = [] {  // ACVD_HDD_SCALE (T004): fraction of the console's read time to wait, default 1
+    const char* e = std::getenv("ACVD_HDD_SCALE");
+    double v = e ? std::atof(e) : 1.0;
+    return v > 0 && v <= 1 ? v : 1.0;
+  }();
+  duration = u64(double(duration) * scale);
+  const u64 end = std::max(g_hdd.busy_until, start) + duration;
+  g_hdd.busy_until = end;
+  if (!cached) {
+    g_hdd.last_path = path;
+    g_hdd.last_end_offset = offset + size;
+    g_hdd.last_end_time = end;
+  }
+  return end;
+}
+
 s32 cellFsRead(u32 fd, u32 buf, u64 n, Ptr<be64> nread) {
-  u64 done = 0;
+  u64 done = 0, start = 0, offset = 0;
+  std::string path;
+  bool timed = false, hdd0 = false;
+  if (hdd_timing_on()) {
+    path = vfs::fd_path(fd);
+    hdd0 = path.rfind("/dev_hdd0/", 0) == 0;
+    timed = (hdd0 || path.rfind("/dev_hdd1/", 0) == 0) && vfs::lseek(fd, 0, 1 /* CELL_FS_SEEK_CUR */, &offset) == CELL_OK;
+    start = lv2::system_time_us();
+  }
+  const u64 rd0 = lv2::system_time_us();
   s32 r = vfs::read(fd, ppu::mem() + buf, n, &done);
+  if (const u64 rd = lv2::system_time_us() - rd0; rd > 30'000)
+    LOG_I("fs", "slow cellFsRead: %llu of %llu bytes of '%s' took %.1f ms host time (thread '%s')", (unsigned long long)done,
+          (unsigned long long)n, vfs::fd_path(fd).c_str(), double(rd) / 1000.0, cur_thread() ? cur_thread()->name.c_str() : "?");
   if (nread) *nread = done;
+  if (timed && r == CELL_OK) {
+    const u64 end = hdd_schedule_read(path, hdd0, done, start, offset);
+    if (const u64 now = lv2::system_time_us(); end > now) {
+      if (end - now > 50'000)
+        LOG_I("fs", "HDD timing: read of %llu bytes at offset 0x%llx of '%s' waits %.1f ms (thread '%s')", (unsigned long long)done,
+              (unsigned long long)offset, path.c_str(), double(end - now) / 1000.0, cur_thread() ? cur_thread()->name.c_str() : "?");
+      lv2::sleep_us(end - now);
+    }
+  }
   return r;
 }
 s32 cellFsWrite(u32 fd, u32 buf, u64 n, Ptr<be64> nwrite) {
@@ -267,9 +411,64 @@ s32 cellFsSdataOpen(u32 path, s32 flags, Ptr<be32> fd, u32 arg, u64 size) {
   LOG_I("fs", "cellFsSdataOpen('%s', 0x%x) -> 0x%x fd %u", p.c_str(), flags, u32(r), f);
   return r;
 }
-s32 cellFsSdataOpenByFd(u32 existingFd, Ptr<be32> fd) {
-  if (fd) *fd = existingFd;
-  return CELL_OK;
+// cellFsSdataOpenByFd (RPCS3 sys_fs_fcntl 0x80000009): the SDATA starts at `offset` inside the open
+// file `mself_fd`; it is decrypted once into <prepared>/sdata/byfd/ and opened read-only.
+s32 cellFsSdataOpenByFd(u32 mself_fd, s32 flags, Ptr<be32> sdata_fd, u64 offset, u32 arg, u64 size) {
+  constexpr s32 CELL_EFSSPECIFIC = s32(0x80010038);
+  LOG_I("fs", "cellFsSdataOpenByFd(fd %u, flags 0%o, offset 0x%llx, arg 0x%x, size 0x%llx)", mself_fd, flags,
+        (unsigned long long)offset, arg, (unsigned long long)size);
+  if (!sdata_fd) return CELL_EFAULT;
+  *sdata_fd = u32(-1);
+  if (mself_fd < 3) return CELL_EBADF;
+  if (flags) return CELL_EINVAL;
+  vfs::Stat st;
+  if (vfs::fstat(mself_fd, &st) != CELL_OK || st.is_dir) return CELL_EBADF;
+  std::string gp = vfs::fd_path(mself_fd);
+  if (offset >= st.size) {
+    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): offset beyond the file end (0x%llx)", gp.c_str(), (unsigned long long)offset,
+          (unsigned long long)st.size);
+    return CELL_EFSSPECIFIC;
+  }
+  std::vector<u8> in(size_t(st.size - offset));
+  u64 got = 0;
+  if (vfs::pread(mself_fd, offset, in.data(), in.size(), &got) != CELL_OK || got != in.size()) return CELL_EFSSPECIFIC;
+  if (!sdata::is_sdata(in.data(), in.size())) {
+    LOG_W("fs", "SdataOpenByFd(%s @0x%llx): no SDATA header there", gp.c_str(), (unsigned long long)offset);
+    return CELL_EFSSPECIFIC;
+  }
+  namespace fs = std::filesystem;
+  fs::path dir = fs::path(cfg().prepared) / "sdata" / "byfd";
+  char offs[40];
+  std::snprintf(offs, sizeof offs, "@%llx", (unsigned long long)offset);
+  fs::path dec = dir / (fs::path(gp).filename().string() + offs + "." + path_hash(gp) + "." + std::to_string(in.size()) + ".dec");
+  {
+    std::lock_guard lk(g_sdata_mu);
+    std::error_code ec;
+    if (!fs::exists(dec, ec)) {
+      std::vector<u8> plain;
+      std::string err;
+      if (!sdata::decrypt(in, plain, err)) {
+        LOG_E("fs", "SdataOpenByFd(%s @0x%llx): decryption failed: %s", gp.c_str(), (unsigned long long)offset, err.c_str());
+        return CELL_EFSSPECIFIC;
+      }
+      fs::create_directories(dir, ec);
+      fs::path tmp = dec;
+      tmp += ".tmp";
+      {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(plain.data()), std::streamsize(plain.size()));
+        if (!o) return CELL_EFSSPECIFIC;
+      }
+      fs::rename(tmp, dec, ec);
+      if (ec) return CELL_EFSSPECIFIC;
+      LOG_I("fs", "SdataOpenByFd(%s @0x%llx): decrypted %zu -> %zu bytes into %s", gp.c_str(), (unsigned long long)offset,
+            in.size(), plain.size(), dec.string().c_str());
+    }
+  }
+  u32 out = 0;
+  s32 r = vfs::open_host(gp, dec, &out);
+  if (r == CELL_OK) *sdata_fd = out;
+  return r;
 }
 
 // ---- LV2 syscalls ----

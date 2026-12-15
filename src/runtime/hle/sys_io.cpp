@@ -65,6 +65,11 @@ u16 g_last[kPorts][24];
 bool g_have_last[kPorts] = {};
 bool g_was_held[kPorts] = {};       // the previous read found the controller held (system dialog, PC SETTINGS)
 u32 g_seen_release[kPorts] = {};    // sysdlg::released_count() at the previous read
+// Scripted pad buttons on port 0 (--control "pad ..."): held until the given system time.
+std::atomic<u32> g_inject_bits{0};  // d1 << 16 | d2
+std::atomic<u64> g_inject_until_us{0};
+std::atomic<int> g_inject_axes[4] = {-1, -1, -1, -1};  // control "stick": lx ly rx ry, -1 = not injected
+std::atomic<u64> g_inject_axes_until_us{0};
 
 u8 axis(SHORT v) { return u8(std::clamp((int(v) + 32768) >> 8, 0, 255)); }
 
@@ -194,6 +199,16 @@ PadState read_port(u32 port, bool deliver = false) {
     if (k.ly >= 0) s.ly = u8(k.ly);
     if (k.rx >= 0) s.rx = u8(k.rx);
     if (k.ry >= 0) s.ry = u8(k.ry);
+    if (lv2::system_time_us() < g_inject_until_us.load()) {
+      u32 bits = g_inject_bits.load();
+      s.d1 |= u16(bits >> 16);
+      s.d2 |= u16(bits);
+    }
+    if (lv2::system_time_us() < g_inject_axes_until_us.load()) {
+      u8* axes[4] = {&s.lx, &s.ly, &s.rx, &s.ry};
+      for (int a = 0; a < 4; ++a)
+        if (int v = g_inject_axes[a].load(); v >= 0) *axes[a] = u8(v);
+    }
     double cur_t = double(lv2::system_time_us()) / 1e6;
     if (cfg().auto_confirm) {
       if (cur_t >= 14.0 && cur_t <= 15.5 && !g_draw_dropped_to_one.load()) {
@@ -511,6 +526,15 @@ bool input_take_shot_request(std::string* path) {
   *path = std::move(ctl::shot_req);
   ctl::shot_req.clear();
   return true;
+}
+void pad_inject(u16 d1, u16 d2, u32 ms) {
+  g_inject_bits = (u32(d1) << 16) | d2;
+  g_inject_until_us = lv2::system_time_us() + u64(ms) * 1000;
+}
+void stick_inject(int lx, int ly, int rx, int ry, u32 ms) {
+  const int v[4] = {lx, ly, rx, ry};
+  for (int a = 0; a < 4; ++a) g_inject_axes[a] = std::clamp(v[a], -1, 255);
+  g_inject_axes_until_us = lv2::system_time_us() + u64(ms) * 1000;
 }
 void input_thread_started(const std::string&) {}
 

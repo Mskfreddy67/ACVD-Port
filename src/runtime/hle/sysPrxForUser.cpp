@@ -445,6 +445,28 @@ s32 _sys_vprintf(u32 fmt, u32 va) {
   LOG_I("printf", "%s", s.c_str());
   return s32(s.size());
 }
+// _sys_panic(fmt, ...) and the unnamed export 0x9fb6228e, as liblv2.sprx (fw 4.93) implements them. Neither has a public
+// name or an implementation in RPCS3 (stubs returning CELL_OK) or webMAN-MOD; the code was read from the decrypted module:
+//   _sys_panic (0xc790):  sc 988(8, 0) [dbg-only syscall, ENOSYS on retail]; _sys_vprintf(fmt, va);
+//                         trap if the process debug flags have bit 0x01; else _sys_process_exit(0x8001000c, 0, 0); never returns.
+//   0x9fb6228e (0xc824):  sc 988(0x10, 0); _sys_vprintf(fmt, va); trap if the debug flags have bit 0x10 or
+//                         sys_process_get_paramsfo() succeeds with bit 0x10 in its u64 at +16; else _sys_panic("\n").
+// So 0x9fb6228e is "print the message, then panic": libsre and libspurs_jq import it for their assertion failures.
+// Retail has none of the debug bits (our paramsfo has them clear), so both end the process with status 0x8001000c.
+[[noreturn]] void guest_panic(const char* who, const std::string& msg) {
+  LOG_E("printf", "%s", msg.c_str());
+  LOG_E("prx", "%s: guest panic, _sys_process_exit(0x8001000c)", who);
+  process_exit(s32(0x8001000c));
+}
+std::string format_trimmed(ppu::Ctx& ctx) {
+  if (!u32(ctx.r[3])) return "(null)";  // a null format would fault in read_cstr
+  RegArgs args(ctx, 4);
+  std::string s = guest_format(read_cstr(u32(ctx.r[3])), args);
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+  return s;
+}
+void _sys_panic(ppu::Ctx& ctx) { guest_panic("_sys_panic", format_trimmed(ctx)); }
+void sysPrxForUser_9FB6228E(ppu::Ctx& ctx) { guest_panic("sysPrxForUser 0x9fb6228e (printf + _sys_panic)", format_trimmed(ctx)); }
 
 // ---- SPU images ----
 s32 sys_spu_image_import(u32 img, u32 src, u32 type) { return spu::image_import(img, src, type); }
@@ -501,6 +523,8 @@ static hle::Module s_module("sysPrxForUser", {
     HLE_FN(_sys_memcmp),
     HLE_FN(_sys_memcpy),
     HLE_FN(_sys_memset),
+    HLE_RAW(_sys_panic),
+    ::rt::hle::Func{"sysPrxForUser_9FB6228E", &sysPrxForUser_9FB6228E, 0x9fb6228e},
     HLE_RAW(_sys_printf),
     HLE_RAW(_sys_snprintf),
     HLE_FN(_sys_spu_printf_attach_group),

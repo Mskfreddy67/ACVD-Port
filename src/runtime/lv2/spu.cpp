@@ -3,10 +3,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <array>
 #include <cstring>
+#include <map>
 
 #include "runtime/config.h"
 #include "runtime/profiler.h"
+#include "runtime/memory.h"
 #include "runtime/ppu_thread.h"
 #include "runtime/spurs_jq_diag.h"
 #include "runtime/lv2/lv2.h"
@@ -432,13 +435,103 @@ void spurs_dump(u32 a) {
               (unsigned long long)ppu::r64(ti), (unsigned long long)ppu::r64(ti + 8), (unsigned long long)ppu::r64(ti + 0x10),
               (unsigned long long)ppu::r64(ti + 0x18), (unsigned long long)ppu::r64(ti + 0x20),
               (unsigned long long)ppu::r64(ti + 0x28));
+        // W1 diag: the first argument is the task's context in guest memory; a SPU task that spin-waits
+        // for the PPU polls a word inside it. Print the words it is likely to poll, so a value that
+        // never changes across dumps proves the PPU side stopped writing it.
+        u32 a0 = ppu::r32(ti);  // args[0] (big-endian first word)
+        if (a0 && (a0 < 0xF0000000 || (a0 >= 0x0A000000 && a0 < 0x10000000)) && vm::committed(a0, 0xe0)) {
+          u32 c = a0;
+          LOG_I("dump", "        taskctx 0x%08x: %08x %08x %08x %08x | %08x %08x %08x %08x", c, ppu::r32(c + 0x60),
+                ppu::r32(c + 0x70), ppu::r32(c + 0x80), ppu::r32(c + 0x90), ppu::r32(c + 0xa0), ppu::r32(c + 0xb0),
+                ppu::r32(c + 0xc0), ppu::r32(c + 0xd0));
+        }
       }
+    }
+  }
+  if (a == 0x02202500) {  // W1 diag (round 12): the DL job's context and poll line
+    for (u32 b : {0x021be600u, 0x021be680u, 0x021be700u, 0x021be780u, 0x36f15400u, 0x36f15480u}) {
+      std::string s;
+      for (u32 i = 0; i < 32; ++i) s += ac4::strprintf("%08x ", ppu::r32(b + 4 * i));
+      LOG_I("dump", "  DLMEM %08x: %s", b, s.c_str());
+    }
+  }
+  if (a == 0x02202500) {  // W1 diag (round 12): the DL queue's last items (16 bytes each: cmd, arg, arg, arg)
+    u32 put = ppu::r32(0x021be700);
+    for (u32 b = (put - 0x180) & ~0xFu; b < put + 0x40; b += 0x40) {
+      std::string s;
+      for (u32 i = 0; i < 16; ++i) s += ac4::strprintf("%08x%s", ppu::r32(b + 4 * i), (i & 3) == 3 ? " | " : " ");
+      LOG_I("dump", "  DLQ %08x%s: %s", b, b >= put ? " (after put)" : "", s.c_str());
     }
   }
   // Handler state as this firmware's libsre lays it out (its handler loop reads mutex 0xD54,
   // cond 0xD58, dirty 0xD69, waiting 0xD6A, exiting 0xD6B, exception 0xD70).
   LOG_I("dump", "  handler dirty %u waiting %u exiting %u, mutex 0x%x cond 0x%x, exception 0x%x, spuTG 0x%x", ppu::r8(a + 0xD69),
         ppu::r8(a + 0xD6A), ppu::r8(a + 0xD6B), ppu::r32(a + 0xD54), ppu::r32(a + 0xD58), ppu::r32(a + 0xD70), ppu::r32(a + 0xD30));
+}
+
+// One line for the perf log: per SPU thread, compiled (AOT) chunk runs vs interpreted blocks since the last call.
+std::string spu_rates_line() {
+  static u64 prev_t = 0;
+  const u64 now = system_time_us();
+  const double dt = prev_t ? double(now - prev_t) / 1e6 : 0;
+  prev_t = now;
+  std::string r;
+  g_spu_groups.for_each([&](u32, spu::Group& g) {
+    for (auto& t : g.threads) {
+      if (!t) continue;
+      const u64 c = t->compiled_runs, i = t->interp_blocks;
+      if (dt > 0 && (c != t->prev_compiled_runs || i != t->prev_interp_blocks))
+        r += ac4::strprintf(" [%s aot %.0f/s interp %.0f/s]", t->name.c_str(), double(c - t->prev_compiled_runs) / dt,
+                            double(i - t->prev_interp_blocks) / dt);
+      static const bool prof = std::getenv("ACVD_SPU_PROF") != nullptr;
+      if (prof && dt > 0) {  // diagnostics: event-status reads/count polls, GETLLAR, sampled chunk entries
+        static std::map<const spu::Thread*, std::array<u64, 13>> prev;
+        auto& p = prev[t.get()];
+        const u64 rd = t->ch_stat[0].reads.load(), cnt = t->op_hist[250], gl = t->getllar_count, sl = t->llar_sleeps, cg = t->code_gen + t->code_line_drops, cs = t->code_store_drops, cl = t->code_lookups_dropped,
+                  ew = t->ev_waits, eu = t->ev_wait_us, el = t->ev_wait_long, elu = t->ev_wait_long_us, pc_ = t->putllc_count,
+                  pf = t->putllc_fail_count;
+        std::map<u32, u32> hist;
+        for (u32 pc : t->pc_ring)
+          if (pc) ++hist[pc];
+        std::string pcs;
+        for (auto& [pc, n] : hist) pcs += ac4::strprintf(" %05x:%u", pc, n);
+        r += ac4::strprintf(" {%s rdch0 %.0f/s rchcnt0 %.0f/s getllar %.0f/s (poll sleeps %.0f/s) putllc %.0f/s failed %.0f/s code line writes %.0f/s (stores %.0f/s), lookups dropped %.0f/s; event waits %.0f/s %.1f ms/s, >= 1 ms: %.0f/s %.1f ms/s pcs%s}", t->name.c_str(),
+                            double(rd - p[0]) / dt, double(cnt - p[1]) / dt, double(gl - p[2]) / dt, double(sl - p[3]) / dt,
+                            double(pc_ - p[11]) / dt, double(pf - p[12]) / dt,
+                            double(cg - p[4]) / dt, double(cs - p[5]) / dt, double(cl - p[6]) / dt, double(ew - p[7]) / dt,
+                            double(eu - p[8]) / dt / 1000.0, double(el - p[9]) / dt, double(elu - p[10]) / dt / 1000.0, pcs.c_str());
+        p = {rd, cnt, gl, sl, cg, cs, cl, ew, eu, el, elu, pc_, pf};
+      }
+      t->prev_compiled_runs = c;  // shared with spu_dump's rates: that diagnostic only reads deltas
+      t->prev_interp_blocks = i;
+    }
+  });
+  static const bool prof = std::getenv("ACVD_SPU_PROF") != nullptr;
+  if (prof && dt > 0) r += "\n  SPU event waits by reserved line / writer:" + spu::evwait_report(dt);
+  return r;
+}
+
+// W1 round 26 diag (waitprof.cpp): calls fn for every SPU thread.
+void spu_for_each_thread(void (*fn)(spu::Thread&, void*), void* user) {
+  g_spu_groups.for_each([&](u32, spu::Group& g) {
+    for (auto& t : g.threads)
+      if (t) fn(*t, user);
+  });
+}
+
+// Control "lsdump": every SPU thread's local store to ls_<id>.bin in the working directory.
+void spu_ls_dump_all() {
+  g_spu_groups.for_each([](u32, spu::Group& g) {
+    for (auto& t : g.threads) {
+      if (!t) continue;
+      std::string p = ac4::strprintf("ls_%x.bin", t->id);
+      if (FILE* f = std::fopen(p.c_str(), "wb")) {
+        std::fwrite(t->ls, 1, 0x40000, f);
+        std::fclose(f);
+      }
+      LOG_I("control", "SPU 0x%x '%s' pc 0x%05x: local store written to %s", t->id, t->name.c_str(), t->pc, p.c_str());
+    }
+  });
 }
 
 void spu_dump() {
@@ -465,6 +558,13 @@ void spu_dump() {
             last_op_name, t->last_ch_op, ch, t->in_mbox.size(), int(t->out_mbox_full), t->snr[0], t->snr[1],
             t->event_mask, t->event_stat, t->atomic_stat, int(t->atomic_valid), int(t->res_valid), t->res_addr);
 
+      if (std::getenv("ACVD_LS_DUMP")) {  // W1 diag (round 12): the local store, for offline disassembly
+        std::string p = ac4::strprintf("ls_%x.bin", t->id);
+        if (FILE* f = std::fopen(p.c_str(), "wb")) {
+          std::fwrite(t->ls, 1, 0x40000, f);
+          std::fclose(f);
+        }
+      }
       // SPU Per-Second Rates
       double now = double(system_time_us()) / 1e6;
       double dt = t->prev_rate_time > 0 ? (now - t->prev_rate_time) : 0;
