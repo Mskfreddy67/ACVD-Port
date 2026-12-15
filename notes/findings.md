@@ -1363,3 +1363,11 @@ watch on given addresses).
   removal in all three (a consequence). Suspect: the ring (d9562e0). Next: play with
   ACVD_RING_NATIVE=0 (local\run_ring_off.bat) for a long session. 1b9dad7: a removed device now
   ends the game with a message box instead of a crash.
+- Run 20261215-102537 (17 min, 4 sorties; the ring was ON: "in use" in the log, so not the
+  ring-off test): no device removal, no errors. Combat 22.8 fps mean, min 5-s 9.9, ~14.6 1% low,
+  101 frames >= 100 ms; 3832 LIBAUDIO DROPOUT lines.
+- DIAG transfer-reads-surface (patch local/diag/diag_transfer_reads_surface.patch, removed): RSX
+  transfers read rendered surfaces in only 4 shapes, all small A8R8G8B8 colour surfaces (a
+  256/128/64 chain at 0xc2ff0000, 512x256 at 0xc389de00), none a depth buffer. Effects seen
+  through objects are therefore not a stale-depth transfer. Next suspect: pixel-count reports
+  (~90 per combat frame), which games use to hide glows behind objects.
