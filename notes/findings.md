@@ -1355,3 +1355,11 @@ watch on given addresses).
   loaded parts): DrawThread, guest read at 0x8 in f_01172f4c (r3 = 0), backtrace 010c0ae0
   010c1084 00496e40 00f69828 00f6b678. Not seen in any earlier run.
 - The watchdog's "5s BLACK SCREEN DUMP" fired 290 times in this run: diagnostic noise to remove.
+- Run 20261215-095110 (after the garage guard, 14db4e9): the guard never fired (0 "null this");
+  the game crashed at 250 s in a sortie: the D3D11 device was removed (0x887a0006 DEVICE_HUNG),
+  then renderer.cpp feedback_copy read a null srv. All three device removals ever (20261214-
+  202348, -203033 with ACVD_SURFACE_STORE on, and this one without it) came with the native render
+  ring on; none in the many sortie runs before it. The "16-bit depth sampled" warning follows the
+  removal in all three (a consequence). Suspect: the ring (d9562e0). Next: play with
+  ACVD_RING_NATIVE=0 (local\run_ring_off.bat) for a long session. 1b9dad7: a removed device now
+  ends the game with a message box instead of a crash.
