@@ -191,8 +191,13 @@ inline __m128 xf(__m128 v) {
 }
 // Any lane with exponent 255 (Inf/NaN).
 inline bool nonfinite(__m128 v) {
+#if defined(__AVX512DQ__) && defined(__AVX512VL__)
+  // One vfpclassps + kortest: SNaN, QNaN, +Inf, -Inf (denormals are not exponent 255).
+  return _mm_fpclass_ps_mask(v, 0x99) != 0;
+#else
   const __m128i e = _mm_set1_epi32(0x7f800000);
   return !_mm_testz_si128(_mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), e), e), _mm_set1_epi32(-1));
+#endif
 }
 // Exact powers of two for the convert instructions' scale (was std::ldexp: a library call per
 // instruction, 5-7 % of the SPURS kernels in round 25). e < -126 gives 0 (a denormal scale is

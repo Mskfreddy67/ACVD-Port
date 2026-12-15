@@ -106,7 +106,7 @@ u32 branch_target(Op op, u32 w, u32 pc) {
   return (absolute ? u32(s16 << 2) : pc + u32(s16 << 2)) & (kLsSize - 4);
 }
 
-Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns) {
+Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns, std::vector<u32>* split_points) {
   Chunk c;
   c.entry = entry & (kLsSize - 4);
   std::set<u32> seen, calls, rets;
@@ -124,10 +124,19 @@ Chunk discover_chunk(const u8* ls, u32 entry, u32 max_insns) {
       bool cont = true;
       switch (f) {
         case Flow::Jump:
+          if (split_points && branch_target(op, w, pc) > pc) {
+            split_points->push_back(branch_target(op, w, pc));
+            cont = false;
+            break;
+          }
           work.push_back(branch_target(op, w, pc));
           cont = false;
           break;
         case Flow::CondJump:
+          if (split_points && branch_target(op, w, pc) > pc) {
+            split_points->push_back(branch_target(op, w, pc));
+            break;  // fall through in this chunk; the target is a new chunk
+          }
           work.push_back(branch_target(op, w, pc));
           break;
         case Flow::Call:

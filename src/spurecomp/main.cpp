@@ -17,6 +17,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/bytes.h"
@@ -502,6 +503,10 @@ int main(int argc, char** argv) {
   std::sort(files.begin(), files.end());
   std::map<u64, Compiled> chunks;
   size_t records = 0;
+  // SPU_SPLIT_FWD=1: split chunks at forward direct branches (see discover_chunk); the branch targets
+  // become chunk entries too (worklist per record).
+  const bool split_fwd = std::getenv("SPU_SPLIT_FWD") != nullptr && std::strcmp(std::getenv("SPU_SPLIT_FWD"), "0") != 0;
+  std::vector<u32> all_splits;
   for (const auto& f : files) {
     Image img;
     if (!load_record(f, img)) {
@@ -509,8 +514,16 @@ int main(int argc, char** argv) {
       continue;
     }
     ++records;
-    for (u32 entry : img.entries) {
-      Chunk c = discover_chunk(img.ls.get(), entry);
+    std::vector<u32> work(img.entries.begin(), img.entries.end());
+    std::unordered_set<u32> queued(work.begin(), work.end());
+    while (!work.empty()) {
+      const u32 entry = work.back();
+      work.pop_back();
+      std::vector<u32> splits;
+      Chunk c = discover_chunk(img.ls.get(), entry, 8192, split_fwd ? &splits : nullptr);
+      if (split_fwd)
+        for (u32 s : splits)
+          if (queued.insert(s).second) work.push_back(s), all_splits.push_back(s);
       if (!c.insns) continue;
       u64 h = chunk_hash(img.ls.get(), c);
       if (chunks.count(h)) continue;
@@ -518,6 +531,17 @@ int main(int argc, char** argv) {
       for (auto [b, e] : c.ranges)
         for (u32 pc = b; pc < e; pc += 4) cc.words.push_back(ls_word(img.ls.get(), pc));
       chunks.emplace(h, std::move(cc));
+    }
+  }
+  if (split_fwd) {  // every split target has a chunk entry in the table
+    std::unordered_set<u32> entries;
+    for (const auto& [h, cc] : chunks) entries.insert(cc.chunk.entry);
+    size_t missing = 0;
+    for (u32 s : all_splits)
+      if (!entries.count(s) && ++missing <= 10) std::fprintf(stderr, "split target 0x%05x has no chunk\n", s);
+    if (missing) {
+      std::fprintf(stderr, "%zu split target(s) without a chunk\n", missing);
+      return 1;
     }
   }
   std::error_code ec;
