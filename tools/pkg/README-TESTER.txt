@@ -48,8 +48,9 @@ libspurs_jq as .prx, flashATRAC.pic, flashMP3.pic.)
    then the game's first-run setup (emblem, pilot name, team) follows.
 
 Settings are in user\settings.ini (made by the setup: borderless window on the main display,
-frame rate cap 60 = 60 fps menus and the game's own 30 fps in missions, render_scale 100, or 75
-on displays above 1440 lines). Saves go to user\savedata. F11 or Alt+Enter switch window modes.
+frame rate cap 60 = 60 fps everywhere in menus, Workshop, AC Test and missions, render_scale 100,
+or 75 on displays above 1440 lines). Saves go to user\savedata. F11 or Alt+Enter switch window
+modes.
 
 
 3. CONTROLS
@@ -74,7 +75,7 @@ Keyboard and mouse (defaults; change them in user\settings.ini, [keyboard] and [
 - Tested so far: boot, first-run setup, World Menu, Workshop / Assembly, AC Test and story
   mission 01. Other missions and maps are untested: reports about them are very welcome.
 - Some SPU code (a few % of the game's SPU programs) is not pre-compiled and runs in an
-  interpreter the first time; a scene may stutter or run slower than 30 fps where it is used.
+  interpreter the first time; a scene may stutter or run below 60 fps where it is used.
   Reports with the scene name help.
 - Running natively on Windows is new: the port was developed under Wine. Anything that works
   differently on Windows (fps, audio, controller, crashes) is exactly what we want to hear.
@@ -91,10 +92,10 @@ Start with ./play.sh. DXVK is recommended: put DXVK's x64 d3d11.dll and dxgi.dll
 acvd.exe. A controller with stick drift can move menu cursors by itself (Wine passes it through).
 
 
-6. FEEDBACK
------------
+6. MAKING A REPORT
+------------------
 Run Make-Report.bat (Linux: ./make-report.sh) after the problem happened (before you start the
-game again). It writes acvd-report-<date>.zip in this folder. It contains ONLY:
+game again). It writes acvd-report-<date>.zip in this folder for you to keep. It contains ONLY:
   report.txt     port version, CPU model, GPU name and driver version, Windows version,
                  RAM size, display mode, and the list of files below
   perf.txt       frame-time summary of the last run (per minute), counts of warnings/errors
@@ -103,9 +104,7 @@ game again). It writes acvd-report-<date>.zip in this folder. It contains ONLY:
   setup-log.txt  the end of setup.log
 It contains no saves, no game files, no screenshots and no personal data: folder paths are
 written as <install>, your user folder as %USERPROFILE% and your account name as <user>.
-Open the zip and check it before you send it.
-Send it with a few words (what you did, what you expected, what happened) to:
-  [FEEDBACK ADDRESS - to be filled in before publishing]
+Open the zip and check what it holds before sharing it anywhere.
 
 
 7. LICENSES

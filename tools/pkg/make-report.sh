@@ -7,4 +7,4 @@ export WINEPREFIX="$here/local/wineprefix" WINEDEBUG=-all
 out="acvd-report-$(date -u +%Y%m%d-%H%M).zip"
 cd "$here"
 wine local/build/acvd-prep.exe report --install "$(winepath -w "$here")" --out "$(winepath -w "$here/$out")"
-echo "Send $here/$out with a few words on what you did and what went wrong."
+echo "Report written: $here/$out (check its contents before sharing it)."

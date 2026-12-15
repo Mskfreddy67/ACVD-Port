@@ -43,8 +43,8 @@ std::string check_inputs(const fs::path& disc, const Found& f, bool throw_first)
 std::string import_inputs(const fs::path& disc, const Found& f, const fs::path& data);
 
 // ---- settings and feedback (tester.cpp) ----
-// settings.ini defaults for a tester (created when missing: borderless, fps cap 60 = 60 in menus and
-// the game's own 30 in missions, render_scale from the primary display's height). Returns a note.
+// settings.ini defaults for a tester (created when missing: borderless, fps cap 60 = 60 fps
+// everywhere, render_scale from the primary display's height). Returns a note.
 std::string write_default_settings(const fs::path& file);
 // The feedback zip (make-report): newest run log trimmed, settings.ini, perf summary, system info.
 std::string make_report(const fs::path& install, const fs::path& out_zip);

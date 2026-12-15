@@ -9,6 +9,6 @@ if not exist "local\build\acvd-prep.exe" (
 for /f %%t in ('powershell -NoProfile -Command "(Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmm')"') do set STAMP=%%t
 "local\build\acvd-prep.exe" report --install "%~dp0." --out "%~dp0acvd-report-%STAMP%.zip"
 echo.
-echo Send acvd-report-%STAMP%.zip with a few words on what you did and what went wrong.
+echo Report written: acvd-report-%STAMP%.zip (check its contents before sharing it).
 explorer /select,"%~dp0acvd-report-%STAMP%.zip"
 pause

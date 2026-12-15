@@ -21,8 +21,8 @@ const char* const kHead =
 
 const char* const kDisplay =
     "[display]\n"
-    "# Frame rate in missions: 30, 60 (as on the console), 120, 144, display (the display's refresh\n"
-    "# rate) or uncapped. Menus and movies run at 60 (some menu fades count frames).\n"
+    "# Frame rate: 60 (default: 60 fps everywhere), 30 (the console's vblank lock), 120, 144, display\n"
+    "# (the display's refresh rate) or uncapped. Movies run at 60 (some menu fades count frames).\n"
     "fps = 60\n"
     "# windowed, fullscreen or borderless (borderless fullscreen); F11 or Alt+Enter switch\n"
     "mode = borderless\n"

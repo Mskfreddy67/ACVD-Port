@@ -42,7 +42,7 @@ def why(path):
     if p == "data/acvd_spu_manifest.txt":
         return "SPU manifest: entry points, LS ranges, file offsets and SHA-256 of the player's files; no code bytes (pkg_check grammar check)"
     if p == "data/ppu_hooks.txt":
-        return "5 guest addresses of setjmp/longjmp call targets (numbers + names), no code"
+        return "7 guest addresses of setjmp/longjmp and 60 fps (vsync/frame_dt) hook call targets (numbers + names), no code"
     if p == "data/toolchain.txt":
         return "pinned toolchain URLs and SHA-256 values"
     if p.startswith("third_party/zlib/"):

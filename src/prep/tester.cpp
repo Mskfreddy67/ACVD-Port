@@ -207,7 +207,7 @@ std::string perf_summary(const std::string& log) {
   };
   std::string s = strprintf("run length %.0f s; frame-time lines %zu; overall median %.1f ms (%.1f fps)\n", last_t, all.size(), median(all),
                             all.empty() ? 0.0 : 1000.0 / median(all));
-  s += "minute  median ms  max of 5-s means  (16.7 = 60 fps, 33.3 = 30 fps: the game runs missions at 30)\n";
+  s += "minute  median ms  max of 5-s means  (16.7 = 60 fps, 33.3 = 30 fps)\n";
   for (const auto& [min, v] : per_min)
     s += strprintf("%6d  %9.1f  %8.1f\n", min, median(v), *std::max_element(v.begin(), v.end()));
   s += strprintf("audio periods missed %ld | lines with interpreted SPU code %d | errors %d | fatal/panic %d\n", audio_missed, interp, errors, fatal);
@@ -261,7 +261,7 @@ std::string write_default_settings(const fs::path& file) {
   // The game is CPU-bound; above 1440 lines a 75 % scale keeps the GPU cost at about 1620p.
   int scale = h > 1440 ? 75 : 100;
   ini.set("display", "mode", "borderless");
-  ini.set("display", "fps", "60");  // the cap: menus run 60, missions at the game's own 30
+  ini.set("display", "fps", "60");  // the cap: 60 fps everywhere (menus, Workshop, AC Test and missions)
   ini.set("display", "render_scale", std::to_string(scale));
   ini.save(file);
   return strprintf("settings written: %s (borderless, fps cap 60, render_scale %d for a %u-line display)", file.string().c_str(), scale, h);
