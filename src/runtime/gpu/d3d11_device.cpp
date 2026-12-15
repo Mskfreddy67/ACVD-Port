@@ -223,15 +223,41 @@ bool device_init(void* hwnd) {
   return true;
 }
 
-// Logs why a creation call failed (once per kind); a removed device is reported with its reason.
+// The driver removed the device (a GPU hang or reset): nothing can be drawn any more, and drawing
+// on ended in a crash at the next resource it could not create (runs 20261214-202348, -203033,
+// 20261215-095110). The game says so and closes; the log keeps the reason.
+[[noreturn]] void device_lost(HRESULT reason) {
+  static std::atomic<bool> once{false};
+  if (!once.exchange(true)) {
+    const char* why = reason == DXGI_ERROR_DEVICE_HUNG             ? "the GPU stopped responding"
+                      : reason == DXGI_ERROR_DEVICE_RESET          ? "the GPU was reset"
+                      : reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "an internal error of the graphics driver"
+                      : reason == DXGI_ERROR_DEVICE_REMOVED        ? "the GPU was removed or its driver updated"
+                                                                   : "the graphics driver removed the device";
+    std::string text = ac4::strprintf(
+        "The graphics driver stopped the game's GPU device (0x%08lx: %s).\n\nThe game cannot draw any more and will close. "
+        "Your saves are not affected; the mission in progress is lost.\n\nThe log is in %s.",
+        (unsigned long)reason, why, rt::cfg().run_dir.c_str());
+    rt::log_flush();
+    MessageBoxA(nullptr, text.c_str(), "ARMORED CORE: VERDICT DAY", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+  }
+  rt::fatal(ac4::strprintf("the D3D11 device was removed (reason 0x%08lx)", (unsigned long)reason));
+}
+
+// Logs why a creation call failed (once per kind); a removed device is reported with its reason
+// and ends the game (device_lost).
 void report_failure(const char* what, HRESULT hr) {
-  static std::mutex mu;
-  static std::set<std::string> seen;
-  std::lock_guard lk(mu);
-  if (!seen.insert(what).second) return;
-  HRESULT removed = g_dev.dev->GetDeviceRemovedReason();
-  LOG_E("gpu", "%s failed (0x%08lx)%s", what, (unsigned long)hr,
-        removed != S_OK ? ac4::strprintf("; the D3D11 device was removed (reason 0x%08lx)", (unsigned long)removed).c_str() : "");
+  HRESULT removed = S_OK;
+  {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard lk(mu);
+    if (!seen.insert(what).second) return;
+    removed = g_dev.dev->GetDeviceRemovedReason();
+    LOG_E("gpu", "%s failed (0x%08lx)%s", what, (unsigned long)hr,
+          removed != S_OK ? ac4::strprintf("; the D3D11 device was removed (reason 0x%08lx)", (unsigned long)removed).c_str() : "");
+  }
+  if (removed != S_OK) device_lost(removed);
 }
 
 // The swap chain follows the window's client size (resizing, borderless fullscreen), checked
