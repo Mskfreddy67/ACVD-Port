@@ -173,13 +173,12 @@ int native_enabled() {
   if (m >= 0) return m;
   const char* e = std::getenv("ACVD_JQ_NATIVE");
   int n = 0;
-  if (e) {
-    if (!std::strcmp(e, "auto")) {
-      unsigned hw = std::thread::hardware_concurrency();
-      n = hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 4 : hw >= 6 ? 2 : 0;
-    } else {
-      n = std::atoi(e);
-    }
+  // Default on with automatic sizing (6 threads on >=16 hw threads); ACVD_JQ_NATIVE=0 disables.
+  if (!e || !std::strcmp(e, "auto")) {
+    unsigned hw = std::thread::hardware_concurrency();
+    n = hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 4 : hw >= 6 ? 2 : 0;
+  } else {
+    n = std::atoi(e);
   }
   if (n < 0) n = 0;
   if (n > int(kMaxThreads)) n = int(kMaxThreads);
@@ -896,10 +895,15 @@ int selftest(const std::string& eboot, u64 job_offset) {
 void summary() {
   static std::atomic<bool> done{false};
   if (done.exchange(true)) return;
+  // Drain in-flight jobs before auditing so push == done at a clean stop (report loudly if stuck).
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while (g_outstanding.load(std::memory_order_acquire) != 0 && std::chrono::steady_clock::now() < deadline) yield_();
+  const unsigned long long outstanding = g_outstanding.load(std::memory_order_relaxed);
+  if (outstanding != 0) g_invalid.store(true, std::memory_order_relaxed);
   const unsigned long long failed = g_failed.load(std::memory_order_relaxed);
   const bool bad = failed != 0 || g_invalid.load(std::memory_order_relaxed);
   const char* fmt = "summary: push %llu done %llu declined %llu argdecl %llu failed %llu full %llu gate %llu adone %llu "
-                    "trysync_eagain %llu spujobs %llu r8nz %llu%s";
+                    "trysync_eagain %llu spujobs %llu r8nz %llu outstanding %llu%s";
   if (bad)
     LOG_E("jq", fmt, (unsigned long long)g_push.load(std::memory_order_relaxed),
           (unsigned long long)g_done.load(std::memory_order_relaxed),
@@ -910,7 +914,7 @@ void summary() {
           (unsigned long long)g_alloc_done.load(std::memory_order_relaxed),
           (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
           (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed),
-          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), " (INVALID RUN)");
+          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), outstanding, " (INVALID RUN)");
   else
     LOG_I("jq", fmt, (unsigned long long)g_push.load(std::memory_order_relaxed),
           (unsigned long long)g_done.load(std::memory_order_relaxed),
@@ -921,7 +925,7 @@ void summary() {
           (unsigned long long)g_alloc_done.load(std::memory_order_relaxed),
           (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
           (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed),
-          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), "");
+          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), outstanding, "");
 }
 
 }  // namespace rt::spu::jq

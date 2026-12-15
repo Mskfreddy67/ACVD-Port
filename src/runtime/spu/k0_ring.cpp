@@ -146,13 +146,15 @@ struct Cfg {
 const Cfg& cfg() {
   static const Cfg c = [] {
     Cfg x;
-    x.ring = env_int("ACVD_RING_NATIVE", 0);
+    // Default on (validated VD profile: 18.9 ms vs 21.6 ms); disable with ACVD_RING_NATIVE=0
+    // and ACVD_RING_POST=0 (shadow modes 2 remain available for validation).
+    x.ring = env_int("ACVD_RING_NATIVE", 1);
     if (x.ring < 0 || x.ring > 2) x.ring = 0;
     x.loop = env_int("ACVD_RING_LOOP", 1) != 0;
     x.get_skip = env_int("ACVD_RING_GET_SKIP", 1);
     x.put_every = env_int("ACVD_RING_PUT_EVERY", 16);
     x.wait_spin = env_int("ACVD_RING_WAIT", 16);
-    x.post = env_int("ACVD_RING_POST", 0);
+    x.post = env_int("ACVD_RING_POST", 1);
     if (x.post < 0 || x.post > 2) x.post = 0;
     const int ev = env_int("ACVD_RING_EVERY", 64);
     x.every = ev > 0 ? unsigned(ev) : 64u;

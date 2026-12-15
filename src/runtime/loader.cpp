@@ -50,11 +50,12 @@ void link_variable(const std::string& lib, u32 vnid, u32 refs, u32 value) {
 
 // The game's display-list SPURS instance asks for 4 SPUs (priority 16): the manager job holds SPU 0
 // and its job chains (contention up to 5) get 3 workers. A PC has more cores than a PS3 has SPUs,
-// so the instance can be given more (ACVD_DL_SPUS, 4..8): same kernels, same workloads, more workers.
+// so the instance can be given more (ACVD_DL_SPUS, 4..8, default 6 as validated for T004): same
+// kernels, same workloads, more workers.
 void spurs_attr_pre(ppu::Ctx& ctx) {
   static const unsigned want = [] {
     const char* s = std::getenv("ACVD_DL_SPUS");
-    unsigned n = s ? unsigned(std::atoi(s)) : 4u;
+    unsigned n = s ? unsigned(std::atoi(s)) : 6u;
     return n < 4u ? 4u : (n > 8u ? 8u : n);
   }();
   if (ctx.r[6] == 4 && ctx.r[7] == 16 && want != 4) {
