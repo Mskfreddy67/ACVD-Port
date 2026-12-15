@@ -9,3 +9,5 @@
 0x0018f82c longjmp
 # Null-object guards (src/runtime/guest_guards.cpp).
 0x01172f4c skip_null_this   # AC model piece draw; this = 0 while the garage changes a part
+0x01486928 vsync_set   # display controller SetVSync(r3, r4 mode): 2 = flip every 2nd vblank (30 fps); the 60 fps setting turns it into 1 (runtime/game/frame_hooks.cpp)
+0x002756f8 frame_dt   # main loop time step: f1 = base * elapsed 60 Hz frames (measured, clamped), returned in f1; one call per sim step: sim] log (runtime/game/frame_hooks.cpp)
