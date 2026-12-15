@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <immintrin.h>
 #include <thread>
 
@@ -141,6 +142,7 @@ struct Cfg {
   int put_every = 16;
   int wait_spin = 16;
   int post = 0;        // 0 off, 1 native fast post, 2 shadow
+  int diag = 0;        // ACVD_RING_DIAG=1: fallback/plan-fail counters (off by default)
   unsigned every = 64;
 };
 const Cfg& cfg() {
@@ -156,6 +158,7 @@ const Cfg& cfg() {
     x.wait_spin = env_int("ACVD_RING_WAIT", 16);
     x.post = env_int("ACVD_RING_POST", 1);
     if (x.post < 0 || x.post > 2) x.post = 0;
+    x.diag = env_int("ACVD_RING_DIAG", 0) != 0;
     const int ev = env_int("ACVD_RING_EVERY", 64);
     x.every = ev > 0 ? unsigned(ev) : 64u;
     return x;
@@ -167,6 +170,11 @@ const Cfg& cfg() {
 std::atomic<unsigned long long> g_fetch{0}, g_fetch_fallback{0}, g_cmds{0}, g_get_skips{0}, g_state_puts{0};
 std::atomic<unsigned long long> g_post{0}, g_post_checked{0}, g_post_mismatch{0};
 std::atomic<unsigned long long> g_loop_checked{0}, g_loop_mismatch{0}, g_shadow_skips{0};
+// Fallback diagnostics: why[] index: 0 code bytes, 1 regs, 2 mfc_eah, 3 line_ea, 4 wait_put/not ready,
+// 5 llar_noop_commit. Plan-failure histogram is by command id.
+std::atomic<unsigned long long> g_fb_why[8] = {};
+std::atomic<unsigned long long> g_plan_fail[256] = {};
+std::atomic<unsigned long long> g_loop_yield_stops{0}, g_done_stops{0};
 
 bool code_is(const Thread& t, u32 pc, const u32* words, size_t n) {
   if (pc + n * 4 > kLsSize) return false;
@@ -256,24 +264,28 @@ int ring_wait_put(Thread& t, StatePend* pend, u32 line_ea, u32 get) {
 }
 
 // Takes one command from the ring into LS[kCmdLs] and advances LS[kStateLs].get += 16.
-bool ring_fetch_take(Thread& t, Fetched* f, bool lazy, StatePend* pend) {
+bool ring_fetch_take(Thread& t, Fetched* f, bool lazy, StatePend* pend, int* why = nullptr) {
   const Cfg& c = cfg();
-  if (!c.ring) return false;
+  auto fail = [&](int r) {
+    if (why) *why = r;
+    return false;
+  };
+  if (!c.ring) return fail(7);
   if (pref32(t, 84) != kLineLs || pref32(t, 85) != kStateLs || pref32(t, 86) != 0x554cu ||
       pref32(t, 87) != kBufLs)
-    return false;
-  if (t.mfc_eah != 0) return false;
+    return fail(1);
+  if (t.mfc_eah != 0) return fail(2);
   const v128 old_line = get128(t.ls, kLineLs);
   const v128 state = get128(t.ls, kStateLs);
   const u32 line_ea = w3(old_line) & ~127u;
-  if (line_ea < 0x10000u) return false;
+  if (line_ea < 0x10000u) return fail(3);
   const int mode = c.ring;  // 1 native; shadow handled in hook
   const bool known = (mode == 1) && (w0(old_line) != w0(state));
   if (!known) {
     const u8* mem = ppu::mem();
-    if (be32(mem + line_ea) == w0(state) && !ring_wait_put(t, pend, line_ea, w0(state))) return false;
+    if (be32(mem + line_ea) == w0(state) && !ring_wait_put(t, pend, line_ea, w0(state))) return fail(4);
     state_put_flush(t, pend);
-    if (!llar_noop_commit(t, kLineLs, line_ea)) return false;
+    if (!llar_noop_commit(t, kLineLs, line_ea)) return fail(5);
     if (t.event_mask != kEV_LR) write_channel(t, SPU_WrEventMask, kEV_LR);
   } else {
     t.res_valid = false;
@@ -864,12 +876,17 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
     return 1;
   }
   if (be32(t.ls + kDoneLs) != 0) {
+    if (c.diag) g_done_stops.fetch_add(1, std::memory_order_relaxed);
     state_put_flush(t, pend);
     ring_fetch_regs(t, *f0);
     return 1;
   }
   LoopPlan p;
   if (!plan_cmd(t.ls, sp, &p)) {
+    if (c.diag) {
+      const u32 cmd = w0(get128(t.ls, kCmdLs)) & 255u;
+      g_plan_fail[cmd].fetch_add(1, std::memory_order_relaxed);
+    }
     state_put_flush(t, pend);
     ring_fetch_regs(t, *f0);
     return 1;
@@ -901,12 +918,26 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
     last_cmd = p.cmd_qw;
     n++;
     Fetched fnext;
-    if (loop_yield(t) || !ring_fetch_take(t, &fnext, true, pend)) {
+    if (loop_yield(t)) {
+      if (c.diag) g_loop_yield_stops.fetch_add(1, std::memory_order_relaxed);
+      out = 0;
+      break;
+    }
+    if (!ring_fetch_take(t, &fnext, true, pend)) {
       out = 0;
       break;
     }
     f = fnext;
-    if (loop_yield(t) || !plan_cmd(t.ls, sp, &p)) {
+    if (loop_yield(t)) {
+      if (c.diag) g_loop_yield_stops.fetch_add(1, std::memory_order_relaxed);
+      out = 1;
+      break;
+    }
+    if (!plan_cmd(t.ls, sp, &p)) {
+      if (c.diag) {
+        const u32 cmd = w0(get128(t.ls, kCmdLs)) & 255u;
+        g_plan_fail[cmd].fetch_add(1, std::memory_order_relaxed);
+      }
       out = 1;
       break;
     }
@@ -949,14 +980,17 @@ bool hook(Thread& t) {
     if (c.ring == 2) return hook_fetch_shadow(t);
     if (!code_is(t, kFetchPc, kFetchCode, 4)) {
       g_fetch_fallback.fetch_add(1, std::memory_order_relaxed);
+      if (c.diag) g_fb_why[0].fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     Fetched f;
     StatePend pend;
     const bool lazy = c.loop != 0;
-    const bool took = ring_fetch_take(t, &f, lazy, lazy ? &pend : nullptr);
+    int why = -1;
+    const bool took = ring_fetch_take(t, &f, lazy, lazy ? &pend : nullptr, &why);
     if (!took) {
       g_fetch_fallback.fetch_add(1, std::memory_order_relaxed);
+      if (c.diag && why >= 0 && why < 8) g_fb_why[why].fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     g_fetch.fetch_add(1, std::memory_order_relaxed);
@@ -992,6 +1026,27 @@ void summary() {
         (unsigned long long)g_loop_mismatch.load(std::memory_order_relaxed),
         (unsigned long long)g_loop_checked.load(std::memory_order_relaxed),
         (unsigned long long)g_shadow_skips.load(std::memory_order_relaxed));
+  if (!c.diag) return;
+  unsigned long long pf_sum = 0;
+  for (int i = 0; i < 256; ++i) pf_sum += g_plan_fail[i].load(std::memory_order_relaxed);
+  if (g_fetch_fallback.load(std::memory_order_relaxed) || g_loop_yield_stops.load(std::memory_order_relaxed) ||
+      g_done_stops.load(std::memory_order_relaxed) || pf_sum) {
+    std::string pf;
+    for (int i = 0; i < 256; ++i) {
+      const unsigned long long v = g_plan_fail[i].load(std::memory_order_relaxed);
+      if (v) pf += ac4::strprintf(" %d:%llu", i, v);
+    }
+    LOG_I("ring", "diag: fallback why code %llu regs %llu eah %llu lineea %llu wait %llu llar %llu | loop yield %llu done %llu planfail%s",
+          (unsigned long long)g_fb_why[0].load(std::memory_order_relaxed),
+          (unsigned long long)g_fb_why[1].load(std::memory_order_relaxed),
+          (unsigned long long)g_fb_why[2].load(std::memory_order_relaxed),
+          (unsigned long long)g_fb_why[3].load(std::memory_order_relaxed),
+          (unsigned long long)g_fb_why[4].load(std::memory_order_relaxed),
+          (unsigned long long)g_fb_why[5].load(std::memory_order_relaxed),
+          (unsigned long long)g_loop_yield_stops.load(std::memory_order_relaxed),
+          (unsigned long long)g_done_stops.load(std::memory_order_relaxed),
+          pf.empty() ? " none" : pf.c_str());
+  }
 }
 
 }  // namespace rt::spu::k0

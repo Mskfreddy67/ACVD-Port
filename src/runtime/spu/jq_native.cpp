@@ -187,7 +187,7 @@ int native_enabled() {
     return 0;
   }
   g_cfg.mode = -1;
-  g_cfg.depth = std::max(1, env_int("ACVD_JQ_NATIVE_DEPTH", 40));
+  g_cfg.depth = std::max(1, env_int("ACVD_JQ_NATIVE_DEPTH", 256));  // 256: 18.0 ms vs 18.9 ms @40
   g_cfg.sync = std::getenv("ACVD_JQ_NATIVE_SYNC") != nullptr;
   g_cfg.stats = std::getenv("ACVD_JQ_NATIVE_STATS") != nullptr;
   g_cfg.gate_timeout_ms = std::max(1, env_int("ACVD_JQ_GATE_TIMEOUT_MS", 1000));
