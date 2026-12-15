@@ -355,6 +355,91 @@ bool ring_fetch_take(Thread& t, Fetched* f, bool lazy, StatePend* pend, int* why
   return true;
 }
 
+// Fast inner fetch for the native simple-command loop (ring mode 1). Handles the common case
+// (producer has moved past our get, command block already in LS/memo) without the repeated
+// 16-byte LS copies, state rewrite and per-command memcmp; everything else falls back to
+// ring_fetch_take, which also re-syncs the producer line and waits for space.
+bool ring_fetch_next(Thread& t, Fetched* f, StatePend* pend, bool& trust_buf) {
+  const Cfg& c = cfg();
+  if (!c.ring || pref32(t, 84) != kLineLs || pref32(t, 85) != kStateLs || pref32(t, 86) != 0x554cu ||
+      pref32(t, 87) != kBufLs || t.mfc_eah != 0)
+    return ring_fetch_take(t, f, true, pend);
+  const u32 old_get = be32(t.ls + kStateLs);
+  const u32 line_put = be32(t.ls + kLineLs);
+  if (line_put == old_get) {  // nothing new in the ring: refresh/wait like ring_fetch_take
+    trust_buf = false;
+    return ring_fetch_take(t, f, true, pend);
+  }
+  const v128 old_line = get128(t.ls, kLineLs);
+  const u32 line_ea = w3(old_line) & ~127u;
+  if (line_ea < 0x10000u) {
+    trust_buf = false;
+    return ring_fetch_take(t, f, true, pend);
+  }
+  const v128 state = get128(t.ls, kStateLs);
+  t.res_valid = false;
+  t.atomic_stat = 0;
+  t.atomic_valid = false;
+  if (t.event_mask != kEV_LR) write_channel(t, SPU_WrEventMask, kEV_LR);
+  const u32 get = old_get;
+  const u32 blk = get & ~127u;
+  const u32 lsa_raw = pref32(t, 87);
+  const u32 lsa = lsa_raw & (kLsSize - 1u);
+  GetMemo* m = &t_get_memo;
+  const bool memo_ok = c.get_skip && m->t == &t && m->ea == blk && m->lsa == lsa &&
+                       m->last_get >= blk && get > m->last_get && get + 16u <= m->put;
+  int skip = 0;
+  if (memo_ok) {
+    if (trust_buf) {
+      skip = 1;
+    } else {
+      const u32 off = get & 112u;
+      skip = std::memcmp(t.ls + ((lsa + off) & (kLsSize - 1u)), m->q + off, 16) == 0;
+    }
+  }
+  if (!skip) {
+    t.mfc_lsa = lsa_raw;
+    t.mfc_eah = 0;
+    t.mfc_eal = blk;
+    t.mfc_size = 128;
+    t.mfc_tag = 0;
+    mfc_command(t, MFC_GET);
+    t.tag_mask = 1u;
+    t.tag_stat = 1u;
+    t.tag_stat_valid = false;
+    t.tag_update = 0;
+    if (c.get_skip && !(lsa & 15u) && lsa + 128u <= kLsSize) {
+      m->t = &t;
+      m->ea = blk;
+      m->lsa = lsa;
+      m->put = w0(old_line);
+      std::memcpy(m->q, t.ls + lsa, 128);
+      trust_buf = true;
+    } else {
+      m->t = nullptr;
+    }
+  } else {
+    g_get_skips.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (m->t == &t) m->last_get = get;
+  const v128 r77 = state;
+  const v128 r79 = get128(t.ls, lsa + (get & 127u));
+  v128 r75 = r77;
+  r75.u32x[3] = w0(r77) + 16u;
+  put128(t.ls, kCmdLs, r79);
+  put_be32(t.ls + kStateLs, get + 16u);
+  pend->dirty = true;
+  pend->eal = w3(r75);
+  f->tag9_status = 512u;
+  f->old_line = old_line;
+  f->state = state;
+  f->line = old_line;
+  f->r77 = r77;
+  f->r79 = r79;
+  f->r75 = r75;
+  return true;
+}
+
 void ring_fetch_regs(Thread& t, const Fetched& f) {
   v128* r = t.gpr;
   const v128 r78 = v_cwd(r[1], 0);
@@ -419,8 +504,7 @@ inline bool is_simple_cmd(u32 c) {
   return (c >= 7u && c <= 19u) || c == 21u;
 }
 
-bool plan_cmd(const u8* ls, u32 sp, LoopPlan* p) {
-  const v128 c = get128(ls, kCmdLs);
+bool plan_cmd(const u8* ls, u32 sp, LoopPlan* p, const v128& c) {
   const u32 cw0 = w0(c), cw1 = w1(c), cw2 = w2(c);
   const u32 cmd = cw0 & 255u;
   const u32 state_base = be32(ls + kStatePtrLs);
@@ -541,7 +625,7 @@ bool plan_cmd(const u8* ls, u32 sp, LoopPlan* p) {
   if (p->has_get) {
     if (p->get_size < 16u || p->get_size > 16384u) return false;
     if ((p->get_lsa | p->get_eal | p->get_size) & 15u) return false;
-    if (p->get_eal < 0x10000u) return false;
+    if (p->get_eal < 0x10000u || p->get_eal >= kThreadBase) return false;
     if (!range_safe(p->get_lsa, p->get_size, sp)) return false;
   }
   return true;
@@ -619,11 +703,7 @@ void apply_ls(u8* ls, const LoopPlan& p) {
     default:
       break;
   }
-  if (p.state_adv) {
-    v128 st = get128(ls, kStateLs);
-    st.u32x[3] += p.state_adv;
-    put128(ls, kStateLs, st);
-  }
+  if (p.state_adv) put_be32(ls + kStateLs, be32(ls + kStateLs) + p.state_adv);
 }
 
 // ---- post routine 0x37b0 fast path ----
@@ -776,7 +856,7 @@ bool simulate_iter(u8* ls, const u8* gmem, u32 sp) {
   if (!is_simple_cmd(cb)) return false;
   if (be32(ls + kDoneLs) != 0) return false;
   LoopPlan p;
-  if (!plan_cmd(ls, sp, &p)) return false;
+  if (!plan_cmd(ls, sp, &p, cmd)) return false;
   if (p.has_get) std::memcpy(ls + p.get_lsa, gmem + p.get_eal, p.get_size);
   apply_ls(ls, p);
   const v128 desc = get128(ls, kDescLs);
@@ -882,7 +962,7 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
     return 1;
   }
   LoopPlan p;
-  if (!plan_cmd(t.ls, sp, &p)) {
+  if (!plan_cmd(t.ls, sp, &p, f0->r79)) {
     if (c.diag) {
       const u32 cmd = w0(get128(t.ls, kCmdLs)) & 255u;
       g_plan_fail[cmd].fetch_add(1, std::memory_order_relaxed);
@@ -896,6 +976,13 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
   v128 last_cmd = p.cmd_qw;
   unsigned n = 0;
   int out = 1;
+  bool trust_buf = false;
+  if (c.get_skip) {
+    const GetMemo* m = &t_get_memo;
+    const u32 lsa = pref32(t, 87) & (kLsSize - 1u);
+    if (m->t == &t && m->lsa == lsa && !(lsa & 15u) && lsa + 128u <= kLsSize)
+      trust_buf = std::memcmp(t.ls + lsa, m->q, 128) == 0;
+  }
   for (;;) {
     if (p.has_get) {
       t.mfc_lsa = p.get_lsa;
@@ -903,7 +990,7 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
       t.mfc_eal = p.get_eal;
       t.mfc_size = p.get_size;
       t.mfc_tag = 0;
-      mfc_command(t, MFC_GET);
+      dma_get_fast(t, p.get_lsa, p.get_eal, p.get_size);
       t.tag_mask = 1u;
       t.tag_stat = 1u;
       t.tag_stat_valid = false;
@@ -923,7 +1010,7 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
       out = 0;
       break;
     }
-    if (!ring_fetch_take(t, &fnext, true, pend)) {
+    if (!ring_fetch_next(t, &fnext, pend, trust_buf)) {
       out = 0;
       break;
     }
@@ -933,7 +1020,7 @@ int ring_loop(Thread& t, Fetched* f0, StatePend* pend) {
       out = 1;
       break;
     }
-    if (!plan_cmd(t.ls, sp, &p)) {
+    if (!plan_cmd(t.ls, sp, &p, f.r79)) {
       if (c.diag) {
         const u32 cmd = w0(get128(t.ls, kCmdLs)) & 255u;
         g_plan_fail[cmd].fetch_add(1, std::memory_order_relaxed);

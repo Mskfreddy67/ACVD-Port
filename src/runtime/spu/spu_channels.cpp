@@ -598,6 +598,26 @@ void mfc_command_impl(Thread& t, u32 cmd) {
 // Waits for an event with the line-write sequence, bounded by the decrementer deadline and a
 // polling interval for reservation loss caused by plain PPU stores.
 void wait_event(Thread& t, u32 seq, u32 spins) {
+  // With the native Edge JobQueue runner on, the game's SPURS job worker kernels (Kernel1..5) never
+  // receive a job: PushJob2 is taken by jq::push_hook before the queue. Their idle event-wait loop
+  // otherwise spins/yields forever (~0.25 core each, 1.2 cores total); sleep on the sequence until
+  // a line write or the 1 ms timeout instead. If push_hook ever declines a job it falls back to
+  // the lifted PushJob2, whose line notification still wakes these threads.
+  if (jq::native_active()) {
+    thread_local const Thread* idle_t = nullptr;
+    thread_local bool idle_k = false;
+    if (idle_t != &t) {
+      idle_t = &t;
+      const std::string& n = t.name;
+      const size_t p = n.find("DLSpursManagerCellSpursKernel");
+      idle_k = p != std::string::npos && p + 28 < n.size() && n.back() != '0';
+    }
+    if (idle_k) {
+      std::unique_lock lk(t.m);
+      t.cv.wait_for(lk, std::chrono::milliseconds(2), [&] { return t.stop_request.load(std::memory_order_relaxed); });
+      return;
+    }
+  }
   // Spin, then yield, then sleep until a line write (or 1 ms). With few logical processors (a
   // two-core laptop) every spinning or yielding SPU takes processor time from the threads it waits
   // for (the opening movie ran at a quarter of its speed on two processors, run 20261024-165647):
@@ -723,6 +743,16 @@ void ev_end(const Thread& t, const EvWaitStart& s, u64 dt, u32 ev) {
 }
 
 }  // namespace
+
+// Fast path for a 16-byte-aligned guest-memory GET (the K0 ring simple-command loop). The
+// caller guarantees size <= 16384, lsa+size <= kLsSize (no wrap), eal < kThreadBase and
+// 16-byte alignment of lsa/eal/size; the generic dma() keeps handling everything else.
+void dma_get_fast(Thread& t, u32 lsa, u32 eal, u32 size) {
+  const u8* mem = ppu::mem() + eal;
+  note_own_ls_write(t, lsa, mem, size);
+  copy_bytes(t.ls + lsa, mem, size);
+  if (__builtin_expect(rsx::spu_notes_on(), 0)) rsx::note_spu_get(t.name.c_str(), t.pc, eal, size, mem);
+}
 
 void note_own_ls_write_slow(Thread& t, u32 lsa, const u8* src, u32 size) {
   lsa &= kLsSize - 1;

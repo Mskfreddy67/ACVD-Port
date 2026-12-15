@@ -257,6 +257,8 @@ extern const bool g_no_chain;
 
 // Executes one MFC command (channels.cpp): used by the inline MFC_Cmd path of recompiled code.
 void mfc_command(Thread& t, u32 cmd);
+// Fast aligned guest-memory GET for the native K0 ring loop (see spu_channels.cpp).
+void dma_get_fast(Thread& t, u32 lsa, u32 eal, u32 size);
 
 // Name of a decoded opcode (spu_interp.cpp), for diagnostics.
 const char* op_name(u32 op);

@@ -119,10 +119,13 @@ struct Worker {
   u32 idx = 0;
   u32 seq = 0;
   bool holding = false;
+  bool waiting = false;
+  std::condition_variable cv;  // targeted wake for the alloc-gate turn
   u32 alloc_ret = 0;
   u32 desc_ea = 0;  // private guest copy of the job descriptor (ctx+0x2c eaJobDescriptor)
   u64 hold_start = 0;
 };
+Worker* g_workers[kMaxThreads] = {};
 
 u8 (*g_ring)[kDescSize] = nullptr;
 u8* g_fin = nullptr;
@@ -136,7 +139,6 @@ std::mutex g_drain_mu;
 std::condition_variable g_drain_cv;
 
 std::mutex g_am;
-std::condition_variable g_acv;
 u32 g_alloc_next = 0;
 bool g_alloc_inuse = false;
 
@@ -335,6 +337,15 @@ void advance_adone_locked(u32 seq) {
   }
 }
 
+// Only the worker whose seq is g_alloc_next may enter the alloc critical section; wake just that
+// worker instead of all waiters (notify_all caused a 5-way thundering herd per job).
+void wake_alloc_waiters_locked() {
+  for (int i = 0; i < int(kMaxThreads); ++i) {
+    Worker* o = g_workers[i];
+    if (o && o->waiting && !g_alloc_inuse && int(o->seq - g_alloc_next) <= 0) o->cv.notify_one();
+  }
+}
+
 void alloc_gate(Worker& w, Thread& t) {
   if (w.holding) return;
   g_gate.fetch_add(1, std::memory_order_relaxed);
@@ -343,9 +354,10 @@ void alloc_gate(Worker& w, Thread& t) {
   std::unique_lock lk(g_am);
   const auto ready = [&] { return int(w.seq - g_alloc_next) <= 0 && !g_alloc_inuse; };
   if (!ready()) {
+    w.waiting = true;
     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_cfg.gate_timeout_ms);
     while (!ready()) {
-      if (g_acv.wait_until(lk, dl) == std::cv_status::timeout) {
+      if (w.cv.wait_until(lk, dl) == std::cv_status::timeout) {
         if (ready()) break;
         LOG_E("jq", "GATE WATCHDOG: worker %u seq %u blocked >%d ms (alloc_next %u inuse %d holder worker %d seq %u push %llu "
                    "done %llu failed %llu); forcing gate release",
@@ -362,6 +374,7 @@ void alloc_gate(Worker& w, Thread& t) {
         break;
       }
     }
+    w.waiting = false;
   }
   g_alloc_inuse = true;
   g_gate_holder_idx.store(int(w.idx));
@@ -384,8 +397,8 @@ void alloc_done(Worker& w) {
     g_gate_holder_idx.store(-1);
     g_gate_holder_seq.store(0);
     advance_adone_locked(w.seq);
+    wake_alloc_waiters_locked();
   }
-  g_acv.notify_all();
 }
 
 void finish_alloc_seq(Worker& w) {
@@ -396,8 +409,8 @@ void finish_alloc_seq(Worker& w) {
   {
     std::lock_guard lk(g_am);
     if (int(w.seq - g_alloc_next) >= 0) advance_adone_locked(w.seq);
+    wake_alloc_waiters_locked();
   }
-  g_acv.notify_all();
 }
 
 // ---- queue client ----
@@ -568,6 +581,7 @@ void worker_main(u32 idx) {
   w.desc_ea = vm::alloc(vm::Area::Main, 0x1000, 0x1000);
   if (!w.desc_ea) LOG_W("jq", "worker %u: no guest page for eaJobDescriptor scratch; ctx+0x2c stays 0", idx);
   t_worker = &w;
+  { std::lock_guard lk(g_am); g_workers[idx] = &w; }
   t_halt_pc = 0;
   g_watch_t[idx].store(t, std::memory_order_relaxed);
   g_ready.fetch_add(1, std::memory_order_release);
