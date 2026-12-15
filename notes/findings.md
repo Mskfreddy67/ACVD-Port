@@ -1341,7 +1341,9 @@ watch on given addresses).
   3. No data/shader_manifest.txt: shaders compile while playing.
   4. DONE (2026-12-15): the SDATA keys are no longer in src/runtime/sdata.cpp; the player puts
      them into keys.txt (<data>\config\ or next to acvd.exe, README). They are still in the git
-     history (07f26fc / 24ef1ad, pushed to origin).
+     history: rewritten 2026-12-15 (filter-branch, force-pushed main and
+     fix/3d-scene-jq-setjmp). Still on GitHub: PR #1 and #2 refs and the fork
+     WhoseverPainter/ACVD-Port (only GitHub support / the fork owner can remove those).
 
 ## 2026-12-15: user's play run on test/unconfirmed (run 20261215-091344, 25 min, 6 sorties)
 
