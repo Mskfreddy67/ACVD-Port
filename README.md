@@ -1,26 +1,38 @@
 # ARMORED CORE: VERDICT DAY: unofficial native PC port
 
-> **Work in progress: not playable yet.** This repository is for developers and testers.
+> [!IMPORTANT]
+> - **Unofficial fan project.** Not affiliated with, endorsed or sponsored by FromSoftware,
+>   Bandai Namco Entertainment, Sony Interactive Entertainment or any other rights holder.
+>   ARMORED CORE is a trademark of its owners.
+> - **You need your own copy of the game.** This repository contains no game data, no game code
+>   and no keys. Everything taken from the game is generated on your PC from your own dump.
+> - **Work in progress.** Expect bugs, low frame rates in heavy fights and crashes in long
+>   sessions (see Known problems).
+> - **No online play.** Network and PSN functions are offline stubs.
+> - Do not ask for game files, keys or pre-built game code: they will not be provided.
 
-A native 64-bit Windows version of **ARMORED CORE: VERDICT DAY** (PS3). It is made by static
-recompilation: the game's PowerPC (PPU) and SPU code is translated ahead of time into C++ and
-compiled on your PC, from your own copy of the game. Nothing is emulated at run time except the
-SPU code that has not been translated yet.
+## What you get
+
+- A native 64-bit Windows version of **ARMORED CORE: VERDICT DAY** (PS3), made by static
+  recompilation: the game's PowerPC (PPU) and SPU code is translated ahead of time into C++ and
+  compiled on your PC. Nothing is emulated at run time except SPU code not translated yet.
+- The whole game offline: Setup, World Menu, Workshop, Sortie, missions and the AC test.
+- The game's own sound (FMOD), saves, the on-screen keyboard.
+- Keyboard, mouse and gamepad with Verdict Day's control layout; the mouse turns and looks, the
+  mouse buttons fire the arm units.
+- Window or borderless fullscreen (F11 / Alt+Enter), any resolution.
 
 | Region | Disc | State |
 | --- | --- | --- |
 | USA | `BLUS31194` | the version this port is developed with |
 | Europe | `BLES01898` | not tested |
 
-This repository contains **no game data, no game code and no keys**. Everything taken from the
-game is generated locally from your own dump and is never part of the repository.
-
 ## Status (December 2026)
 
 ### What works
 
 - Boot, the Setup screen (with the on-screen keyboard for the pilot name), save data.
-- World Menu, Workshop (the garage is drawn at about 30 fps), Sortie.
+- World Menu, Workshop (the garage is drawn at 30 fps), Sortie.
 - Missions and the AC test: they start, can be played and can be left again.
 - Sound through the game's FMOD.
 - Keyboard, mouse and gamepad, with Verdict Day's control layout. The mouse turns and looks,
@@ -30,10 +42,11 @@ game is generated locally from your own dump and is never part of the repository
 
 | Problem | Details |
 | --- | --- |
-| Combat runs at about 8-9 fps (target 30) | the game's SPU work is the bottleneck |
-| The AC is drawn black in combat | some cube maps are not converted correctly |
-| Parts of the scene or whole objects sometimes vanish | reported, not reproduced yet |
-| No launcher, no release | the game files are prepared and the port is built by hand |
+| Combat runs at about 25 fps (target 30); heavy fights drop to 15-20 | the game's SPU work is the bottleneck |
+| The AC is drawn too dark, almost black (Workshop and combat) | the material's base colour comes out near zero; being investigated |
+| Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
+| The game can stop after 35-50 minutes of play | FMOD's memory runs out (the game's own error message); being investigated |
+| Sound can drop out in heavy fights | FMOD's SPU mixer is overloaded |
 | No online play | network and PSN functions are offline stubs |
 
 The full list with technical details is in [`notes/findings.md`](notes/findings.md); the next
@@ -64,6 +77,21 @@ steps are in [`notes/plan.md`](notes/plan.md).
   the tutorial question. The log names the missing file.
 - The toolchain listed in [`data/toolchain.txt`](data/toolchain.txt) (llvm-mingw, CMake, Ninja).
   `tools\bootstrap.ps1` downloads it and checks every archive's SHA-256.
+
+### Keys for the game's script files
+
+The game's Lua scripts (`bind/script.bhd.sdat`, `script.bdt.sdat`) are SDATA files. The port
+decrypts them once and keeps the result, but the keys are not in this repository. Put them into
+`keys.txt` in the data folder's `config` folder (`local\config\keys.txt` in a development
+setup) or next to `acvd.exe`:
+
+```text
+SDAT_KEY   = <32 hex digits>
+EDAT_KEY_0 = <32 hex digits>
+EDAT_KEY_1 = <32 hex digits>
+```
+
+Without them the log names the file that could not be decrypted and where `keys.txt` is expected.
 
 ### Build
 
@@ -102,10 +130,14 @@ OveredV, the ARMORED CORE V native port by shameless-vibecoder and contributors
 ([shameless-vibecoder/OveredV](https://github.com/shameless-vibecoder/OveredV), MIT); the details
 are in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-## License and legal
+## License
 
 The source code is under the MIT license ([`LICENSE`](LICENSE)); third-party components are listed
 in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-Not affiliated with, endorsed or sponsored by FromSoftware, Bandai Namco Entertainment, Sony
-Interactive Entertainment or any other rights holder. ARMORED CORE is a trademark of its owners.
+## Release
+
+**The first release comes out on Friday, 18 December 2026.** Until then this repository is for
+developers and testers.
+
+![The Workshop in the port (1920x1200)](docs/workshop.webp)
