@@ -82,6 +82,26 @@ menus.
   baked into a render target, then copied or compressed by the CPU or SPU) gets nothing, because
   we never write surfaces back to guest memory. Check this before anything else.
 
+## 5. Visuals: black smoke, AC effects seen through objects (user, 2026-12-15)
+
+Two bugs in combat, both there before the native render ring (user's screenshots 2026-12-15):
+
+- **Black smoke.** After explosions, large black shapes with blocky, stair-stepped edges (a smoke
+  or shock-wave effect drawn black, apparently at a reduced resolution).
+- **AC effects through objects.** The AC's effects (booster glow, lights) are visible through
+  objects that should hide them.
+
+Checked so far (notes/findings.md, 2026-12-15):
+
+- Not a stale depth buffer read by an RSX transfer. Transfers read only four small colour
+  surfaces (256/128/64 at 0xc2ff0000, 512x256 at 0xc389de00), never a depth buffer.
+- Next suspect for the effects: the pixel-count reports (~90 per combat frame) that games use to
+  hide glows behind objects. Log what our counts return.
+- For the black smoke: the depth-as-colour copies (kDepthCopiesPerFrame = 8), and the low-
+  resolution effect target and its composite.
+
+Parked by the user: FPS first.
+
 ## Other ports to learn from
 
 - **OveredV** (Armored Core V, PS3, same engine; MIT): code can be reused with credit.
