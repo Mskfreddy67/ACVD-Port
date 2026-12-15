@@ -16,6 +16,7 @@ void sleep_us(u64 us);
 namespace rt::rsx {
 
 std::atomic<u32> g_acquire_ea{0}, g_acquire_value{0};  // diagnostics: pending semaphore acquire
+std::atomic<u32> g_cur_method{0xffffffffu}, g_cur_method_count{0}, g_cur_method_index{0};  // W1 diag
 
 namespace {
 
@@ -73,6 +74,9 @@ void buffer_copy() {
   u32 out_loc = dma_location(reg(m::NV0039_SET_CONTEXT_DMA_BUFFER_OUT));
   u32 src = offset_to_ea(reg(m::NV0039_OFFSET_IN), in_loc), dst = offset_to_ea(reg(m::NV0039_OFFSET_OUT), out_loc);
   if (!line_len || !lines) return;
+  if (rtlog_on())
+    LOG_I("frame", "NV0039 copy %s:%08x -> %s:%08x, %u lines of %u, pitch %d/%d", in_loc ? "M" : "L", reg(m::NV0039_OFFSET_IN), out_loc ? "M" : "L",
+          reg(m::NV0039_OFFSET_OUT), lines, line_len, in_pitch, out_pitch);
   if (!src || !dst || in_stride == 0 || in_stride > 4 || out_stride == 0 || out_stride > 4) {
     LOG_E("rsx", "NV0039 copy ignored (src 0x%x dst 0x%x strides %u/%u)", src, dst, in_stride, out_stride);
     return;
@@ -114,6 +118,7 @@ void inline_color(u32 index, u32 arg) {
     if (!ea) return;
     ppu::w32(ea, arg);
     renderer_memory_written(ea, 4);
+    if (rtlog_on()) LOG_I("frame", "NV308A %08x <- %08x", ea, arg);
   }
 }
 
@@ -181,6 +186,9 @@ void scaled_image() {
     LOG_E("rsx", "NV3089 blit to unmapped destination 0x%x", dst_base);
     return;
   }
+  if (rtlog_on())
+    LOG_I("frame", "NV3089 blit %s:%08x %ux%u fmt %u -> %s:%08x fmt %u out %ux%u%s", src_loc ? "M" : "L", reg(m::NV3089_IMAGE_IN_OFFSET), in_w, in_h,
+          src_fmt, dst_loc ? "M" : "L", dst_base, dst_fmt, out_w, out_h, swizzled ? " swizzled" : "");
   // Destination rectangle = output rectangle intersected with the clip rectangle.
   s32 x0 = std::max(out_x, clip_x), y0 = std::max(out_y, clip_y);
   s32 x1 = std::min<s32>(out_x + s32(out_w), clip_x + s32(clip_w)), y1 = std::min<s32>(out_y + s32(out_h), clip_y + s32(clip_h));
@@ -227,6 +235,21 @@ void init_method_kinds() {
 
 void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
   u32 method = ri << 2;
+  // W1 diag: publish the method in flight, so a watchdog dump taken while the FIFO thread is
+  // stopped inside one names it (plain stores: only the FIFO thread writes these).
+  struct MethodScope {
+    bool on;
+    MethodScope(u32 m, u32 c, u32 i) : on(w1_diag()) {
+      if (on) {
+        g_cur_method.store(m, std::memory_order_relaxed);
+        g_cur_method_count.store(c, std::memory_order_relaxed);
+        g_cur_method_index.store(i, std::memory_order_relaxed);
+      }
+    }
+    ~MethodScope() {
+      if (on) g_cur_method.store(0xffffffffu, std::memory_order_relaxed);
+    }
+  } method_scope(method, count, index);
   {
     u32 n = g_method_pos.load(std::memory_order_relaxed);
     record_method(method, arg);
@@ -278,10 +301,16 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
     case m::NV3089_IMAGE_IN:
       scaled_image();
       return;
-    case m::GCM_FLIP_COMMAND:
+    case m::GCM_FLIP_COMMAND: {
       renderer_flush();
+      // W1 diagnostic: the game's post-load path waits for a flip-done state that is published by
+      // this flip; log the flip argument and the two labels the game polls (255 = its wait label,
+      // 1 = libgcm's flip semaphore) before and after the flip is presented.
+      LOG_I("gcm", "flip arg 0x%x label255 0x%08x label1 0x%08x", arg, ppu::r32(kLabelAddr + 0xff0), ppu::r32(kLabelAddr + 0x10));
       do_flip(arg);
+      LOG_I("gcm", "flip done label255 0x%08x label1 0x%08x", ppu::r32(kLabelAddr + 0xff0), ppu::r32(kLabelAddr + 0x10));
       return;
+    }
     case m::NOTIFY:
     case m::WAIT_FOR_IDLE:
     case m::NO_OPERATION:

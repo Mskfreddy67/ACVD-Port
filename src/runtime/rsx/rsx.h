@@ -1,8 +1,10 @@
 // RSX (GPU) front end: memory layout, IO mapping, FIFO processing, flips and vblank.
 #pragma once
+#include <atomic>
 #include <string>
 
 #include "common/bytes.h"
+#include "runtime/w1diag.h"
 
 namespace rt::rsx {
 
@@ -54,6 +56,14 @@ u64 vblank_count();
 void start();
 // The default command buffer's fragments (io offsets [lo, hi)), for FIFO diagnostics.
 void set_ring(u32 io_lo, u32 io_hi);
+// W1 diag: an SPU DMA write that landed in guest memory (`data` = the destination, big-endian);
+// records the ones inside the command ring so a "jump to itself" guard can name its writer.
+void note_spu_put(const char* who, u32 pc, u32 ea, u32 size, const u8* data);
+void note_spu_get(const char* who, u32 pc, u32 ea, u32 size, const u8* data);
+// Both only act while a frame report runs (rtlog) or with ACVD_W1_DIAG. Kernel 0 makes millions of GETLLARs a
+// second, so the SPU callers test this inline before the call (round 29).
+extern const std::atomic<int>* const g_rtlog_frames;  // frames left to report (renderer.cpp)
+inline bool spu_notes_on() { return g_rtlog_frames->load(std::memory_order_relaxed) > 0 || w1_diag(); }
 // Blocks the calling thread until the FIFO's GET offset is outside [lo, hi] (io offsets).
 void wait_get_outside(u32 lo, u32 hi);
 
@@ -61,5 +71,13 @@ void wait_get_outside(u32 lo, u32 hi);
 std::string stats();
 u64 flips();  // flips executed so far
 void dump();  // diagnostics: FIFO pointers, pending semaphore acquire, last methods
+// Frame report: log the targets, clears, draws and transfers of the next N frames (control "rtlog N").
+void rtlog_request(int frames);
+// Surface dumps (control "rtdump N"): every rendered surface a draw samples in the next N frames is
+// read back before that draw into <run>/rtdump/ (PNG + raw) with per-channel statistics in the log.
+// "rtdump <hex offset>" (6+ digits): one frame, only the surface at that offset, no frame report.
+void rtdump_request(int frames, u32 offset = 0);
+// Dev: control "fpprobe <hash>:<n>:<expr>" (renderer.cpp fp_probe_patch); "fpprobe off".
+void fp_probe_request(const std::string& spec);
 
 }  // namespace rt::rsx

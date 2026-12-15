@@ -32,6 +32,7 @@ void renderer_mark_special(void (*mark)(u32 method, u32 bytes));
 extern u32 g_method_ring[32][2];
 extern std::atomic<u32> g_method_pos;
 inline void record_method(u32 method, u32 arg) {
+  if (!w1_diag()) return;  // diagnostics only (desync/dump); 3 stores per method otherwise
   u32 n = g_method_pos.load(std::memory_order_relaxed);
   g_method_ring[n & 31][0] = method;
   g_method_ring[n & 31][1] = arg;
@@ -54,6 +55,8 @@ void renderer_method(u32 reg_index, u32 arg, u32 count, u32 index);  // state/dr
 // `first` of the method range: the same effect as renderer_method per word, in one call.
 void renderer_transform_constants(const u8* words, u32 first, u32 count);
 void renderer_memory_written(u32 ea, u32 size);  // CPU-side transfer wrote guest memory
+bool rtlog_on();  // a frame report is running (rtlog_request)
+void rtlog_heads_dump();  // frame report: the jump sites taken, as they read now
 // Guest-write collection for the renderer's caches: the FIFO put pointer read right before the
 // renderer's last collection of guest writes. Commands past it may read data written later, so
 // reaching it, like a completed semaphore acquire, calls renderer_guest_sync().
@@ -75,6 +78,14 @@ struct PhaseScope {
   ~PhaseScope() { phase_switch(prev); }
 };
 void renderer_flush();                          // finish pending GPU work before a sync point
+
+// W1 diagnostic: what the FIFO host thread is doing right now (renderer.cpp: the phase, and - when
+// it sits in present_buffer - which step), the method in flight, and how alive the FIFO loop is.
+std::string fifo_where();
+extern std::atomic<u32> g_cur_method;        // method being executed (0xffffffff = between commands)
+extern std::atomic<u32> g_cur_method_count;  // its packet count / index
+extern std::atomic<u32> g_cur_method_index;
+extern std::atomic<u64> g_fifo_iters;        // FIFO loop iterations so far (liveness)
 // Value for GET_REPORT of `type` written to guest address `ea` (pixel counts arrive later, see
 // renderer.cpp "Pixel counts").
 u32 renderer_report_value(u32 type, u32 ea);

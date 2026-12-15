@@ -29,6 +29,11 @@ u32 texture_size(const TexDesc& t);
 // Offset of every level in guest memory, face by face (6 faces for a cube map), as laid out there.
 std::vector<u32> texture_level_offsets(const TexDesc& t);
 
+// Offset from t.offset of texel (0,0) of `face`/`level` in the texture's memory layout (128-byte
+// face alignment of swizzled cubes, bytes per texel of the format, border texels), ~0u if there is
+// none (out of range, unsupported format, or a swizzled level with border texels).
+u32 face_level_offset(const TexDesc& t, u32 face, u32 level);
+
 struct TexData {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   u32 width = 0, height = 0, depth = 1, mips = 1, faces = 1;

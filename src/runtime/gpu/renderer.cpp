@@ -41,6 +41,10 @@
 #include "runtime/spurs_jq_diag.h"
 #include "runtime/lv2/lv2.h"
 
+namespace ppu {
+s64 timebase_drift();  // runtime/ppu_runtime.cpp (ACVD_TB_CHECK)
+}
+
 namespace rt::gpu {
 std::atomic<int> g_capture_requests{0};
 std::atomic<u32> g_capture_index{0};
@@ -133,6 +137,7 @@ struct Shadow {
   ID3D11ShaderResourceView* ps_srv[16];
   ID3D11SamplerState* smp[16];
   ID3D11Buffer* ib;
+  UINT ib_off;
   u32 topo;
   u32 fixed;  // nonzero: constant buffer bindings and input layout in place
 };
@@ -215,6 +220,8 @@ DXGI_FORMAT color_dxgi(u32 f) {
 }
 
 void fr_forget(Surface* s);
+bool fr_on();
+const char* surf_name(const Surface* s);
 void destroy(Surface* s) {
   fr_forget(s);
   release(s->rtv);
@@ -267,6 +274,7 @@ void surface_trim() {
 }
 
 void stretch_copy(Surface* from, Surface* to);
+void color_to_depth(Surface* from, Surface* to);
 // gw, gh: the game's size of the surface; it is stored at that size times the render scale.
 Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool depth) {
   float f = std::min({g_scale, float(kMaxStorage) / float(gw), float(kMaxStorage) / float(gh)});
@@ -291,6 +299,8 @@ Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool 
       // preserve old content by treating it as an 'old' to copy from (CopySubresourceRegion
       // copies the min-overlap region, so the emblem thumbnail is not wiped).
       if (!depth && !s->depth && s->format == format) old = s;
+      // A8R8G8B8 color re-bound as Z24S8 depth (same bytes on the RSX): converted below.
+      if (depth && !s->depth && s->format == 8 && format == 2 && s->gw == gw && s->gh == gh) old = s;
     }
     g_surfaces.erase(std::find(g_surfaces.begin(), g_surfaces.end(), s));
     g_surface_at.erase(surface_key(location, offset));
@@ -341,7 +351,11 @@ Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool 
   s->last_frame = g_frame;
   g_surfaces.push_back(s);
   g_surface_at[surface_key(location, offset)] = s;
-  if (old) {
+  if (old && depth) {
+    color_to_depth(old, s);
+    s->written = s->written_plain = ++g_write_serial;  // its depth changed: depth_as_color copies again
+    destroy(old);
+  } else if (old) {
     stretch_copy(old, s);
     s->written = old->written;
     s->written_plain = old->written_plain;
@@ -349,6 +363,7 @@ Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool 
   }
   LOG_D("gpu", "surface %s %ux%u fmt %u at %s 0x%08x", depth ? "depth" : "color", w, h, format, location ? "main" : "local",
         offset);
+  if (fr_on()) LOG_I("frame", "surface created: %s%s", surf_name(s), old ? " (content of the old one stretched in)" : "");
   return s;
 }
 
@@ -437,6 +452,9 @@ Targets bind_targets(bool want_depth, int clear_mask) {
   if (g_sh.rt_count == t.count && !std::memcmp(g_sh.rtv, rtvs, sizeof rtvs) && g_sh.dsv == dsv && g_sh.vp_w == sw && g_sh.vp_h == shh)
     return t;  // bound already
   ++g_rs.target_binds;
+  if (fr_on())
+    LOG_I("frame", "targets: %s %s %s %s depth %s clip %ux%u aa %ux%u", surf_name(t.color[0]), t.count > 1 ? surf_name(t.color[1]) : "",
+          t.count > 2 ? surf_name(t.color[2]) : "", t.count > 3 ? surf_name(t.color[3]) : "", surf_name(t.depth), t.width, t.height, t.sx, t.sy);
   if (gpu::timing::enabled()) {  // GPU time is charged per render target set (--gpu-timing)
     g_rt_label = ac4::strprintf("%ux%u c%ux%u%s", t.width, t.height, t.color_format, t.count,
                                  t.depth ? ac4::strprintf(" z%u", t.depth_format).c_str() : "");
@@ -473,9 +491,17 @@ D3D11_RECT scissor_rect(const Targets& t, bool clear) {
   D3D11_RECT r{std::max<LONG>(x0, 0), std::max<LONG>(y0, 0), std::min<LONG>(x1, LONG(t.width)), std::min<LONG>(y1, LONG(t.height))};
   if (r.right < r.left) r.right = r.left;
   if (r.bottom < r.top) r.bottom = r.top;
-  // Storage pixels (the same rounding as the surface size, so a full rectangle is the whole surface).
-  r.left = std::lround(r.left * t.fx), r.right = std::lround(r.right * t.fx);
-  r.top = std::lround(r.top * t.fy), r.bottom = std::lround(r.bottom * t.fy);
+  // Storage pixels: a storage pixel is inside when its centre, in the game's pixels, is inside
+  // [edge, edge'), the rule the rasterizer applies to the geometry. Rounding edges to nearest put a
+  // game edge that lands on a pixel centre (x 640 at 1219/1280: storage 609.5) after that pixel on
+  // both sides: tiled passes (the 128x128 light tiles) left a 1-pixel unlit column (round 20).
+  // Exact integer arithmetic, so a full rectangle is the whole surface.
+  const auto edge = [](LONG g, u32 storage, u32 game) -> LONG {
+    s64 num = 2 * s64(g) * s64(storage) - s64(game), den = 2 * s64(game);  // ceil(g * storage / game - 0.5)
+    return num <= 0 ? 0 : LONG((num + den - 1) / den);
+  };
+  r.left = edge(r.left, t.sw, t.width), r.right = edge(r.right, t.sw, t.width);
+  r.top = edge(r.top, t.sh, t.height), r.bottom = edge(r.bottom, t.sh, t.height);
   return r;
 }
 
@@ -802,13 +828,53 @@ const VsEntry* vertex_shader() {
   return memo = &(g_vs[h] = e);
 }
 
+// Fragment program probe (dev, control "fpprobe <hash>:<n>:<expr>"): the program with that 32-bit
+// code hash stops after its n-th translated instruction and writes float4((expr).xyz, -7) to its
+// first output (alpha -7 marks its pixels in an rtdump of a float target). "fpprobe off" ends it.
+std::mutex g_probe_mx;
+std::string g_probe_req;
+u32 g_probe_hash = 0;
+std::string g_probe_spec;  // "<n>:<expr>"
+void fp_probe_apply() {
+  std::lock_guard<std::mutex> lk(g_probe_mx);
+  if (g_probe_req.empty()) return;
+  std::string r = g_probe_req;
+  g_probe_req.clear();
+  size_t c = r.find(':');
+  g_probe_hash = c == std::string::npos ? 0 : u32(std::strtoul(r.substr(0, c).c_str(), nullptr, 16));
+  g_probe_spec = c == std::string::npos ? "" : r.substr(c + 1);
+  LOG_I("frame", "fp probe: %08x %s", g_probe_hash, g_probe_spec.c_str());
+}
+void fp_probe_patch(std::string& src) {
+  size_t c = g_probe_spec.find(':');
+  if (c == std::string::npos) return;
+  u32 n = u32(std::strtoul(g_probe_spec.substr(0, c).c_str(), nullptr, 10));
+  std::string expr = g_probe_spec.substr(c + 1);
+  size_t p = src.find("void prog(inout Regs R) {\n");
+  if (p == std::string::npos) return;
+  p = src.find('\n', p) + 1;
+  for (u32 i = 0; i < n && p < src.size(); ++i) {
+    size_t q = src.find('\n', p);
+    if (q == std::string::npos || src.compare(p, 2, "}\n") == 0) break;
+    p = q + 1;
+  }
+  src.insert(p, "  return;\n");
+  size_t o = src.find("  o.c0 = ");
+  if (o == std::string::npos) return;
+  size_t e = src.find('\n', o);
+  src.replace(o, e - o, "  o.c0 = float4((" + expr + ").xyz, -7);");
+}
+
 const PsEntry* pixel_shader(const gpu::FpEnv& env, const u8* ucode, u32 max_bytes, u64 code_hash, u32 sp) {
+  const bool probed = g_probe_hash && u32(code_hash) == g_probe_hash;
   u64 h = fnv(&env, sizeof env, code_hash);
+  if (probed) h = fnv(g_probe_spec.data(), g_probe_spec.size(), h);
   auto it = g_ps.find(h);
   if (it != g_ps.end()) return &it->second;
   PsEntry e;
   std::string src = gpu::fp_to_hlsl(ucode, max_bytes, env, &e.info);
-  dump_shader("fp", h, ac4::strprintf("// SET_SHADER_PROGRAM 0x%08x\n", sp) + src);
+  if (probed) fp_probe_patch(src);
+  dump_shader("fp", h, ac4::strprintf("// SET_SHADER_PROGRAM 0x%08x fp %08x\n", sp, u32(code_hash)) + src);
   if (cfg().shader_collect) {
     std::vector<u32> offs;
     u32 size = gpu::fp_scan(ucode, max_bytes, nullptr, &offs);
@@ -1035,10 +1101,16 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target0 {
 // as one call that saves and restores every state it changes: passes run while a draw is being
 // prepared, in stream order (submit.h), where the state they save is current.
 void fullscreen_pass(ID3D11RenderTargetView* out, u32 w, u32 h, ID3D11VertexShader* vs, ID3D11PixelShader* ps,
-                     ID3D11ShaderResourceView* in0, ID3D11ShaderResourceView* in1, ID3D11SamplerState* smp) {
+                     ID3D11ShaderResourceView* in0, ID3D11ShaderResourceView* in1, ID3D11SamplerState* smp,
+                     ID3D11DepthStencilView* out_dsv = nullptr) {
   D3D11_BLEND_DESC bd{};
   bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
   D3D11_DEPTH_STENCIL_DESC dd{};
+  if (out_dsv) {  // the pass writes SV_Depth into out_dsv
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+  }
   D3D11_RASTERIZER_DESC rd{};
   rd.FillMode = D3D11_FILL_SOLID;
   rd.CullMode = D3D11_CULL_NONE;
@@ -1076,7 +1148,8 @@ void fullscreen_pass(ID3D11RenderTargetView* out, u32 w, u32 h, ID3D11VertexShad
     c->PSGetSamplers(0, 1, &old_smp);
     ID3D11ShaderResourceView* none[2] = {};
     c->PSSetShaderResources(0, 2, none);  // the output may be bound as an input of the pending draw
-    c->OMSetRenderTargets(1, &out, nullptr);
+    if (out) c->OMSetRenderTargets(1, &out, out_dsv);
+    else c->OMSetRenderTargets(0, nullptr, out_dsv);
     D3D11_VIEWPORT v{0, 0, float(w), float(h), 0, 1};
     c->RSSetViewports(1, &v);
     c->OMSetBlendState(pass_bs, nullptr, 0xffffffff);
@@ -1172,6 +1245,142 @@ ID3D11ShaderResourceView* depth_as_color(Surface* s) {
   return s->as_color_srv;
 }
 
+// A color surface whose address the game then binds as a Z24S8 depth buffer: the game writes a
+// downsampled scene depth as A8R8G8B8 color (fp 754acfb5: 1280x720 -> 640x360 -> 320x180) and uses
+// that memory as the depth buffer of the half-resolution shadow-mask and effect passes, and samples
+// it as depth. On the RSX both are the same bytes; here the depth surface was re-created cleared to
+// far plane (1.0), so the field's sun shadows never drew (shadow mask all white) and depth-tested
+// half-resolution effects saw no scene (round 25). The color texels become the depth: the inverse
+// of kDepthToColorHlsl (z = a << 16 | r << 8 | g; the stencil byte b cannot be written by a D3D11.0
+// pixel shader and stays 0).
+const char* kColorToDepthHlsl = R"(
+Texture2D<float4> color_tex : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float ps_main(float4 pos : SV_Position) : SV_Depth {
+  uint4 c = (uint4)round(saturate(color_tex.Load(int3(pos.xy, 0))) * 255.0);
+  return float((c.a << 16) | (c.r << 8) | c.g) / 16777215.0;
+}
+)";
+ID3D11VertexShader* g_c2d_vs = nullptr;
+ID3D11PixelShader* g_c2d_ps = nullptr;
+u64 g_c2d_count = 0;
+void color_to_depth(Surface* from, Surface* to) {
+  if (!from->srv || !to->dsv || from->width != to->width || from->height != to->height) return;
+  auto* dev = device().dev;
+  if (!g_c2d_vs) {
+    ID3DBlob* vs = gpu::compile_hlsl(kColorToDepthHlsl, "vs_main", "vs_5_0");
+    ID3DBlob* ps = gpu::compile_hlsl(kColorToDepthHlsl, "ps_main", "ps_5_0");
+    if (vs) dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_c2d_vs);
+    if (ps) dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g_c2d_ps);
+    release(vs);
+    release(ps);
+    if (!g_c2d_vs || !g_c2d_ps) return;
+  }
+  if (g_c2d_count++ == 0)
+    LOG_I("gpu", "color surface at %s 0x%08x (%ux%u) re-bound as Z24S8 depth: its texels become the depth (first of many)",
+          from->location ? "main" : "local", from->offset, from->gw, from->gh);
+  fullscreen_pass(nullptr, to->width, to->height, g_c2d_vs, g_c2d_ps, from->srv, nullptr, nullptr, to->dsv);
+}
+
+// A cube map whose faces the game rendered (the garage's environment map: 6 faces of 128x128 with 5
+// levels, every level of every face a color surface of its own): the surfaces are gathered into a
+// cube texture, level by level (RPCS3's texture cache does the same: cubemap_gather). Binding the
+// face-0 surface's 2D view to a TextureCube slot samples zeros, and the AC material's env decode
+// (rgb / a) then divides 0 by 0 (round 19). Levels without surfaces for all six faces are left out
+// of the view (D3D11 GenerateMips on the cube left levels >= 1 at zero here).
+struct CubeEntry {
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  u32 w = 0, h = 0, levels = 0;
+  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  u64 serial[6][16] = {};
+  const Surface* src[6][16] = {};
+  u64 last_frame = 0;
+};
+std::unordered_map<u64, CubeEntry> g_cubes;
+// Gathered cubes not sampled for a minute are released (they keep device memory alive).
+void cube_trim() {
+  for (auto it = g_cubes.begin(); it != g_cubes.end();) {
+    if (it->second.last_frame + 3600 < g_frame) {
+      release(it->second.srv);
+      release(it->second.tex);
+      it = g_cubes.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+ID3D11ShaderResourceView* cube_from_surfaces(const gpu::TexDesc& t, Surface* s0) {
+  // Face/level addresses come from the texture layout itself (rsx_texture.cpp layout(): 128-byte
+  // aligned swizzled faces, the format's texel size, border texels).
+  const u32 stride = gpu::face_level_offset(t, 1, 0);
+  const u32 levels = std::clamp<u32>(t.mips, 1, 16);
+  Surface* faces[6][16] = {};
+  u32 complete = 0;  // levels with a surface for every face
+  for (u32 l = 0; l < levels; ++l) {
+    u32 n = 0;
+    for (u32 k = 0; k < 6; ++k) {
+      const u32 at = k || l ? gpu::face_level_offset(t, k, l) : 0;
+      if (at == ~0u) continue;
+      Surface* f = k || l ? find_surface(t.location, t.offset + at) : s0;
+      if (!f || f->depth || f->dxgi != s0->dxgi || (l == 0 && (f->width != s0->width || f->height != s0->height))) continue;
+      faces[k][l] = f;
+      f->last_frame = g_frame;
+      ++n;
+    }
+    if (n == 6 && complete == l) complete = l + 1;
+  }
+  const u32 view_levels = std::max(complete, 1u);
+  CubeEntry& e = g_cubes[surface_key(t.location, t.offset)];
+  if (!e.tex || e.w != s0->width || e.h != s0->height || e.fmt != s0->dxgi || e.levels != view_levels) {
+    release(e.srv);
+    release(e.tex);
+    e = CubeEntry{};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = s0->width;
+    td.Height = s0->height;
+    td.MipLevels = view_levels;
+    td.ArraySize = 6;
+    td.Format = s0->dxgi;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    device().dev->CreateTexture2D(&td, nullptr, &e.tex);
+    if (!e.tex) return nullptr;
+    device().dev->CreateShaderResourceView(e.tex, nullptr, &e.srv);
+    e.w = s0->width;
+    e.h = s0->height;
+    e.fmt = s0->dxgi;
+    e.levels = view_levels;
+    LOG_I("gpu", "cube map %s:%08x %ux%u fmt %02x: %u of %u levels rendered for all 6 faces (face stride 0x%x)", t.location ? "M" : "L",
+          t.offset, t.width, t.height, t.format, complete, levels, stride);
+  }
+  e.last_frame = g_frame;
+  for (u32 k = 0; k < 6; ++k)
+    for (u32 l = 0; l < view_levels; ++l) {
+      Surface* f = faces[k][l];
+      if (!f || (e.src[k][l] == f && e.serial[k][l] == f->written)) continue;
+      e.src[k][l] = f;
+      e.serial[k][l] = f->written;
+      const u32 mw = std::max(e.w >> l, 1u), mh = std::max(e.h >> l, 1u);
+      D3D11_BOX box{0, 0, 0, std::min(mw, f->width), std::min(mh, f->height), 1};  // render-scale rounding at small levels
+      ID3D11Texture2D* src = f->tex;
+      src->AddRef();
+      ID3D11Texture2D* dst = e.tex;
+      dst->AddRef();
+      const UINT sub = D3D11CalcSubresource(l, k, view_levels);
+      gpu::rec().call([src, dst, sub, box](ID3D11DeviceContext* c) {
+        c->CopySubresourceRegion(dst, sub, 0, 0, 0, src, 0, &box);
+        src->Release();
+        dst->Release();
+      });
+    }
+  return e.srv;
+}
+
 // A color surface re-created at another render scale gets its old content stretched into it, so
 // what the game rendered once (and keeps sampling) survives the change.
 ID3D11VertexShader* g_stretch_vs = nullptr;
@@ -1257,86 +1466,20 @@ Surface* texture_surface(const gpu::TexDesc& t) {
   return t.width <= s->gw && t.height <= s->gh ? s : nullptr;
 }
 
-// Cube maps the game renders itself (the AC's environment maps: each face and level a render
-// target at the address the texture's layout gives it). Here every face is its own surface, and a
-// face's 2D surface bound as a cube reads zeros (the AC material divides by the cube's alpha and
-// went black), so the cube is assembled from the faces' surfaces, again whenever one is rendered.
-// Levels the game did not render are generated from the top level.
-struct CubeEntry {
-  ID3D11Texture2D* tex = nullptr;
-  ID3D11ShaderResourceView* srv = nullptr;
-  u32 size = 0, mips = 0;
-  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-  std::vector<u64> written;  // per face and level: the surface serial copied last
-};
-std::unordered_map<u64, CubeEntry> g_cubes;
-
-ID3D11ShaderResourceView* cube_from_surfaces(const gpu::TexDesc& t) {
-  Surface* s0 = find_surface(t.location, t.offset);
-  if (!s0 || s0->depth || !s0->tex || !t.mips) return nullptr;
-  std::vector<u32> offs = gpu::texture_level_offsets(t);
-  if (offs.size() != 6u * t.mips) return nullptr;
-  const u32 size = std::min(s0->width, s0->height);
-  u32 mips = 1;
-  while (mips < t.mips && (size >> mips) > 0) ++mips;
-  CubeEntry& e = g_cubes[fnv(&t.format, 4, fnv(&t.width, 4, fnv(&t.mips, 4, (u64(t.location) << 32) | t.offset)))];
-  if (!e.tex || e.size != size || e.mips != mips || e.fmt != s0->dxgi) {
-    release(e.srv);
-    release(e.tex);
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = td.Height = size;
-    td.MipLevels = mips;
-    td.ArraySize = 6;
-    td.Format = s0->dxgi;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    if (FAILED(device().dev->CreateTexture2D(&td, nullptr, &e.tex)) ||
-        FAILED(device().dev->CreateShaderResourceView(e.tex, nullptr, &e.srv))) {
-      release(e.tex);
-      warn_once("cube-create", ac4::strprintf("rendered cube map %ux%u (format %d) could not be created", size, size, int(s0->dxgi)));
-      return nullptr;
-    }
-    e.size = size;
-    e.mips = mips;
-    e.fmt = s0->dxgi;
-    e.written.assign(6u * mips, ~0ull);
-  }
-  bool copied = false, missing = false;
-  for (u32 f = 0; f < 6; ++f)
-    for (u32 m = 0; m < mips; ++m) {
-      Surface* s = find_surface(t.location, t.offset + offs[f * t.mips + m]);
-      if (!s || s->depth || !s->tex || s->dxgi != e.fmt) {
-        missing = true;
-        continue;
-      }
-      s->last_frame = g_frame;  // in use (surface trimming)
-      u64& w = e.written[f * mips + m];
-      if (w == s->written) continue;
-      w = s->written;
-      const u32 lw = std::max(size >> m, 1u);
-      D3D11_BOX box{0, 0, 0, std::min(s->width, lw), std::min(s->height, lw), 1};
-      gpu::rec().call([dst = e.tex, src = s->tex, sub = D3D11CalcSubresource(m, f, mips), box](ID3D11DeviceContext* c) {
-        c->CopySubresourceRegion(dst, sub, 0, 0, 0, src, 0, &box);
-      });
-      copied = true;
-    }
-  if (copied && missing) gpu::rec().call([srv = e.srv](ID3D11DeviceContext* c) { c->GenerateMips(srv); });
-  return e.srv;
-}
-
 ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale) {
   scale[0] = t.width ? 1.0f / float(t.width) : 1;
   scale[1] = t.height ? 1.0f / float(t.height) : 1;
   scale[2] = t.depth ? 1.0f / float(t.depth) : 1;
   scale[3] = t.unnormalized ? 1.0f : 0.0f;
-  if (t.cubemap)
-    if (ID3D11ShaderResourceView* v = cube_from_surfaces(t)) return v;
   // Render-to-texture: a surface at the same address.
   if (Surface* s = t.cubemap ? nullptr : texture_surface(t)) {
     s->last_frame = g_frame;  // in use (surface trimming)
     if (s->depth && (t.format == 0x85 || t.format == 0x9e)) return depth_as_color(s);
+    if (t.cubemap) {
+      if (!s->depth) return cube_from_surfaces(t, s);
+      warn_once("depth-cube", "a depth surface sampled as a cube map: not bound");
+      return nullptr;
+    }
     return s->srv;
   }
   u32 size = gpu::texture_size(t);
@@ -1562,6 +1705,13 @@ void attr_sources(AttrSrc* a) {
 ID3D11Buffer* g_raw = nullptr;
 ID3D11ShaderResourceView* g_raw_srv = nullptr;
 u32 g_raw_cap = 0, g_raw_pos = 0;  // bytes
+// Persistent storage for cached raw vertex streams (all sizes): ranges that stayed unwritten
+// since an earlier frame are copied here once and bound through one SRV slice (slot 1). A fresh
+// buffer is allocated when the arena fills; entries from the old one are dropped.
+ID3D11Buffer* g_varena = nullptr;
+ID3D11ShaderResourceView* g_varena_srv = nullptr;
+u32 g_varena_cap = 0, g_varena_pos = 0;
+constexpr u32 kVarenaCap = 128u << 20;
 ID3D11Buffer* g_ibuf = nullptr;
 u32 g_ibuf_cap = 0, g_ibuf_pos = 0;  // indices
 ID3D11Buffer* g_vtx_fmt = nullptr;  // VtxFmt constant buffer (b2)
@@ -1694,12 +1844,180 @@ struct FpState {
   float tex_scale[16][4];
 };
 
-// Player builds: no frame reports.
-constexpr bool fr_on() { return false; }
+// Frame reports: off unless the control file asks for some frames ("rtlog N", rsx::rtlog_request):
+// then every target change, clear, draw, dropped draw and flip of those frames is logged.
+std::atomic<int> g_rtlog_req{0};
+std::atomic<int> g_rtlog{0};  // frames left to report (FIFO thread writes, SPU threads read)
+bool fr_on() { return g_rtlog.load(std::memory_order_relaxed) > 0; }
 void fr_forget(Surface*) {}
-void fr_drop(const char*) {}
+void fr_drop(const char* why) {
+  if (fr_on()) LOG_I("frame", "draw dropped: %s", why);
+}
 
-void fr_frame_boundary() {}
+// Surface dumps ("rtdump N"): the surfaces each draw samples, read back in command order before the
+// draw (once per surface content), to <run>/rtdump/<seq>_<surface>_t<unit>_fp<hash>.{png,raw}.
+// PNG: 8-bit color as stored (alpha forced opaque), float clamped to [0, 1], depth normalized
+// over the frame's range. The log line ("frame" channel) gives per-channel min/max/mean.
+std::atomic<int> g_rtd_req{0};
+std::atomic<u32> g_rtd_filter_req{0};
+int g_rtd = 0;
+u32 g_rtd_seq = 0, g_rtd_filter = 0;  // filter: only the surface at this offset ("rtdump <hex offset>")
+std::map<std::pair<ID3D11Resource*, u64>, u32> g_rtd_done;
+void rtd_dump(ID3D11ShaderResourceView* srv, const Surface* s, u32 unit, u32 fp) {
+  if (!srv || !s || (g_rtd_filter && s->offset != g_rtd_filter)) return;
+  ID3D11Resource* res = nullptr;
+  srv->GetResource(&res);
+  if (!res) return;
+  u64 ver = (s->depth ? s->as_color_serial * 31 : 0) + s->written;
+  if (!g_rtd_done.emplace(std::make_pair(res, ver), g_rtd_seq).second) {
+    res->Release();
+    return;
+  }
+  u32 seq = g_rtd_seq++;
+  std::string name = ac4::strprintf("%04u_%s%08x_%s%u_t%u_fp%08x", seq, s->location ? "M" : "L", s->offset, s->depth ? "z" : "c", s->format, unit, fp);
+  LOG_I("frame", "rtdump #%u: t%u %s (%s)", seq, unit, surf_name(s), name.c_str());
+  std::filesystem::path dir = std::filesystem::path(cfg().run_dir) / "rtdump";
+  gpu::rec().call([res, dir, name](ID3D11DeviceContext* c) {
+    ID3D11Texture2D* tex = nullptr;
+    res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+    res->Release();
+    if (!tex) return;
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    u32 bpp = 0;
+    switch (td.Format) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R32_FLOAT:
+        bpp = 4; break;
+      case DXGI_FORMAT_R16G16B16A16_FLOAT: bpp = 8; break;
+      case DXGI_FORMAT_R32G32B32A32_FLOAT: bpp = 16; break;
+      case DXGI_FORMAT_R16_TYPELESS: bpp = 2; break;
+      default: break;
+    }
+    if (!bpp || td.SampleDesc.Count != 1) {
+      tex->Release();
+      LOG_I("frame", "rtdump %s: format %u not dumped", name.c_str(), u32(td.Format));
+      return;
+    }
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.MiscFlags = 0;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device* dev = nullptr;
+    c->GetDevice(&dev);
+    ID3D11Texture2D* st = nullptr;
+    if (dev) dev->CreateTexture2D(&sd, nullptr, &st);
+    if (dev) dev->Release();
+    if (!st) {
+      tex->Release();
+      return;
+    }
+    c->CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, nullptr);
+    tex->Release();
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    if (FAILED(c->Map(st, 0, D3D11_MAP_READ, 0, &ms))) {
+      st->Release();
+      return;
+    }
+    const u32 w = td.Width, h = td.Height;
+    std::vector<u8> raw(size_t(w) * h * bpp);
+    for (u32 y = 0; y < h; ++y) std::memcpy(&raw[size_t(y) * w * bpp], static_cast<u8*>(ms.pData) + size_t(y) * ms.RowPitch, size_t(w) * bpp);
+    c->Unmap(st, 0);
+    st->Release();
+    const u32 nc = td.Format == DXGI_FORMAT_R24G8_TYPELESS ? 2 : td.Format == DXGI_FORMAT_R32_FLOAT || td.Format == DXGI_FORMAT_R16_TYPELESS ? 1 : 4;
+    std::vector<float> px(size_t(w) * h * nc);
+    for (size_t i = 0; i < size_t(w) * h; ++i) {
+      const u8* p = &raw[i * bpp];
+      switch (td.Format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM:
+          for (u32 k = 0; k < 4; ++k) px[i * 4 + k] = p[k] / 255.0f;
+          break;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+          for (u32 k = 0; k < 4; ++k) px[i * 4 + k] = half_to_float(u16(p[2 * k] | (p[2 * k + 1] << 8)));
+          break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: std::memcpy(&px[i * 4], p, 16); break;
+        case DXGI_FORMAT_R32_FLOAT: std::memcpy(&px[i], p, 4); break;
+        case DXGI_FORMAT_R16_TYPELESS: px[i] = (p[0] | (p[1] << 8)) / 65535.0f; break;
+        default: {  // R24G8: depth in the low 24 bits, stencil in the high 8
+          u32 v = p[0] | (p[1] << 8) | (p[2] << 16) | (u32(p[3]) << 24);
+          px[i * 2] = (v & 0xffffff) / 16777215.0f;
+          px[i * 2 + 1] = float(v >> 24);
+        }
+      }
+    }
+    std::string st_line;
+    float dlo = 1, dhi = 0;
+    for (u32 k = 0; k < nc; ++k) {
+      double sum = 0;
+      float lo = INFINITY, hi = -INFINITY;
+      u64 bad = 0;
+      for (size_t i = 0; i < size_t(w) * h; ++i) {
+        float v = px[i * nc + k];
+        if (!std::isfinite(v)) {
+          ++bad;
+          continue;
+        }
+        lo = std::min(lo, v), hi = std::max(hi, v), sum += v;
+        if (nc <= 2 && k == 0 && v < 1.0f) dlo = std::min(dlo, v), dhi = std::max(dhi, v);
+      }
+      st_line += ac4::strprintf(" %c[%g..%g mean %g%s]", "rgba"[k], lo, hi, sum / double(size_t(w) * h),
+                                bad ? ac4::strprintf(" nonfinite %llu", (unsigned long long)bad).c_str() : "");
+    }
+    std::vector<u8> rgba(size_t(w) * h * 4);
+    for (size_t i = 0; i < size_t(w) * h; ++i) {
+      if (nc == 4) {
+        for (u32 k = 0; k < 3; ++k) rgba[i * 4 + k] = u8(std::lround(std::clamp(std::isfinite(px[i * 4 + k]) ? px[i * 4 + k] : 1.0f, 0.0f, 1.0f) * 255));
+      } else {
+        float v = px[i * nc];
+        float n = v >= 1.0f || dhi <= dlo ? 1.0f : (v - dlo) / (dhi - dlo);
+        rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = u8(std::lround(std::clamp(n, 0.0f, 1.0f) * 255));
+      }
+      rgba[i * 4 + 3] = 255;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    gpu::write_png((dir / (name + ".png")).string(), w, h, rgba);
+    if (nc == 4 && bpp == 4) {  // the alpha channel on its own
+      for (size_t i = 0; i < size_t(w) * h; ++i) rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = raw[i * 4 + 3];
+      gpu::write_png((dir / (name + "_a.png")).string(), w, h, rgba);
+    }
+    try {
+      ac4::write_file((dir / (name + ".raw")).string(), raw);
+    } catch (const std::exception&) {
+    }
+    LOG_I("frame", "rtdump %s: %ux%u dxgi %u%s", name.c_str(), w, h, u32(td.Format), st_line.c_str());
+  });
+}
+
+void fr_frame_boundary() {
+  if (g_rtd > 0 && --g_rtd == 0) LOG_I("frame", "surface dumps done (%u)", g_rtd_seq);
+  g_rtd_done.clear();
+  fp_probe_apply();
+  if (int n = g_rtd_req.exchange(0)) {
+    g_rtd = n;
+    g_rtd_filter = g_rtd_filter_req.exchange(0);
+    if (!g_rtd_filter) g_rtlog_req.store(std::max(g_rtlog_req.load(), n));
+  }
+  if (fr_on() && g_rtlog.fetch_sub(1) == 1) {
+    rtlog_heads_dump();
+    LOG_I("frame", "frame report done");
+  }
+  if (int n = g_rtlog_req.exchange(0)) {
+    g_rtlog.store(n);
+    LOG_I("frame", "frame report: the next %d frame(s), %zu surfaces exist", n, g_surfaces.size());
+  }
+}
+
+const char* surf_name(const Surface* s) {
+  static char buf[8][96];  // one log line can name up to 5 surfaces (4 MRTs + depth)
+  static int k = 0;
+  char* b = buf[k++ & 7];
+  if (!s) return "-";
+  std::snprintf(b, 96, "%s:%08x %s%u %ux%u", s->location ? "M" : "L", s->offset, s->depth ? "z" : "c", s->format, s->gw, s->gh);
+  return b;
+}
 
 // Whether a draw can change its depth surface under the state set_pipeline_state gives it: depth
 // writes need the depth test, stencil writes a nonzero write mask and an operation other than
@@ -1831,18 +2149,17 @@ void set_pipeline_state(const Targets& t) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Static vertex data: streams and converted index lists kept in buffers of their own while write
-// tracking reports no write to the guest memory they came from. A candidate (no buffer yet) is
-// recorded when first seen and stored when seen again in a later frame without writes in between;
-// data rewritten every frame keeps going through the rings (buffer creation is costly).
+// Static vertex data: streams kept in g_varena and converted index lists kept in buffers of their
+// own while write tracking reports no write to the guest memory they came from. A candidate (no
+// copy yet) is recorded when first seen and stored when seen again in a later frame without writes
+// in between; data rewritten every frame keeps going through the rings.
 struct StreamEntry {
-  ID3D11Buffer* buf = nullptr;
-  ID3D11ShaderResourceView* srv = nullptr;
+  u32 off = ~0u;       // byte offset in g_varena (~0u: candidate/no stored copy)
   u32 serial = 0, bytes = 0;
   u64 last_frame = 0, seen_frame = ~0ull;
 };
 struct IndexEntry {
-  ID3D11Buffer* ib = nullptr;
+  u32 off = ~0u;  // byte offset in g_varena (~0u: candidate/no stored copy)
   u32 count = 0, lo = 0, hi = 0, serial = 0, bytes = 0;
   D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
   u64 last_frame = 0, seen_frame = ~0ull;
@@ -1852,17 +2169,15 @@ std::unordered_map<u64, StreamEntry> g_streams;     // key: ea << 32 | size
 std::unordered_map<u64, IndexEntry> g_index_lists;  // key: hash of the index source and primitive
 u64 g_vdata_bytes = 0;
 constexpr u64 kVdataBudget = 512ull << 20;
-constexpr u32 kStreamCacheMin = 16u << 10;  // bytes; smaller streams always go through the ring
-constexpr u32 kIndexCacheMin = 256;         // indices
+constexpr u32 kIndexCacheMin = 3;           // indices
 
 void vdata_release(StreamEntry& e) {
-  release(e.srv);
-  release(e.buf);
+  e.off = ~0u;
   g_vdata_bytes -= e.bytes;
   e.bytes = 0;
 }
 void vdata_release(IndexEntry& e) {
-  release(e.ib);
+  e.off = ~0u;
   g_vdata_bytes -= e.bytes;
   e.bytes = 0;
 }
@@ -1886,43 +2201,78 @@ void vdata_trim() {
   trim(g_index_lists);
 }
 
-// The buffer of a stream that stayed unwritten since an earlier frame (created now if needed), or
-// null: the stream goes through the ring this time.
-StreamEntry* stream_cached(u32 ea, u32 size) {
-  StreamEntry& e = g_streams[(u64(ea) << 32) | size];
+void varena_reset() {
+  // Allocate a fresh arena; old entries and the old buffer are released after the commands already
+  // recorded that reference them (the recorder executes the releases in order).
+  if (g_varena_srv) release(g_varena_srv);
+  if (g_varena) release(g_varena);
+  g_varena_srv = nullptr;
+  g_varena = nullptr;
+  g_varena_pos = 0;
+  g_streams.clear();
+  g_index_lists.clear();
+  g_vdata_bytes = 0;
+  shadow_reset();  // drop cached vertex SRV bindings (a new SRV may reuse a released pointer)
+  D3D11_BUFFER_DESC bd{kVarenaCap, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_INDEX_BUFFER,
+                       D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+  if (FAILED(device().dev->CreateBuffer(&bd, nullptr, &g_varena)) || !(g_varena_srv = raw_view(g_varena, kVarenaCap))) {
+    release(g_varena);
+    g_varena = nullptr;
+    g_varena_srv = nullptr;
+    g_varena_cap = 0;
+    return;
+  }
+  g_varena_cap = kVarenaCap;
+}
+
+// Offset in g_varena of a stream that stayed unwritten since an earlier frame, or false: the
+// stream goes through the ring this time.
+bool stream_cached(u32 ea, u32 size, u32* off) {
+  const u64 key = (u64(ea) << 32) | size;
+  StreamEntry& e = g_streams[key];
   e.last_frame = g_frame;
-  if (e.buf) {
-    if (g_track_writes && !written_since(ea, size, e.serial)) return &e;
-    vdata_release(e);  // rewritten: a candidate again
+  if (e.off != ~0u) {
+    if (g_track_writes && !written_since(ea, size, e.serial)) {
+      *off = e.off;
+      return true;
+    }
+    e.off = ~0u;  // rewritten: a candidate again
     e.seen_frame = g_frame;
     e.serial = g_mem_serial;
     watch_range(ea, size);
-    return nullptr;
+    return false;
   }
-  if (e.seen_frame == g_frame) return nullptr;
+  if (e.seen_frame == g_frame) return false;
   if (e.seen_frame == ~0ull || !g_track_writes || written_since(ea, size, e.serial)) {
     e.seen_frame = g_frame;
     e.serial = g_mem_serial;
     watch_range(ea, size);
-    return nullptr;
+    return false;
   }
-  D3D11_BUFFER_DESC bd{size, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
-  D3D11_SUBRESOURCE_DATA init{::ppu::mem() + ea, 0, 0};
-  if (FAILED(device().dev->CreateBuffer(&bd, &init, &e.buf)) || !(e.srv = raw_view(e.buf, size))) {
-    release(e.buf);
-    return nullptr;
+  const u32 need = (size + 15) & ~15u;
+  if (!g_varena || g_varena_pos + need > g_varena_cap) {
+    varena_reset();
+    if (!g_varena) return false;
+    return stream_cached(ea, size, off);  // fresh map: this frame it goes through the ring
   }
-  e.bytes = size;
-  g_vdata_bytes += size;
+  const u32 o = g_varena_pos;
+  g_varena_pos += need;
+  int prev = phase_switch(kPhUploads);
+  gpu::rec().write_buffer(g_varena, D3D11_MAP_WRITE_NO_OVERWRITE, o, ::ppu::mem() + ea, size);
+  phase_switch(prev);
+  e.off = o;
   e.serial = g_mem_serial;
+  e.bytes = 0;  // arena memory is not in the per-buffer budget
   watch_range(ea, size);
-  return &e;
+  *off = o;
+  return true;
 }
 
 // The draw's vertex data and indices, ready to bind.
 struct DrawGeom {
   D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
   ID3D11Buffer* ib = nullptr;  // null: Draw(count, start) without indices (start = first element)
+  u32 ib_off = 0;              // byte offset inside ib for cached index lists in g_varena
   u32 count = 0, start = 0;
   ID3D11ShaderResourceView* srv[gpu::kVtxBuffers] = {};
   gpu::VtxFmt fmt{};
@@ -2035,11 +2385,12 @@ bool draw_indices(Clause clause, u32 prim, DrawGeom* g) {
           hash_bytes(reinterpret_cast<const u8*>(fixed), sizeof fixed) * 31;
     e = &g_index_lists[key];
     e->last_frame = g_frame;
-    bool valid = e->ib && g_track_writes;
+    bool valid = e->off != ~0u && g_track_writes;
     for (size_t r = 0; valid && r < e->ranges.size(); ++r) valid = !written_since(e->ranges[r].first, e->ranges[r].second, e->serial);
     if (valid) {
       g->topo = e->topo;
-      g->ib = e->ib;
+      g->ib = g_varena;
+      g->ib_off = e->off;
       g->count = e->count;
       g->start = 0;
       g->lo = e->lo;
@@ -2070,11 +2421,11 @@ bool draw_indices(Clause clause, u32 prim, DrawGeom* g) {
     for (auto [first, count] : g_ranges)
       if (u32 ea = offset_to_ea(iaddr + first * isz, dma & 15)) e->ranges.push_back({ea, count * isz});
   }
-  bool unchanged = e->seen_frame != ~0ull && e->seen_frame != g_frame && !e->ib && g_track_writes;
+  bool unchanged = e->seen_frame != ~0ull && e->seen_frame != g_frame && e->off == ~0u && g_track_writes;
   for (size_t r = 0; unchanged && r < e->ranges.size(); ++r)
     unchanged = !written_since(e->ranges[r].first, e->ranges[r].second, e->serial);
   if (!unchanged) {  // first sight or rewritten: a candidate (again)
-    if (e->seen_frame != g_frame || e->ib) {
+    if (e->seen_frame != g_frame || e->off != ~0u) {
       vdata_release(*e);
       e->seen_frame = g_frame;
       e->serial = g_mem_serial;
@@ -2082,7 +2433,7 @@ bool draw_indices(Clause clause, u32 prim, DrawGeom* g) {
     }
     return upload_sequence(prim, seq, g);
   }
-  // Unwritten since an earlier frame: a buffer of its own.
+  // Unwritten since an earlier frame: copy the converted index list into g_varena once.
   static std::vector<u32> positions, indices;
   positions.clear();
   D3D11_PRIMITIVE_TOPOLOGY topo = convert_primitive(prim, seq, &positions);
@@ -2093,22 +2444,29 @@ bool draw_indices(Clause clause, u32 prim, DrawGeom* g) {
   indices.clear();
   indices.reserve(positions.size());
   for (u32 p : positions) indices.push_back(seq[p]);
-  D3D11_BUFFER_DESC id{u32(indices.size() * 4), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
-  D3D11_SUBRESOURCE_DATA ii{indices.data(), 0, 0};
-  if (FAILED(device().dev->CreateBuffer(&id, &ii, &e->ib))) {
-    release(e->ib);
-    return upload_sequence(prim, seq, g);
+  const u32 bytes = u32(indices.size() * 4);
+  const u32 need = (bytes + 15) & ~15u;
+  if (!g_varena || g_varena_pos + need > g_varena_cap) {
+    varena_reset();
+    if (!g_varena) return upload_sequence(prim, seq, g);
+    return draw_indices(clause, prim, g);  // fresh map: recompute as a new candidate
   }
+  const u32 o = g_varena_pos;
+  g_varena_pos += need;
+  int prev = phase_switch(kPhUploads);
+  gpu::rec().write_buffer(g_varena, D3D11_MAP_WRITE_NO_OVERWRITE, o, indices.data(), bytes);
+  phase_switch(prev);
+  e->off = o;
   e->count = u32(indices.size());
   e->topo = topo;
   e->lo = lo;
   e->hi = hi;
-  e->bytes = id.ByteWidth;
-  g_vdata_bytes += e->bytes;
+  e->bytes = 0;
   e->serial = g_mem_serial;
   for (auto [ea, size] : e->ranges) watch_range(ea, size);
   g->topo = topo;
-  g->ib = e->ib;
+  g->ib = g_varena;
+  g->ib_off = o;
   g->count = e->count;
   g->start = 0;
   return true;
@@ -2159,24 +2517,26 @@ bool draw_streams(const AttrSrc* a, u32 mask, DrawGeom* g) {
       st[ns++] = rs[r];
     }
   }
-  // Large streams from their own buffers (slots 1..3) when cached; the others from the ring (slot
-  // 0), all reserved at once.
-  u32 slot_of[16], pos_of[16], ring_bytes = 0, next_slot = 1;
+  // Cached streams share the arena buffer (slot 1); uncached ones go through the ring (slot 0),
+  // reserved for the whole draw.
+  u32 slot_of[16], pos_of[16], ring_bytes = 0;
+  bool any_arena = false;
   for (u32 s = 0; s < ns; ++s) {
     st[s].b &= ~3u;
     st[s].e = (st[s].e + 3) & ~3u;
     u32 size = st[s].e - st[s].b;
+    u32 off = 0;
+    if (stream_cached(st[s].b, size, &off)) {
+      slot_of[s] = 1;
+      pos_of[s] = off;
+      any_arena = true;
+      continue;
+    }
     slot_of[s] = 0;
-    if (size >= kStreamCacheMin && next_slot < gpu::kVtxBuffers)
-      if (StreamEntry* c = stream_cached(st[s].b, size)) {
-        slot_of[s] = next_slot++;
-        pos_of[s] = 0;
-        g->srv[slot_of[s]] = c->srv;
-        continue;
-      }
     pos_of[s] = ring_bytes;
     ring_bytes += (size + 15) & ~15u;
   }
+  if (any_arena) g->srv[1] = g_varena_srv;
   if (ring_bytes) {
     int prev = phase_switch(kPhUploads);
     u32 base;
@@ -2272,7 +2632,10 @@ void flush_draw() {
   bool have = !g_ranges.empty() || !g_inline.empty() || !g_elements.empty() || !g_imm_vertices.empty();
   u32 prim = g_prim;
   Clause clause = g_clause;
-  if (!have || !g_have_device) return;
+  if (!have || !g_have_device) {
+    if (!have && prim) fr_drop("no vertex data");
+    return;
+  }
   PhaseScope phase_scope(kPhSurfaces);
   bump(g.draws);
   if (reg(m::SET_RENDER_ENABLE) >> 24 == 2) {
@@ -2280,7 +2643,7 @@ void flush_draw() {
     ++g_rs.cond_draws;
     if (ppu::r32(ea + 8) == 0) {  // conditional rendering: report value is zero
       ++g_rs.cond_skipped;
-      return;
+      return fr_drop("conditional rendering: report value 0");
     }
   }
   // With depth and stencil tests disabled a draw neither reads nor writes the depth buffer (GL
@@ -2437,6 +2800,43 @@ void flush_draw() {
     for (u32 i = 0; i < t.count; ++i)
       if (t.color[i]->srv == srvs[u]) srvs[u] = feedback_copy(t.color[i]);  // reads see the target before this draw
     if (t.depth && srvs[u] && t.depth->srv == srvs[u]) srvs[u] = feedback_copy(t.depth);
+    if (g_rtd > 0)
+      if (Surface* s = texture_surface(tex[u])) {
+        rtd_dump(srvs[u], s, u, u32(code_hash));
+        if (s->depth && srvs[u] != s->srv) rtd_dump(s->srv, s, u, u32(code_hash));  // the depth itself too
+      }
+  }
+  if (fr_on()) {
+    std::string ts;
+    for (u32 u = 0; u < 16; ++u) {
+      if (!((ps->info.tex_mask >> u) & 1) || !tex[u].enabled) continue;
+      Surface* s = texture_surface(tex[u]);
+      ts += ac4::strprintf(" t%u=%s:%08x f%02x %ux%u r%04x%s%s", u, tex[u].location ? "M" : "L", tex[u].offset, tex[u].format, tex[u].width,
+                           tex[u].height, tex[u].remap & 0xffff, s ? " SURF " : "", s ? surf_name(s) : "");
+      if (!srvs[u]) ts += " NULL";
+    }
+    LOG_I("frame", "draw prim %u n %u -> %s z %s ztest %u blend %u cmask %08x fp %08x%s", prim, geo.count, surf_name(t.count ? t.color[0] : nullptr),
+          surf_name(t.depth), reg(m::SET_DEPTH_TEST_ENABLE), reg(m::SET_BLEND_ENABLE), reg(m::SET_COLOR_MASK), u32(code_hash), ts.c_str());
+    if (nverts <= 4 && geo.lo <= geo.hi) {  // screen quads: their float32 array attributes and the window transform
+      LOG_I("frame", "  viewport scale %g %g offset %g %g scissor %08x %08x window %08x", f32_of(reg(m::SET_VIEWPORT_SCALE)),
+            f32_of(reg(m::SET_VIEWPORT_SCALE + 4)), f32_of(reg(m::SET_VIEWPORT_OFFSET)), f32_of(reg(m::SET_VIEWPORT_OFFSET + 4)),
+            reg(m::SET_SCISSOR_HORIZONTAL), reg(m::SET_SCISSOR_VERTICAL), reg(m::SET_SHADER_WINDOW));
+      for (u32 i = 0; i < 16; ++i) {
+        if (!a[i].array || a[i].type != 2 || !((mask >> i) & 1)) continue;
+        std::string vs_;
+        for (u32 v = geo.lo; v <= geo.hi; ++v) {
+          vs_ += " (";
+          for (u32 k = 0; k < std::min<u32>(a[i].size, 4); ++k) {
+            u32 ea = a[i].ea + v * a[i].stride + 4 * k;
+            u32 w = 0;
+            if (vm::committed(ea, 4)) std::memcpy(&w, ::ppu::mem() + ea, 4);
+            vs_ += ac4::strprintf(k ? " %g" : "%g", f32_of(__builtin_bswap32(w)));
+          }
+          vs_ += ")";
+        }
+        LOG_I("frame", "  attr %u:%s", i, vs_.c_str());
+      }
+    }
   }
   phase_switch(kPhConstants);
   static FpState fst_last{};
@@ -2458,6 +2858,21 @@ void flush_draw() {
         u32 wv = gpu::fp_word(::ppu::mem() + fp_ea + base + const_offsets[i] + 4 * k);
         fc[4 * i + k] = f32_of(wv);
       }
+    if (fr_on()) {  // frame report: each distinct constant set of a program, once per report
+      static u64 s_fc_logged[96];
+      static u32 s_fc_n = 0;
+      static int s_fc_report = -1;
+      if (s_fc_report != g_rtlog.load()) s_fc_n = 0, s_fc_report = g_rtlog.load();
+      const u64 key = fnv(fc, size_t(std::min<u32>(n, 64)) * 16, code_hash);
+      const bool seen = std::find(s_fc_logged, s_fc_logged + s_fc_n, key) != s_fc_logged + s_fc_n;
+      if (!seen && s_fc_n < 96) {
+        s_fc_logged[s_fc_n++] = key;
+        LOG_I("frame", "fp %08x constants at ea %08x (base +0x%x, %u constants):", u32(code_hash), fp_ea, base, n);
+        for (u32 i = 0; i < std::min<u32>(n, 64); i += 2)
+          LOG_I("frame", "fp %08x fc[%u] %g %g %g %g | %g %g %g %g", u32(code_hash), i, fc[4 * i], fc[4 * i + 1], fc[4 * i + 2],
+                fc[4 * i + 3], fc[4 * i + 4], fc[4 * i + 5], fc[4 * i + 6], fc[4 * i + 7]);
+      }
+    }
     static float fc_last[gpu::kFpConstSlots * 4];
     if (!fc_valid || std::memcmp(fc, fc_last, size_t(n) * 16)) {
       if (fc_valid && (patch & 2)) {  // the program reads c[0..n-1]; fc_last mirrors the buffer
@@ -2494,9 +2909,10 @@ void flush_draw() {
     c->IASetPrimitiveTopology(geo.topo);
     g_sh.topo = u32(geo.topo);
   }
-  if (geo.ib && g_sh.ib != geo.ib) {
-    c->IASetIndexBuffer(geo.ib, DXGI_FORMAT_R32_UINT, 0);
+  if (geo.ib && (g_sh.ib != geo.ib || g_sh.ib_off != geo.ib_off)) {
+    c->IASetIndexBuffer(geo.ib, DXGI_FORMAT_R32_UINT, geo.ib_off);
     g_sh.ib = geo.ib;
+    g_sh.ib_off = geo.ib_off;
   }
   if (gpu::timing::per_draw())
     gpu::timing::mark(ac4::strprintf("%s fp %08x vp %08x", g_rt_label.c_str(), u32(code_hash), u32(reinterpret_cast<uintptr_t>(vs->vs) >> 4)));
@@ -2521,7 +2937,11 @@ void flush_draw() {
   g_draw_reads_depth = nullptr;
 }
 
-void fr_clear(const Targets&, u32) {}
+void fr_clear(const Targets& t, u32 mask) {
+  if (fr_on())
+    LOG_I("frame", "clear 0x%02x %s %s clear value %08x", mask, surf_name(t.count ? t.color[0] : nullptr), surf_name(t.depth),
+          reg(m::SET_COLOR_CLEAR_VALUE));
+}
 
 void reset_clause() {
   g_ranges.clear();
@@ -2601,6 +3021,25 @@ int phase_switch(int p) {
   int prev = g_phase;
   g_phase = p;
   return prev;
+}
+
+// W1 diagnostic (watchdog): where the FIFO host thread is. g_phase changes only on that thread and
+// g_phase_at is the TSC of the last change, so now - g_phase_at is how long it has been in the
+// current phase - the number that names a FIFO thread stopped inside the renderer. When that phase
+// is the flip, g_present_step says which step of present_buffer it has not returned from.
+std::atomic<u32> g_present_step{0};
+static const char* const kPresentSteps[] = {
+    "not in a flip", "pacing",            "frame boundary", "trim vertex data", "trim textures",
+    "trim surfaces", "depth copy stats", "record diag",    "present texture",  "present memory",
+    "shadow reset",  "capture",           "timing frame end", "zpass poll",     "submit frame end",
+    "apply submit",  "done"};
+std::string fifo_where() {
+  u64 now = __rdtsc();
+  double in_phase = g_phase_at && g_ms_per_tick > 0 ? double(now - g_phase_at) * g_ms_per_tick : -1.0;
+  u32 step = g_present_step.load(std::memory_order_relaxed);
+  const char* step_name = step < sizeof kPresentSteps / sizeof kPresentSteps[0] ? kPresentSteps[step] : "?";
+  return ac4::strprintf("phase %s for %.0f ms; %llu frames, %llu draws; present step: %s", kPhaseNames[g_phase], in_phase,
+                        (unsigned long long)g_frame, (unsigned long long)g_rs.draws, step_name);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2716,6 +3155,8 @@ void zpass_poll_impl(ID3D11DeviceContext* c, bool flush) {
     }
     if (!done) break;
     u32 v = u32(std::min(std::round(total), 4294967295.0));
+    static const bool approx = getenv("ACVD_ZPASS_APPROX") != nullptr;
+    if (approx && total > 0) v = 0xFFFF;
     static int logged = 0;
     if (logged < 6) {
       ++logged;
@@ -2918,6 +3359,10 @@ void pacing_frame() {
     window_tsc = tsc;
     window_wall = now;
     LOG_I("perf", "  FIFO thread ms per frame: idle %.1f%s%s", (idle - window_idle) / 1000.0 / n, times.c_str(), cpu.c_str());
+    LOG_I("perf", "  SPU (compiled chunks vs interpreted blocks per second):%s", lv2::spu_rates_line().c_str());
+    if (std::string w = lv2::waitprof_line(); !w.empty()) LOG_I("perf", "  thread states (sampled 1 ms):%s", w.c_str());
+    static const bool s_tb_check = std::getenv("ACVD_TB_CHECK") != nullptr;  // round 28: TSC timebase vs QPC
+    if (s_tb_check) LOG_I("perf", "  timebase: TSC - QPC = %lld ticks", (long long)ppu::timebase_drift());
     std::memcpy(window_ticks, g_phase_ticks, sizeof window_ticks);
     window_idle = idle;
   }
@@ -2926,15 +3371,26 @@ void pacing_frame() {
   compiled_at_start = compiled;
 }
 
+namespace {
+void pstep(u32 n) { g_present_step.store(n, std::memory_order_relaxed); }
+}  // namespace
+
 void present_buffer(u32 id, const DisplayBuffer& b) {
   if (!g_have_device || !b.width || !b.height) return;
   if (fr_on()) LOG_I("frame", "flip buffer %u at 0x%x (%ux%u)", id, b.offset, b.width, b.height);
+  pstep(1);
   pacing_frame();
   PhaseScope phase_scope(kPhFlip);  // counted in the next frame, which it delays
+  pstep(2);
   fr_frame_boundary();
+  pstep(3);
   vdata_trim();
+  pstep(4);
   tex_trim();
+  pstep(5);
   surface_trim();
+  cube_trim();
+  pstep(6);
   g_writes_stale = true;
   static u64 copies_at = 0, copies_max = 0;  // depth copies in a frame: the most over the window
   copies_max = std::max(copies_max, g_rs.depth_copies - copies_at);
@@ -3086,22 +3542,34 @@ void present_buffer(u32 id, const DisplayBuffer& b) {
     });
   }
   gpu::timing::mark("present");
+  pstep(7);
   update_render_scale();
   Surface* s = find_surface(0, b.offset);
   if (s && !s->depth) {
+    pstep(8);
     ID3D11RenderTargetView* none = nullptr;
     gpu::rec().OMSetRenderTargets(1, &none, nullptr);
     gpu::rec().call([srv = s->srv, w = s->width, h = s->height](ID3D11DeviceContext*) { gpu::present_texture(srv, w, h); });
   } else {
+    pstep(9);
     present_memory(b);
   }
+  pstep(10);
   shadow_reset();
+  pstep(11);
   maybe_capture();
+  pstep(12);
   gpu::timing::frame_end();
   g_rt_label = "-";
-  if (g_zp_used) gpu::rec().call([](ID3D11DeviceContext* c) { zpass_poll(c); });  // pixel count results
+  if (g_zp_used) {
+    pstep(13);
+    gpu::rec().call([](ID3D11DeviceContext* c) { zpass_poll(c); });  // pixel count results
+  }
+  pstep(14);
   gpu::rec().frame_end(1);  // at most one presented frame queued behind the FIFO thread
+  pstep(15);
   gpu::apply_submit_mode();
+  pstep(16);
 }
 
 void renderer_mark_special(void (*mark)(u32 method, u32 bytes)) {
@@ -3304,6 +3772,18 @@ void renderer_before_label_wait(u32 ea) {
 // while zcull and its statistics are enabled, else 0 (AC4 requests type 2). Pixel counts (type
 // 1) come from occlusion queries ("Pixel counts" above). ZCULL_STATS3 is answered with 0. "gpu
 // zcullstats off" answers 0 for zcull statistics.
+void rtlog_request(int frames) { g_rtlog_req.store(frames); }
+void rtdump_request(int frames, u32 offset) {
+  g_rtd_filter_req.store(offset);
+  g_rtd_req.store(frames);
+}
+void fp_probe_request(const std::string& spec) {
+  std::lock_guard<std::mutex> lk(g_probe_mx);
+  g_probe_req = spec == "off" ? "0:" : spec;
+}
+bool rtlog_on() { return fr_on(); }
+extern const std::atomic<int>* const g_rtlog_frames = &g_rtlog;
+
 u32 renderer_report_value(u32 type, u32 ea) {
   if (type == 1) {
     ++g_rs.zpass_reports;

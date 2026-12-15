@@ -272,6 +272,17 @@ std::vector<u32> texture_level_offsets(const TexDesc& t) {
   return out;
 }
 
+u32 face_level_offset(const TexDesc& t, u32 face, u32 level) {
+  std::vector<LevelLayout> levels;
+  if (!layout(t, &levels) || level >= t.mips || face >= (t.cubemap ? 6u : 1u)) return ~0u;
+  const LevelLayout& L = levels[face * t.mips + level];
+  const bool dxt = is_dxt(t.format), swz = !t.linear && !dxt;
+  const u32 border = (!t.border_color && !dxt) ? (swz ? 4 : 1) : 0;
+  if (!border) return L.offset;
+  if (swz) return ~0u;  // texel (0,0) sits inside the Morton order: no plain surface starts there
+  return L.offset + border * L.row_pitch + border * bytes_per_unit(t.format);
+}
+
 bool g_texture_fast_paths = true;
 bool g_texture_bc = true;
 

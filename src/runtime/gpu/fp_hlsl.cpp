@@ -172,12 +172,13 @@ class Emitter {
     return e;
   }
 
-  // Condition test of the instruction on CC component `c` (or any component when c < 0).
-  std::string cond(const u32* w, int c) {
+  // Condition test of the instruction on CC component `c` (or any component when c < 0). `cc` names
+  // a snapshot of the tested CC register to read instead of R.cc[n].
+  std::string cond(const u32* w, int c, const char* cc = nullptr) {
     u32 bits = ((w[1] >> 18) & 1) | (((w[1] >> 19) & 1) << 1) | (((w[1] >> 20) & 1) << 2);
     if (bits == 7) return "true";
     if (bits == 0) return "false";
-    std::string ccr = "R.cc[" + std::to_string((w[1] >> 31) & 1) + "].";
+    std::string ccr = cc ? std::string(cc) + "." : "R.cc[" + std::to_string((w[1] >> 31) & 1) + "].";
     auto test = [&](int comp) {
       std::string v = ccr + kComp[(w[1] >> (21 + 2 * comp)) & 3];
       std::string e;
@@ -237,7 +238,7 @@ class Emitter {
     if (op == NOP || op == FENCT || op == FENCB) return "";
     if (op == KIL) {
       info_->uses_kil = true;
-      return "if (" + cond(w, -1) + ") discard;";
+      return "[branch] if (" + cond(w, -1) + ") discard;";
     }
     auto S = [&](int n) { return src(si, n); };
     std::string e;
@@ -327,16 +328,56 @@ class Emitter {
       dst = "R.r[" + std::to_string(reg) + "]";
     }
     std::string ccw = "R.cc[" + std::to_string((w[1] >> 30) & 1) + "]";
+    // Conditional writes are real branches ([branch]): Wine's d3dcompiler (vkd3d-shader) flattens an
+    // `if` into movc and then folds a movc whose two operands are both constant-buffer reads into a plain
+    // mov of the first, so `if (cc) r = fc[a]` over an earlier `r = fc[b]` became unconditional.
+    // RSX tests the condition once, before any write: when the instruction also sets the CC register
+    // it tests, later groups must not see the CC components earlier groups wrote.
     bool always = cond(w, 0) == "true";
+    const bool snap = !always && set_cond && ((w[1] >> 30) & 1) == ((w[1] >> 31) & 1);
+    if (snap) out += "float4 ccs = R.cc[" + std::to_string((w[1] >> 31) & 1) + "]; ";
+    std::string group, guard;
+    auto flush = [&] {
+      if (!group.empty()) out += "[branch] if (" + guard + ") { " + group + "} ";
+      group.clear();
+    };
     for (int c = 0; c < 4; ++c) {
       if (!(mask & (1u << c))) continue;
-      std::string guard = always ? "" : "if (" + cond(w, c) + ") ";
       std::string comp(1, kComp[c]);
-      if (!no_dest) out += guard + dst + "." + comp + " = res." + comp + "; ";
-      if (set_cond) out += guard + ccw + "." + comp + " = res." + comp + "; ";
+      std::string wr;
+      if (!no_dest) wr += dst + "." + comp + " = res." + comp + "; ";
+      if (set_cond) wr += ccw + "." + comp + " = res." + comp + "; ";
+      if (always) {
+        out += wr;
+        continue;
+      }
+      std::string g = cond(w, c, snap ? "ccs" : nullptr);
+      if (g != guard) flush();
+      guard = g;
+      group += wr;
     }
+    flush();
     return out + "}";
   }
+
+  // Whether slots [begin, end) contain an implicit-derivative op (TEX/TXP/TXB sample with screen
+  // derivatives, DDX/DDY). Those are undefined inside non-uniform flow control, and native FXC
+  // rejects or warns on them inside a forced branch (X3570/X4121).
+  bool has_gradient(u32 begin, u32 end) const {
+    for (u32 si = begin; si < end && si < slots_.size(); ++si) {
+      if (slots_[si].is_const) continue;
+      const u32* w = slots_[si].w;
+      const u32 op = opcode(w);
+      if (op == DDX || op == DDY) return true;
+      if ((op == TEX || op == TXP || op == TXB) && env_.tex_dim[(w[0] >> 17) & 0xf] != 0 &&
+          env_.tex_dim[(w[0] >> 17) & 0xf] != 5)
+        return true;
+    }
+    return false;
+  }
+  // `[branch]` unless the body needs derivatives: then the compiler may flatten it, as before round 19
+  // (the vkd3d cb/cb movc fold that made round 19 force branches was on conditional writes, below).
+  std::string branch_attr(u32 begin, u32 end) const { return has_gradient(begin, end) ? "" : "[branch] "; }
 
   // Emits slots [begin, end) with structured flow control.
   void range(u32 begin, u32 end, int depth, std::string& out) {
@@ -351,7 +392,7 @@ class Emitter {
           fail("malformed IFE");
           continue;
         }
-        out += ind + "if (" + cond(w, -1) + ") {\n";
+        out += ind + branch_attr(si + 1, end_si) + "if (" + cond(w, -1) + ") {\n";
         range(si + 1, else_si, depth + 1, out);
         if (end_si > else_si) {
           out += ind + "} else {\n";
@@ -367,7 +408,7 @@ class Emitter {
         }
         u32 count = (w[2] >> 2) & 0xff, init = (w[2] >> 10) & 0xff;
         s32 step = s32(s8((w[2] >> 19) & 0xff));
-        out += ind + "if (" + cond(w, -1) + ") {\n";
+        out += ind + branch_attr(si + 1, end_si) + "if (" + cond(w, -1) + ") {\n";
         out += ind + "  [loop] for (int it" + std::to_string(depth) + " = 0; it" + std::to_string(depth) + " < " +
                std::to_string(count) + "; ++it" + std::to_string(depth) + ") {\n";
         out += ind + "    lc = " + std::to_string(init) + " + it" + std::to_string(depth) + " * " + std::to_string(step) +
@@ -376,9 +417,9 @@ class Emitter {
         out += ind + "  }\n" + ind + "}\n";
         si = end_si - 1;
       } else if (op == BRK) {
-        out += ind + "if (" + cond(w, -1) + ") break;\n";
+        out += ind + "[branch] if (" + cond(w, -1) + ") break;\n";
       } else if (op == RET) {
-        out += ind + "if (" + cond(w, -1) + ") return;\n";
+        out += ind + "[branch] if (" + cond(w, -1) + ") return;\n";
       } else if (op == CAL) {
         fail("CAL is not implemented");
       } else {

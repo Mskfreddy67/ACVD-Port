@@ -19,6 +19,7 @@
 #include "runtime/rsx/methods.h"
 #include "runtime/rsx/rsx.h"
 #include "runtime/profiler.h"
+#include "runtime/w1diag.h"
 #include "runtime/rsx/rsx_internal.h"
 
 namespace rt::lv2 {
@@ -29,6 +30,28 @@ namespace rt::rsx {
 
 State g;
 std::atomic<u64> g_fifo_idle_us{0};
+std::atomic<u64> g_fifo_iters{0};  // W1 diag: FIFO loop iterations (a frozen value = the loop is stopped)
+// W1 diag: the FIFO thread's current spot, coarse enough to stay cheap (one plain store) but fine
+// enough to separate the steps of a flip, which is where a stop is hardest to see otherwise.
+std::atomic<u32> g_stage{0};
+const char* const kStages[] = {
+    "not started",         "loop: read put",      "loop: fetch command",   "loop: execute packet",
+    "loop: execute method", "loop: store get",    "loop: wake waiters",    "flip: vblank wait",
+    "flip: vblank done",   "flip: present",       "flip: presented",       "flip: system_time_us",
+    "flip: post handler",  "idle: sleep",         "flow: put changed"};
+void stage(u32 s) { g_stage.store(s, std::memory_order_relaxed); }
+
+// W1 diag: the last few FIFO control-flow steps (no timestamps: a timestamp is a
+// QueryPerformanceCounter syscall per command). Self-jumps are counted, not recorded, so a spin on
+// a "jump to self" placeholder does not flush the history that shows how the FIFO got there.
+struct Step {
+  u32 from, to;
+  char kind;  // 'P' put changed, 'N' linear advance, 'J' jump, 'C' call, 'R' return, 'S' self-jump
+};
+Step g_steps[16];
+u32 g_step_n = 0;
+u32 g_self_spins = 0;
+void step(char k, u32 from, u32 to) { g_steps[g_step_n++ & 15] = {from, to, k}; }
 
 namespace {
 
@@ -278,23 +301,30 @@ u64 vblank_count() { return g_vblank.load(); }
 // Without a model of rendering time, a second flip within the same refresh period waits for the
 // next vblank (otherwise the game would run its loop several times per displayed frame).
 void do_flip(u32 id) {
+  stage(7);  // W1 diag: vblank wait next (the wait itself is a timed condvar, see below)
   if (g_flip_mode.load() == 1 || g_flip_vblank == g_vblank.load()) {
     std::unique_lock lk(g_vb_mu);
     u64 v = g_vblank.load();
     g_vb_cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return g_vblank.load() != v; });
   }
+  stage(8);
   g_flip_vblank = g_vblank.load();
   DisplayBuffer b;
   {
     std::lock_guard lk(g_db_mu);
     b = g_display[id & 7];
   }
+  stage(9);
   present_buffer(id & 7, b);
+  stage(10);
   bump(g.flips);
+  stage(11);
   g_last_flip_time = lv2::system_time_us();
   g_flip_status = 0;  // CELL_GCM_DISPLAY_FLIP_STATUS_DONE
   clear_flip_label();  // hardware resets the 16 bytes of label 1 when a flip completes
+  stage(12);
   if (u32 h = g_flip_handler.load()) g_intr.post(h, 1);
+  stage(0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,8 +374,36 @@ void fifo_desync(const char* why, u32 value) {
   fatal("RSX FIFO desynchronized: " + what);
 }
 
+extern std::atomic<u32> g_ring_ea_lo, g_ring_ea_hi;  // W1 diag (round 11), defined after set_ring
+// W1 diag (round 11): per ring word, was a jump-to-self written there by an SPU (1), and was it then
+// overwritten by an SPU (2 | pc << 8)? The FIFO checks the word when it reaches it (slot_check).
+constexpr u32 kSlotWords = 1u << 18;  // 1 MiB of io = the whole ring
+u32 g_slot_state[kSlotWords];
+u32 g_slot_spu = 0, g_slot_other = 0, g_slot_logged = 0;
+
+inline void slot_check(u32 io, u32 cmd) {
+  if (!w1_diag()) return;
+  u32& s = g_slot_state[(io >> 2) & (kSlotWords - 1)];
+  if (!s) return;
+  const bool self = (cmd & 0xe0000003) == 0x20000000 && (cmd & 0x1ffffffc) == io;
+  if (self) return;  // the guard itself: guard_report handles it
+  if ((s & 0xff) == 2) ++g_slot_spu;
+  else ++g_slot_other;
+  if (g_slot_logged < 40) {
+    ++g_slot_logged;
+    LOG_I("rsx", "slot 0x%08x reached by the FIFO, now 0x%08x: %s (spu-filled %u, other %u)", io, cmd,
+          (s & 0xff) == 2 ? ac4::strprintf("overwritten by SPU pc %05x", s >> 8).c_str() : "changed with NO SPU write (PPU?)",
+          g_slot_spu, g_slot_other);
+  }
+  s = 0;
+}
+
 namespace {
 
+void guard_report(u32 io);
+
+// Frame report: the forward jumps the FIFO took, dumped again once the report ends (were they rewritten?).
+std::vector<u32> g_rtlog_heads;
 u32 fifo_read(u32 io) {
   u32 ea;
   if (!io_to_ea(io, &ea)) {
@@ -370,10 +428,22 @@ void fifo_thread() {
   u32 idle = 0, last_put = ~0u;
   u64 idle_since = 0;
   for (;;) {
+    g_fifo_iters.store(g_fifo_iters.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    stage(1);
     u32 put = __builtin_bswap32(*ctrl_put);
     if (put != last_put) {
+      stage(14);
+      step('P', get, put);
       flow('P', get, put);
       last_put = put;
+      if (!g_ring_ea_lo.load(std::memory_order_relaxed) && g_ring_hi) {
+        u32 a, b;
+        if (io_to_ea(g_ring_lo, &a) && io_to_ea(g_ring_hi - 4, &b) && b + 4 - a == g_ring_hi - g_ring_lo) {
+          g_ring_ea_hi.store(b + 4, std::memory_order_relaxed);
+          g_ring_ea_lo.store(a, std::memory_order_relaxed);
+          LOG_I("rsx", "W1: watching SPU writes into the ring, ea [0x%08x, 0x%08x)", a, b + 4);
+        }
+      }
     }
     if (get == g_covered_put) renderer_guest_sync();
     if (get == put) {
@@ -382,6 +452,7 @@ void fifo_thread() {
         _mm_pause();
       } else {
         renderer_idle();
+        stage(13);
         lv2::sleep_us(idle < 2000 ? 20 : 200);
       }
       continue;
@@ -407,18 +478,42 @@ void fifo_thread() {
     if (idle) g_fifo_idle_us.fetch_add(lv2::system_time_us() - idle_since, std::memory_order_relaxed);
     idle = 0;
     if ((cmd & 0xe0000003) == 0x20000000) {  // old jump
-      flow('J', get, cmd & 0x1ffffffc);
-      get = cmd & 0x1ffffffc;
+      u32 to = cmd & 0x1ffffffc;
+      // A jump to itself is a slot the SPU display-list/JobQueue jobs have not filled yet (rounds 11-13): wait on it,
+      // like the GPU does, until they rewrite it.
+      if (to == get) {  // W1 diag: count, keep history
+        if (++g_self_spins == 1) {
+          if (rtlog_on()) LOG_I("frame", "fifo waits on a jump to itself at %08x (put %08x)", get, put);
+          step('S', get, to);
+          guard_report(get);
+        }
+        get = to;
+      } else {
+        g_self_spins = 0;
+        if (rtlog_on()) {
+          LOG_I("frame", "fifo jump %08x -> %08x", get, to);
+          if (g_rtlog_heads.size() < 256) g_rtlog_heads.push_back(get);
+        }
+        step('J', get, to);
+        flow('J', get, to);
+        get = to;
+      }
     } else if ((cmd & 3) == 1) {  // new jump
+      if (rtlog_on()) LOG_I("frame", "fifo jump %08x -> %08x", get, cmd & 0xfffffffc);
+      step('J', get, cmd & 0xfffffffc);
       flow('J', get, cmd & 0xfffffffc);
       get = cmd & 0xfffffffc;
     } else if ((cmd & 3) == 2) {  // call
       if (call_stack.size() > 16) fatal("RSX FIFO call stack overflow");
+      if (rtlog_on()) LOG_I("frame", "fifo call %08x -> %08x", get, cmd & 0xfffffffc);
+      step('C', get, cmd & 0xfffffffc);
       flow('C', get, cmd & 0xfffffffc);
       call_stack.push_back(get + 4);
       get = cmd & 0xfffffffc;
     } else if ((cmd & 0xffff0003) == 0x00020000) {  // return
       if (call_stack.empty()) fatal(ac4::strprintf("RSX FIFO return with empty call stack at 0x%08x", get));
+      if (rtlog_on()) LOG_I("frame", "fifo return %08x -> %08x", get, call_stack.back());
+      step('R', get, call_stack.back());
       flow('R', get, call_stack.back());
       get = call_stack.back();
       call_stack.pop_back();
@@ -435,7 +530,14 @@ void fifo_thread() {
         get += 4;
       } else {
         u32 args_io = get + 4;
+        u32 at = get;  // W1 diag
+        if (rtlog_on())
+          LOG_I("frame", "fifo %08x: method %04x x%u%s arg %08x%s", get, method, count, noinc ? " noinc" : "", count ? fifo_read(args_io) : 0,
+                count >= 2 && count <= 4 ? ac4::strprintf(" %08x %08x %08x", fifo_read(args_io + 4), count > 2 ? fifo_read(args_io + 8) : 0,
+                                                          count > 3 ? fifo_read(args_io + 12) : 0).c_str() : "");
         get += 4 + 4 * count;
+        step('N', at, get);
+        stage(3);
         // The arguments through one host pointer when they lie in one io page (nearly always).
         u32 args_ea;
         const u8* args = count && (args_io >> 20) == ((args_io + 4 * count - 1) >> 20) && io_to_ea(args_io, &args_ea)
@@ -460,9 +562,11 @@ void fifo_thread() {
         bump(g.commands);
       }
     }
+    stage(5);
     *ctrl_get = __builtin_bswap32(get);
     u32 ring = call_stack.empty() ? get : call_stack.front();
     g_ring_get.store(ring, std::memory_order_release);
+    stage(6);
     if (g_get_waiters.load(std::memory_order_acquire)) {
       u32 lo = g_get_wait_lo.load(std::memory_order_relaxed), hi = g_get_wait_hi.load(std::memory_order_relaxed);
       if ((ring < lo || ring > hi) && (get < lo || get > hi)) WakeByAddressAll(&g_ring_get);
@@ -529,6 +633,116 @@ void set_ring(u32 io_lo, u32 io_hi) {
   g_ring_hi = io_hi;
 }
 
+// W1 diag (round 11): who writes the guards? SPU writes into the ring are kept in a small history;
+// the FIFO consults it when it meets a guard and then watches the guard word for later SPU writes.
+std::atomic<u32> g_ring_ea_lo{0}, g_ring_ea_hi{0}, g_guard_watch_ea{0}, g_spu_put_n{0}, g_spu_selfjumps{0};
+struct SpuPut {
+  u64 t;
+  u32 ea, size, pc, w0;
+  char who[24];
+};
+SpuPut g_spu_puts[512];
+std::atomic<u64> g_first_guard_us{0};  // ACVD_GUARD_TRACE=1: every ring write for 5 s after the first guard
+bool g_guard_trace = std::getenv("ACVD_GUARD_TRACE") != nullptr;
+
+void rtlog_heads_dump() {
+  for (u32 io : g_rtlog_heads) {
+    std::string w;
+    for (u32 i = 0; i < 36; ++i) w += ac4::strprintf(" %08x", fifo_read(io + 4 * i));
+    LOG_I("frame", "jump site %08x now:%s", io, w.c_str());
+  }
+  g_rtlog_heads.clear();
+}
+
+void note_spu_put(const char* who, u32 pc, u32 ea, u32 size, const u8* data) {
+  if (rtlog_on() && ea < g_ring_ea_hi.load(std::memory_order_relaxed) && ea + size > g_ring_ea_lo.load(std::memory_order_relaxed)) {
+    static std::atomic<u32> logged{0};
+    u32 io = 0;
+    if (logged.fetch_add(1) < 4000 && ea_to_io(ea, &io))
+      LOG_I("frame", "SPU %s pc %05x writes the ring at io %08x, 0x%x bytes, first %08x %08x", who, pc, io, size,
+            size >= 4 ? __builtin_bswap32(*reinterpret_cast<const u32*>(data)) : 0, size >= 8 ? __builtin_bswap32(*reinterpret_cast<const u32*>(data + 4)) : 0);
+  }
+  if (!w1_diag()) return;
+  const u32 lo = g_ring_ea_lo.load(std::memory_order_relaxed);
+  if (!lo) return;
+  const u32 hi = g_ring_ea_hi.load(std::memory_order_relaxed);
+  if (ea >= hi || ea + size <= lo) return;
+  auto be = [&](u32 off) { return __builtin_bswap32(*reinterpret_cast<const u32*>(data + off)); };
+  SpuPut& e = g_spu_puts[g_spu_put_n.fetch_add(1, std::memory_order_relaxed) & 511];
+  e.t = lv2::system_time_us();
+  e.ea = ea;
+  e.size = size;
+  e.pc = pc;
+  e.w0 = size >= 4 ? be(0) : 0;
+  std::snprintf(e.who, sizeof e.who, "%s", who);
+  for (u32 off = 0; off + 4 <= size; off += 4) {  // a self-jump written by an SPU: the guard's author
+    u32 w = be(off), io;
+    if (!ea_to_io(ea + off, &io)) continue;
+    const bool self = (w & 0xe0000003) == 0x20000000 && (w & 0x1ffffffc) == io;
+    u32& slot = g_slot_state[(io >> 2) & (kSlotWords - 1)];
+    if (self) {
+      slot = 1;
+      if (g_spu_selfjumps.fetch_add(1, std::memory_order_relaxed) < 20)
+        LOG_I("rsx", "guard writer: SPU %s pc %05x PUT ea 0x%08x size 0x%x writes a jump-to-self at io 0x%08x", who, pc, ea, size, io);
+    } else if (slot == 1) {
+      slot = 2 | (pc << 8);  // overwritten by an SPU: remember which code did it
+    }
+  }
+  const u64 t0 = g_first_guard_us.load(std::memory_order_relaxed);
+  if (t0 && e.t - t0 < 5000000)
+    LOG_I("rsx", "ring put: SPU %s pc %05x ea 0x%08x size 0x%x first 0x%08x", who, pc, ea, size, e.w0);
+  const u32 gw = g_guard_watch_ea.load(std::memory_order_relaxed);
+  if (gw && gw >= ea && gw + 4 <= ea + size)
+    LOG_I("rsx", "guard watch: SPU %s pc %05x PUT ea 0x%08x size 0x%x writes 0x%08x over the guard at ea 0x%08x", who, pc, ea, size,
+          be(gw - ea), gw);
+}
+
+void note_spu_get(const char* who, u32 pc, u32 ea, u32 size, const u8* data) {
+  if (ea >= kLocalBase && rtlog_on()) {
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1) < 400) LOG_I("frame", "SPU %s pc %05x reads RSX local memory at offset 0x%08x, 0x%x bytes", who, pc, ea - kLocalBase, size);
+  }
+  if (!w1_diag()) return;
+  const u64 t0 = g_first_guard_us.load(std::memory_order_relaxed);
+  if (!t0) return;
+  const bool ctrl = ea < kControlAddr + 0x10 && ea + size > kControlAddr;
+  const bool label = ea < kLabelAddr + 0x1000 && ea + size > kLabelAddr;
+  if (!ctrl && !label) return;
+  static std::atomic<u32> logged{0};
+  if (lv2::system_time_us() - t0 > 5000000 || logged.fetch_add(1) > 300) return;
+  u32 w = size >= 4 ? __builtin_bswap32(*reinterpret_cast<const u32*>(data)) : 0;
+  LOG_I("rsx", "ring get: SPU %s pc %05x reads %s ea 0x%08x size 0x%x first 0x%08x", who, pc, ctrl ? "control" : "labels", ea, size, w);
+}
+
+namespace {
+void guard_report(u32 io) {
+  if (!w1_diag()) return;
+  u32 ea;
+  if (!io_to_ea(io, &ea)) return;
+  const u32 n = g_spu_put_n.load(std::memory_order_relaxed);
+  if (g_guard_trace && !g_first_guard_us.load()) {
+    LOG_I("rsx", "guard 0x%08x: the last %u SPU writes into the ring, oldest first:", io, std::min(n, 512u));
+    for (u32 i = n > 512 ? n - 512 : 0; i < n; ++i) {
+      const SpuPut& e = g_spu_puts[i & 511];
+      LOG_I("rsx", "  hist %.4f SPU %s pc %05x ea 0x%08x size 0x%x first 0x%08x", e.t / 1e6, e.who, e.pc, e.ea, e.size, e.w0);
+    }
+    g_first_guard_us.store(lv2::system_time_us());
+  }
+  u32 covering = 0;
+  for (u32 i = 0; i < 512 && i < n; ++i) {
+    const SpuPut& e = g_spu_puts[(n - 1 - i) & 511];
+    if (ea < e.ea || ea + 4 > e.ea + e.size) continue;
+    if (++covering <= 4)
+      LOG_I("rsx", "guard 0x%08x (ea 0x%08x): covered by SPU %s pc %05x PUT ea 0x%08x size 0x%x at %.4f (first word 0x%08x)", io, ea,
+            e.who, e.pc, e.ea, e.size, e.t / 1e6, e.w0);
+  }
+  LOG_I("rsx", "guard 0x%08x (ea 0x%08x): %u of the last %u SPU writes into the ring cover it; %u SPU jump-to-self writes seen; "
+        "slots passed: %u filled by an SPU, %u changed without an SPU write", io, ea,
+        covering, std::min(n, 512u), g_spu_selfjumps.load(), g_slot_spu, g_slot_other);
+  g_guard_watch_ea.store(ea, std::memory_order_relaxed);
+}
+}  // namespace
+
 void start() {
   auto* ctrl = reinterpret_cast<u32*>(ppu::mem() + kControlAddr);
   (void)ctrl;
@@ -545,6 +759,60 @@ void dump() {
   LOG_I("dump", "RSX: put 0x%08x get 0x%08x ref 0x%08x, %llu commands", put, get, ref, (unsigned long long)g.commands);
   if (u32 a = g_acquire_ea.load())
     LOG_I("dump", "RSX: waiting in semaphore acquire at 0x%08x for 0x%x (has 0x%x)", a, g_acquire_value.load(), ppu::r32(a));
+  // W1 diagnostic: is the FIFO loop still running, where is it, and what are the commands it has
+  // not reached? `get` points at the first command the FIFO has not committed (it stores GET only
+  // after the command completes): a frozen `iterations` plus an unchanged `get` means the thread
+  // is stopped inside the command at `get`.
+  LOG_I("dump", "RSX: %llu fifo loop iterations; %s", (unsigned long long)g_fifo_iters.load(), fifo_where().c_str());
+  {
+    u32 st = g_stage.load(std::memory_order_relaxed);
+    LOG_I("dump", "RSX: stage: %s", st < sizeof kStages / sizeof kStages[0] ? kStages[st] : "?");
+  }
+  {
+    u32 m = g_cur_method.load();
+    if (m == 0xffffffffu)
+      LOG_I("dump", "RSX: no method in flight (between commands, or in a flip / semaphore wait)");
+    else
+      LOG_I("dump", "RSX: method in flight: 0x%04x count %u index %u", m, g_cur_method_count.load(), g_cur_method_index.load());
+  }
+  if (u32 get2 = ppu::r32(kControlAddr + 4), put2 = ppu::r32(kControlAddr), ea; get2 != put2 && io_to_ea(get2, &ea)) {
+    // W1 diag: the published but unprocessed range and the words before GET, so the command stream
+    // around the stop can be decoded by hand (the FIFO stores GET only after a command completes).
+    u32 n = put2 > get2 ? (put2 - get2) / 4 : 0;
+    if (n > 4096) n = 4096;
+    for (u32 i = 0; i < n; i += 8) {
+      std::string s;
+      for (u32 j = 0; j < 8 && i + j < n; ++j) s += ac4::strprintf(" %08x", ppu::r32(ea + 4 * (i + j)));
+      LOG_I("dump", "RSX: pending %08x:%s", get2 + 4 * i, s.c_str());
+    }
+    for (u32 i = 192; i > 0; i -= 8) {
+      if (i > get2 / 4) break;  // io offsets are small at startup
+      std::string s;
+      for (u32 j = 0; j < 8; ++j) s += ac4::strprintf(" %08x", ppu::r32(ea - 4 * (i - j)));
+      LOG_I("dump", "RSX: before   %08x:%s", get2 - 4 * i, s.c_str());
+    }
+    LOG_I("dump", "RSX: ring [0x%08x, 0x%08x); context begin 0x%08x end 0x%08x current 0x%08x; self-jumps %u", g_ring_lo, g_ring_hi,
+          ppu::r32(kContextAddr), ppu::r32(kContextAddr + 4), ppu::r32(kContextAddr + 8), g_self_spins);
+    {  // W1 diag: the sync/flip packets in the published range (what would advance label 0xff)
+      std::string sync;
+      for (u32 i = 0; i + 1 < n; ++i) {
+        u32 w = ppu::r32(ea + 4 * i), arg = ppu::r32(ea + 4 * (i + 1));
+        u32 m = w & 0xfffc;
+        if (m == 0x1d6c) sync += ac4::strprintf(" [%08x] offset=%04x", get2 + 4 * i, arg);
+        else if (m == 0x1d70) sync += ac4::strprintf(" [%08x] back-end-release=%08x", get2 + 4 * i, arg);
+        else if (m == 0x1d74) sync += ac4::strprintf(" [%08x] tex-read-release=%08x", get2 + 4 * i, arg);
+        else if (m == 0xfeac) sync += ac4::strprintf(" [%08x] FLIP=%x", get2 + 4 * i, arg);
+        else if (m == 0x0050) sync += ac4::strprintf(" [%08x] reference=%08x", get2 + 4 * i, arg);
+      }
+      LOG_I("dump", "RSX: pending sync packets:%s", sync.empty() ? " none" : sync.c_str());
+    }
+    std::string steps;
+    for (u32 i = g_step_n > 16 ? g_step_n - 16 : 0; i < g_step_n; ++i) {
+      const Step e = g_steps[i & 15];
+      steps += ac4::strprintf(" %c%08x>%08x", e.kind, e.from, e.to);
+    }
+    LOG_I("dump", "RSX: last steps:%s", steps.c_str());
+  }
   std::string last;
   u32 pos = g_method_pos.load();
   for (u32 i = 0; i < 32 && i < pos; ++i) {
