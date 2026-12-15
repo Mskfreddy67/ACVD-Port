@@ -769,9 +769,23 @@ inline void wrch(rt::spu::Thread& t, u32 ch, u32 v) {
     rt::spu::mfc_command(t, v);
     return;
   }
+  if (ch == rt::spu::MFC_WrTagMask && !t.traced) {  // tag-status polling: hot writes, same state as write_channel
+    diag_ch(t, ch, v, true);
+    t.tag_mask = v;
+    rt::spu::update_tag_stat(t);
+    return;
+  }
+  if (ch == rt::spu::MFC_WrTagUpdate && !t.traced && v <= 2) {
+    diag_ch(t, ch, v, true);
+    t.tag_stat_valid = false;
+    t.tag_update = (v & 3) + 1;
+    rt::spu::update_tag_stat(t);
+    return;
+  }
   rt::spu::write_channel(t, ch, v);
 }
 inline u32 rdch(rt::spu::Thread& t, u32 ch) {
+  if (!t.traced && ch == rt::spu::MFC_RdTagStat && !t.tag_stat_valid) rt::spu::update_tag_stat(t);
   if (!t.traced && ((ch == rt::spu::MFC_RdAtomicStat && t.atomic_valid) || (ch == rt::spu::MFC_RdTagStat && t.tag_stat_valid))) {
     u32 v;
     if (ch == rt::spu::MFC_RdAtomicStat) {

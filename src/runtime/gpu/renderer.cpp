@@ -1937,7 +1937,7 @@ struct FpState {
 // Frame reports: off unless the control file asks for some frames ("rtlog N", rsx::rtlog_request):
 // then every target change, clear, draw, dropped draw and flip of those frames is logged.
 std::atomic<int> g_rtlog_req{0};
-std::atomic<int> g_rtlog{0};  // frames left to report (FIFO thread writes, SPU threads read)
+alignas(64) std::atomic<int> g_rtlog{0};  // frames left to report (FIFO thread writes, SPU threads read)
 bool fr_on() { return g_rtlog.load(std::memory_order_relaxed) > 0; }
 void fr_forget(Surface*) {}
 void fr_drop(const char* why) {

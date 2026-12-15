@@ -99,6 +99,7 @@ struct Thread {
     bool active = false, get = false;
     u32 lsa = 0, list = 0, remaining = 0;
   } stalled[32];
+  u32 stalled_mask = 0;  // bit i set while stalled[i].active (O(1) tag-busy test)
   u32 srr0 = 0;
   bool int_enabled = false;
   // Decrementer (§4.1): value = dec_value - (timebase - dec_tb) while running.
@@ -209,18 +210,29 @@ struct Thread {
 // lookups that depend on them (chunks whose code ranges overlap them, "no chunk" results in the line).
 void invalidate_code_line(Thread& t, u32 line, u32 a, u32 b);
 // The thread's own write of `size` bytes from `src` to LS [lsa, lsa+size), called BEFORE the bytes are
-// copied: code lines whose bytes change drop their cached lookups (owner thread only).
+// copied: code lines whose bytes change drop their cached lookups (owner thread only). The common
+// case (no cached code lookup in the touched lines) is an inline bitmap test; the byte compare and
+// invalidation are out of line in spu_channels.cpp.
+inline bool code_line_any(const Thread& t, u32 a, u32 b) {
+  const u32 wa = a >> 6, wb = b >> 6;
+  if (wa == wb) {
+    const u64 mask = (~0ull << (a & 63)) & (~0ull >> (63 - (b & 63)));
+    return (t.code_lines[wa] & mask) != 0;
+  }
+  if (t.code_lines[wa] & (~0ull << (a & 63))) return true;
+  for (u32 w = wa + 1; w < wb; ++w)
+    if (t.code_lines[w]) return true;
+  return (t.code_lines[wb] & (~0ull >> (63 - (b & 63)))) != 0;
+}
+void note_own_ls_write_slow(Thread& t, u32 lsa, const u8* src, u32 size);
 inline void note_own_ls_write(Thread& t, u32 lsa, const u8* src, u32 size) {
   if (!size) return;
   lsa &= kLsSize - 1;
   const u32 end = lsa + size;
-  for (u32 l = lsa >> 7; l <= (end - 1) >> 7; ++l) {
-    const u32 li = l & ((kLsSize >> 7) - 1);
-    if (!t.code_map[li]) continue;
-    const u32 a = std::max(lsa, l << 7), b = std::min(end, (l + 1) << 7);
-    if (end > kLsSize || std::memcmp(t.ls + (a & (kLsSize - 1)), src + (a - lsa), b - a) != 0)
-      invalidate_code_line(t, li, end > kLsSize ? li << 7 : a, end > kLsSize ? (li + 1) << 7 : b);
-  }
+  constexpr u32 kLast = (kLsSize >> 7) - 1;
+  const u32 l0 = (lsa >> 7) & kLast, l1 = ((end - 1) >> 7) & kLast;
+  const bool any = l0 <= l1 ? code_line_any(t, l0, l1) : (code_line_any(t, l0, kLast) || code_line_any(t, 0, l1));
+  if (any) note_own_ls_write_slow(t, lsa, src, size);
 }
 // Marks a write to [lsa, lsa+size) of a thread's LS by another thread (sibling PUT, PPU LS writes)
 // for code invalidation.
@@ -279,6 +291,18 @@ void interpret(Thread& t);
 
 // Resets per-start state and deploys the image (§9.5). Called with the thread stopped.
 void prepare_start(Thread& t);
+
+// Re-evaluates a pending tag-status request (§4.2); inline because SPU code polls tag status
+// constantly and only stalled DMA lists make a tag busy (stalled_mask).
+inline void update_tag_stat(Thread& t) {
+  if (t.tag_stat_valid || !t.tag_update) return;
+  const u32 done = t.tag_mask & ~t.stalled_mask;
+  const bool ready = t.tag_update == 1 ? true : t.tag_update == 2 ? done != 0 : done == t.tag_mask;
+  if (!ready) return;
+  t.tag_stat = done;
+  t.tag_stat_valid = true;
+  t.tag_update = 0;
+}
 
 // Channel helpers used by the interpreter.
 u32 read_channel(Thread& t, u32 ch);

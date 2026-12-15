@@ -55,6 +55,104 @@ std::string line_diff(const u8* a, const u8* b) {
 
 u32 rd_ls32(const Thread& t, u32 a) { return __builtin_bswap32(*reinterpret_cast<const u32*>(t.ls + (a & (kLsSize - 4)))); }
 
+// Fixed 128-byte line equality without the ucrtbase memcmp call (which also forces a vzeroupper
+// before and after every call while the line copies around it use ymm registers).
+__attribute__((always_inline)) inline bool eq128(const void* a, const void* b) {
+  const __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
+  const __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(a) + 32)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(b) + 32)));
+  const __m256i x2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(a) + 64)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(b) + 64)));
+  const __m256i x3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(a) + 96)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(static_cast<const u8*>(b) + 96)));
+  const __m256i x = _mm256_or_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x2, x3));
+  return _mm256_testz_si256(x, x) != 0;
+}
+
+// Small/medium copy without a ucrtbase memcpy call: DMA transfers and their per-line copies call
+// this millions of times a second, mostly with <= 128 bytes. Overlapping head/tail vectors cover
+// any size; source and destination never overlap in the DMA paths.
+__attribute__((always_inline)) inline bool eq_bytes(const u8* a, const u8* b, u32 n) {
+  if (n == 128) return eq128(a, b);
+  if (n >= 32) {
+    u32 i = 0;
+    do {
+      const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+      if (!_mm256_testz_si256(x, x)) return false;
+      i += 32;
+    } while (i + 32 <= n);
+    if (i < n) {
+      const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + n - 32)),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + n - 32)));
+      if (!_mm256_testz_si256(x, x)) return false;
+    }
+    return true;
+  }
+  if (n >= 16) {
+    const __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+                                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+    const __m128i x1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + n - 16)),
+                                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + n - 16)));
+    return _mm_testz_si128(_mm_or_si128(x0, x1), _mm_or_si128(x0, x1)) != 0;
+  }
+  for (u32 i = 0; i < n; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
+
+__attribute__((always_inline)) inline void copy_bytes(u8* d, const u8* s, u32 n) {
+  if (__builtin_expect(n == 128, 1)) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 64));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 96));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d), v0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 32), v1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 64), v2);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 96), v3);
+    return;
+  }
+  if (n == 124) {  // head-last line write: 124 bytes [1..128) of a 128-byte line
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 64));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 92));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d), v0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 32), v1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 64), v2);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + 92), v3);
+    return;
+  }
+  if (n >= 32) {
+    u32 i = 0;
+    do {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i)));
+      i += 32;
+    } while (i + 32 <= n);
+    if (i < n)
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + n - 32), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + n - 32)));
+  } else if (n >= 16) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm_loadu_si128(reinterpret_cast<const __m128i*>(s)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(d + n - 16), _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + n - 16)));
+  } else if (n >= 8) {
+    u64 a, b;
+    std::memcpy(&a, s, 8);
+    std::memcpy(&b, s + n - 8, 8);
+    std::memcpy(d, &a, 8);
+    std::memcpy(d + n - 8, &b, 8);
+  } else if (n >= 4) {
+    u32 a, b;
+    std::memcpy(&a, s, 4);
+    std::memcpy(&b, s + n - 4, 4);
+    std::memcpy(d, &a, 4);
+    std::memcpy(d + n - 4, &b, 4);
+  } else {
+    for (u32 i = 0; i < n; ++i) d[i] = s[i];
+  }
+}
+
 // ---- decrementer (§4.1) ----
 u32 dec_read(const Thread& t) { return t.dec_frozen ? t.dec_value : t.dec_value - u32(now_tb() - t.dec_tb); }
 void dec_load(Thread& t, u32 v) {
@@ -80,7 +178,7 @@ void poll_locked(Thread& t) {
       t.dec_next_tm += (((now - t.dec_next_tm) >> 32) + 1) << 32;
     }
   }
-  if (t.res_valid && std::memcmp(ppu::mem() + t.res_addr, t.res_data, 128) != 0) {
+  if (t.res_valid && !eq128(ppu::mem() + t.res_addr, t.res_data)) {
     t.res_valid = false;
     raise_locked(t, EV_LR);
   }
@@ -129,13 +227,13 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
   u32 first = std::min(size, kLsSize - lsa);  // local store wraps at 256 KiB
   if (get) {
     note_own_ls_write(t, lsa, mem, size);
-    std::memcpy(t.ls + lsa, mem, first);
-    if (first < size) std::memcpy(t.ls, mem + first, size - first);
+    copy_bytes(t.ls + lsa, mem, first);
+    if (first < size) copy_bytes(t.ls, mem + first, size - first);
     if (!other && rsx::spu_notes_on()) rsx::note_spu_get(t.name.c_str(), t.pc, ea, size, mem);  // W1 diag (round 11)
   } else if (other) {
     note_ls_write(*other, off, size);  // PUT into a sibling SPU's local store
-    std::memcpy(mem, t.ls + lsa, first);
-    if (first < size) std::memcpy(mem + first, t.ls, size - first);
+    copy_bytes(mem, t.ls + lsa, first);
+    if (first < size) copy_bytes(mem + first, t.ls, size - first);
   } else {
     // Guest memory: the 128-byte lines in descending address order, each line's first word stored
     // last. The RSX FIFO polls the head of a reserved command-buffer slot (a jump to itself) that an
@@ -145,25 +243,26 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     // guard sits in its first line and however many lines the slot spans. Each line is written
     // under its reservation lock, so a GETLLAR snapshot or a PUTLLC never sees or interleaves with a
     // half-written line (a 128-byte line transfer is atomic to reservations on hardware).
-    auto copy = [&](u32 at, u32 n) {  // put bytes [at, at + n) of the transfer
-      const u32 l = (lsa + at) & (kLsSize - 1), k = std::min(n, kLsSize - l);
-      std::memcpy(mem + at, t.ls + l, k);
-      if (k < n) std::memcpy(mem + at + k, t.ls, n - k);
-    };
+    const bool wdiag = res::g_writer_diag;
     u32 end = size;
     while (end) {
       const u32 lo = (ea + end - 1) & 127;  // offset of the last byte in its line
       const u32 at = end > lo ? end - 1 - lo : 0, n = end - at;
       {
         res::LineLock lk(ea + at);
-        res::note_writer(ea + at, 'D', t.id);
+        if (wdiag) res::note_writer(ea + at, 'D', t.id);
+        const u32 l = (lsa + at) & (kLsSize - 1);
         if (n >= 4 && !((ea + at) & 3) && !((lsa + at) & 3)) {
-          copy(at + 4, n - 4);
+          const u32 n4 = n - 4, l2 = (l + 4) & (kLsSize - 1), k = std::min(n4, kLsSize - l2);
+          copy_bytes(mem + at + 4, t.ls + l2, k);
+          if (k < n4) copy_bytes(mem + at + 4 + k, t.ls, n4 - k);
           u32 head;
-          std::memcpy(&head, t.ls + ((lsa + at) & (kLsSize - 1)), 4);  // word aligned: no LS wrap inside it
+          std::memcpy(&head, t.ls + l, 4);  // word aligned: no LS wrap inside it
           __atomic_store_n(reinterpret_cast<u32*>(mem + at), head, __ATOMIC_RELEASE);
         } else {
-          copy(at, n);
+          const u32 k = std::min(n, kLsSize - l);
+          copy_bytes(mem + at, t.ls + l, k);
+          if (k < n) copy_bytes(mem + at + k, t.ls, n - k);
         }
       }
       end = at;
@@ -193,6 +292,7 @@ void run_list(Thread& t, u32 tag) {
     c.lsa = (c.lsa + ((size + 15) & ~15u)) & 0x3FFF0;
     if ((w0 & 0x80000000u) && c.remaining) {
       c.active = true;
+      t.stalled_mask |= 1u << tag;
       std::lock_guard lk(t.m);
       bool was_empty = t.stall_stat == 0;
       t.stall_stat |= 1u << tag;
@@ -201,6 +301,7 @@ void run_list(Thread& t, u32 tag) {
     }
   }
   c.active = false;
+  t.stalled_mask &= ~(1u << tag);
 }
 
 void start_list(Thread& t, bool get) {
@@ -214,25 +315,6 @@ void start_list(Thread& t, bool get) {
   c.list = t.mfc_eal & 0x3FFF8;
   c.remaining = std::min<u32>(t.mfc_size, 0x4000) / 8;
   run_list(t, tag);
-}
-
-// Tags whose commands are not complete (only stalled lists can be pending).
-u32 busy_tags(const Thread& t) {
-  u32 b = 0;
-  for (u32 i = 0; i < 32; ++i)
-    if (t.stalled[i].active) b |= 1u << i;
-  return b;
-}
-
-// Re-evaluates a pending tag-status request (§4.2).
-void update_tag_stat(Thread& t) {
-  if (t.tag_stat_valid || !t.tag_update) return;
-  u32 done = t.tag_mask & ~busy_tags(t);
-  bool ready = t.tag_update == 1 ? true : t.tag_update == 2 ? done != 0 : done == t.tag_mask;
-  if (!ready) return;
-  t.tag_stat = done;
-  t.tag_stat_valid = true;
-  t.tag_update = 0;
 }
 
 thread_local u64 g_k0_sleep_ticks = 0;  // T004 diag
@@ -260,7 +342,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
       Thread::LlarSeen* seen = nullptr;
       for (auto& s : t.llar_seen)
         if (s.line == line) seen = &s;
-      if (seen && seen->polls >= kLlarSpin && std::memcmp(mem, seen->data, 128) == 0) {
+      if (seen && seen->polls >= kLlarSpin && eq128(mem, seen->data)) {
         ++t.llar_sleeps;
         const u64 sl0 = __builtin_expect(res::g_writer_diag, 0) ? __rdtsc() : 0;
         lv2::sleep_us(seen->polls < kLlarSpin + 2048 ? 20 : 100);
@@ -272,7 +354,9 @@ void mfc_atomic(Thread& t, u32 cmd) {
         std::memcpy(snap, mem, 128);
       }
       thread_local u64 poll_t0[4];  // diagnostics (ACVD_SPU_PROF): when each slot's line started to poll
-      if (seen && std::memcmp(snap, seen->data, 128) == 0) {
+      const bool seen_hit = seen != nullptr;
+      const bool same_seen = seen_hit && eq128(snap, seen->data);
+      if (same_seen) {
         // (from the kLlarSpin-th unchanged read: a clock read per GETLLAR cost the DL manager ~6 %)
         if (++seen->polls == kLlarSpin && res::g_writer_diag) poll_t0[seen - t.llar_seen] = lv2::system_time_us();
       } else {
@@ -293,8 +377,15 @@ void mfc_atomic(Thread& t, u32 cmd) {
         }
       }
       // A reservation that was lost before being replaced still raises LR (§5, rule 3). The reservation
-      // fields are this thread's own; t.m is needed only for the event state.
-      if (t.res_valid && std::memcmp(t.res_addr == line ? snap : ppu::mem() + t.res_addr, t.res_data, 128) != 0) {
+      // fields are this thread's own; t.m is needed only for the event state. When the reservation is
+      // on this same line, res_data equals the old llar_seen snapshot (both are written by every
+      // GETLLAR and the reservation is cleared by every conditional/queued store), so the unchanged
+      // test above already answers the reservation-loss check.
+      const bool lost = t.res_valid &&
+                        (t.res_addr == line && seen_hit
+                             ? !same_seen
+                             : !eq128(t.res_addr == line ? snap : ppu::mem() + t.res_addr, t.res_data));
+      if (lost) {
         std::lock_guard lk(t.m);
         raise_locked(t, EV_LR);
       }
@@ -336,7 +427,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
               if (on) res::watch_record('P', id, line, *ok, before, mem);
             }
           } rec{watch, t.id, line, before, mem, &ok};
-          if (std::memcmp(mem, t.res_data, 128) == 0) {
+          if (eq128(mem, t.res_data)) {
             // Only the doublewords the SPU changed are written, each by compare-exchange against
             // the reserved value. PPU stores take no line lock: one to another doubleword of the
             // line must not be overwritten with the stale reserved data, and one to a changed
@@ -631,8 +722,35 @@ void ev_end(const Thread& t, const EvWaitStart& s, u64 dt, u32 ev) {
 
 }  // namespace
 
-// External entry point for recompiled code's inline MFC_Cmd path.
-void mfc_command(Thread& t, u32 cmd) { mfc_command_impl(t, cmd); }
+void note_own_ls_write_slow(Thread& t, u32 lsa, const u8* src, u32 size) {
+  lsa &= kLsSize - 1;
+  const u32 end = lsa + size;
+  for (u32 l = lsa >> 7; l <= (end - 1) >> 7; ++l) {
+    const u32 li = l & ((kLsSize >> 7) - 1);
+    if (!((t.code_lines[li >> 6] >> (li & 63)) & 1)) continue;
+    const u32 a = std::max(lsa, l << 7), b = std::min(end, (l + 1) << 7);
+    if (end > kLsSize || !eq_bytes(t.ls + (a & (kLsSize - 1)), src + (a - lsa), b - a))
+      invalidate_code_line(t, li, end > kLsSize ? li << 7 : a, end > kLsSize ? (li + 1) << 7 : b);
+  }
+}
+
+// External entry point for recompiled code's inline MFC_Cmd path. Common DMA/atomic commands are
+// dispatched here without mfc_command_impl's diagnostic frame and switch table; everything else
+// (and the traced/diagnostic paths) runs through the full implementation unchanged.
+void mfc_command(Thread& t, u32 cmd) {
+  const u32 op = cmd & 0xff;
+  if (__builtin_expect(!t.traced && !res::g_writer_diag, 1)) {
+    if (op == MFC_GETLLAR || op == MFC_PUTLLC || op == MFC_PUTLLUC || op == MFC_PUTQLLUC) {
+      mfc_atomic(t, op);
+      return;
+    }
+    if ((op >= MFC_GET && op <= MFC_GETF) || (op >= MFC_PUT && op <= MFC_PUTF) || (op >= MFC_PUTR && op <= MFC_PUTRF)) {
+      dma(t, op >= MFC_GET, t.mfc_lsa, t.mfc_eal, t.mfc_size);
+      return;
+    }
+  }
+  mfc_command_impl(t, cmd);
+}
 
 // The event-wait table since the last call (ACVD_SPU_PROF perf block), largest wait time first.
 std::string evwait_report(double secs) {
@@ -693,6 +811,7 @@ void prepare_start(Thread& t) {
   t.atomic_stat = 0;
   t.stall_stat = 0;
   for (auto& c : t.stalled) c = {};
+  t.stalled_mask = 0;
   t.mfc_lsa = t.mfc_eah = t.mfc_eal = t.mfc_size = t.mfc_tag = 0;
   t.srr0 = 0;
   t.int_enabled = false;
@@ -878,7 +997,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
       if (!t.tag_stat_valid) {
         // Hardware would stall forever; report and return the completed set.
         LOG_E("spu", "SPU %s: MFC_RdTagStat without a satisfiable tag update request at pc 0x%05x", t.name.c_str(), t.pc);
-        return t.tag_mask & ~busy_tags(t);
+        return t.tag_mask & ~t.stalled_mask;
       }
       t.tag_stat_valid = false;
       return t.tag_stat;
@@ -919,7 +1038,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
   }
 }
 
-void write_channel(Thread& t, u32 ch, u32 v) {
+__attribute__((noinline)) static void write_channel_slow(Thread& t, u32 ch, u32 v) {
   if (__builtin_expect(res::g_writer_diag, 0)) {
     t.last_ch_op = ch;
     t.last_ch_is_write = true;
@@ -1021,6 +1140,26 @@ void write_channel(Thread& t, u32 ch, u32 v) {
       return;
     }
   }
+}
+
+void write_channel(Thread& t, u32 ch, u32 v) {
+  // Tag-mask/update writes are the hot channel writes of the SPU kernels (prebuilt AOT chunks call
+  // write_channel for them); handle them before the out-of-line slow path's diagnostic frame and
+  // channel switch.
+  if (__builtin_expect(!res::g_writer_diag, 1)) {
+    if (ch == MFC_WrTagMask) {
+      t.tag_mask = v;
+      update_tag_stat(t);
+      return;
+    }
+    if (ch == MFC_WrTagUpdate && v <= 2) {
+      t.tag_stat_valid = false;
+      t.tag_update = (v & 3) + 1;
+      update_tag_stat(t);
+      return;
+    }
+  }
+  write_channel_slow(t, ch, v);
 }
 
 u32 channel_count(Thread& t, u32 ch) {
