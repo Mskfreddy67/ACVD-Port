@@ -48,6 +48,7 @@
 #include "runtime/spurs_jq_diag.h"
 #include "runtime/reservation.h"
 #include "runtime/spu/jq_native.h"
+#include "runtime/spu/k0_ring.h"
 #include "runtime/vfs.h"
 
 namespace rt {
@@ -645,6 +646,8 @@ int main(int argc, char** argv) {
           (unsigned long long)ppu::granule_conflicts());
     rsx::dump();
     dump_hle_stats();
+    rt::spu::jq::summary();
+    rt::spu::k0::summary();
     log_flush();
     ExitProcess(0);
   };

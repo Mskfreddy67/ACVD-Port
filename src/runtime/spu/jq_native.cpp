@@ -58,16 +58,18 @@ constexpr u32 kJobEa = 0x01b7fc00u; // Edge job binary in guest memory (EBOOT fi
 constexpr u32 kJobSizeMin = 0xac00u;
 constexpr u32 kJobSizeMax = 0xad00u;
 constexpr u32 kJobFileSize = 0xad00u;
+// FNV-1a 64 of the VD Edge job image (EBOOT 0x1b6fc00..+0xad00, confirmed identical to job.bin).
+constexpr u64 kJobHash = 0x2c67a9f3eebf93cfull;
 
 constexpr u32 kSpinWait = 0x80410a01u; // CELL_SPURS_JQ_ERROR_EAGAIN
 
 // Hooks on worker job code (slot A).
 constexpr u32 kAllocGateLs = kSlotA + kAllocGateOff;  // 0x9b28
 constexpr u32 kAllocReturnLs = 0xd2b4u;               // return point of the 0xd2b0 BRSL to 0x9b28
-constexpr u32 kRingWaitLs = kSlotA + kRingWaitOff;    // 0x82b8
-constexpr u32 kRingWaitResumeLs = 0x8190u;            // branch target of 0x82d0
 constexpr u32 kAllocGateBytes[] = {0x40fe800cu, 0x24ffc0d0u, 0x40800008u, 0x24ff80d1u};
-constexpr u32 kRingWaitBytes[] = {0x40800004u, 0x4084b005u, 0x1c004204u};
+// 0x82b8 is reached by direct branches inside one compiled chunk (the 0x82d0 BR target 0x8190
+// is confirmed in job.bin), so a dispatcher hook there never runs; the original SPU delay loop
+// executes unchanged. kRingWaitOff is kept only as documentation in jq_native.h.
 
 inline u32 be32(const u8* p) {
   u32 v;
@@ -103,6 +105,8 @@ struct Config {
   int mode = -2;  // -2 uninit, -1 starting, 0 off, n threads
   int depth = 40;
   int window = 0;
+  int gate_timeout_ms = 1000;
+  int job_timeout_ms = 2000;
   bool sync = false;
   bool stats = false;
 };
@@ -116,7 +120,7 @@ struct Worker {
   u32 seq = 0;
   bool holding = false;
   u32 alloc_ret = 0;
-  u32 hole = 0;
+  u32 desc_ea = 0;  // private guest copy of the job descriptor (ctx+0x2c eaJobDescriptor)
   u64 hold_start = 0;
 };
 
@@ -139,11 +143,25 @@ bool g_alloc_inuse = false;
 std::atomic<int> g_outstanding{0};
 std::atomic<int> g_ready{0};
 std::atomic<unsigned long long> g_done{0}, g_declined{0}, g_failed{0}, g_full{0};
-std::atomic<unsigned long long> g_gate{0}, g_alloc_done{0}, g_ringwait{0}, g_ringpark{0}, g_trysync_eagain{0}, g_push{0};
-std::atomic<unsigned long long> g_cyc_run{0}, g_cyc_qwait{0}, g_cyc_gate{0}, g_cyc_hold{0}, g_cyc_ring{0};
-std::atomic<unsigned long long> g_spu_jobs{0}, g_argdecl{0};
+std::atomic<unsigned long long> g_gate{0}, g_alloc_done{0}, g_trysync_eagain{0}, g_push{0};
+std::atomic<unsigned long long> g_cyc_run{0}, g_cyc_qwait{0}, g_cyc_gate{0}, g_cyc_hold{0};
+std::atomic<unsigned long long> g_spu_jobs{0}, g_argdecl{0}, g_r8nz{0};
+std::atomic<bool> g_invalid{false};
+std::atomic<int> g_gate_holder_idx{-1};
+std::atomic<u32> g_gate_holder_seq{0};
+// Per-worker watchdog state (a hung job is stopped and the run marked invalid).
+std::atomic<Thread*> g_watch_t[kMaxThreads] = {};
+std::atomic<unsigned long long> g_watch_start_ms[kMaxThreads] = {};
+std::atomic<u32> g_watch_seq[kMaxThreads] = {};
+std::atomic<int> g_watch_busy[kMaxThreads] = {};
+std::atomic<int> g_watch_triggered[kMaxThreads] = {};
 std::atomic<int> g_mode{0};  // mirror of cfg.mode (hooks can stay inactive at zero cost)
 inline u64 cyc_now() { return __rdtsc(); }
+inline unsigned long long mono_ms() {
+  return (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 int start_workers(int n);
 
@@ -173,7 +191,9 @@ int native_enabled() {
   g_cfg.depth = std::max(1, env_int("ACVD_JQ_NATIVE_DEPTH", 40));
   g_cfg.sync = std::getenv("ACVD_JQ_NATIVE_SYNC") != nullptr;
   g_cfg.stats = std::getenv("ACVD_JQ_NATIVE_STATS") != nullptr;
-  g_cfg.window = g_cfg.depth;  // tested default 40; OveredV uses 2*n (ACVD_JQ_NATIVE_WINDOW overrides)
+  g_cfg.gate_timeout_ms = std::max(1, env_int("ACVD_JQ_GATE_TIMEOUT_MS", 1000));
+  g_cfg.job_timeout_ms = std::max(1, env_int("ACVD_JQ_JOB_TIMEOUT_MS", 2000));
+  g_cfg.window = std::min(g_cfg.depth, 2 * n);  // OveredV 2*n safety window (env overrides)
   if (const char* w = std::getenv("ACVD_JQ_NATIVE_WINDOW")) {
     const int v = std::atoi(w);
     if (v > 0) g_cfg.window = v;
@@ -220,7 +240,9 @@ bool desc_ok(const u8* d, JobInfo* ji) {
     const u32 sz = be32(d + 0x30 + i) & 0x7fffu, ea = be32(d + 0x34 + i);
     if (!sz) continue;
     if (ea < 0x10000u || ea > 0xe0000000u) return false;
-    if (sz >= 16u && (ea & 15u) != 0u) return false;
+    // Transfers >= 16 B need 16-byte alignment; smaller ones need natural alignment (1/2/4/8).
+    const u32 align = sz >= 16u ? 16u : (1u << (31 - __builtin_clz(sz)));
+    if (ea & (align - 1u)) return false;
     used = ((used + 15u) & ~15u) + (ea & 15u) + sz;
     used = (used + 15u) & ~15u;
   }
@@ -250,21 +272,32 @@ void log_desc(const char* why, const u8* d, u32 size) {
         be32(d + 0x78), be32(d + 0x7c), be32(d + 0x80), be32(d + 0x84), be32(d + 0x88), be32(d + 0x8c));
 }
 
-void stage_input(u8* ls, const u8* d, const JobInfo& ji) {
+bool inputs_committed(const u8* d, const JobInfo& ji) {
+  for (u32 i = 0; i < ji.list; i += 8u) {
+    const u32 sz = be32(d + 0x30 + i) & 0x7fffu, ea = be32(d + 0x34 + i);
+    if (!sz) continue;
+    if (!vm::committed(ea, sz)) return false;
+  }
+  return true;
+}
+
+bool stage_input(u8* ls, const u8* d, const JobInfo& ji) {
   u32 lsa = kIoLs;
   const u8* gmem = ppu::mem();
   for (u32 i = 0; i < ji.list; i += 8u) {
     const u32 sz = be32(d + 0x30 + i) & 0x7fffu, ea = be32(d + 0x34 + i);
     if (!sz) continue;
+    if (!vm::committed(ea, sz)) return false;
     std::memcpy(ls + (lsa | (ea & 15u)), gmem + ea, sz);
     lsa += (sz + 15u) & ~15u;
   }
+  return true;
 }
 
-void stage_job(Thread& t, const u8* d, const JobInfo& ji) {
+bool stage_job(Thread& t, const u8* d, const JobInfo& ji) {
   u8* ls = t.ls;
   std::memcpy(ls + kDescLs, d, kDescSize);
-  stage_input(ls, d, ji);
+  if (!stage_input(ls, d, ji)) return false;
   u8* c = ls + kCtxLs;
   std::memset(c, 0, 0x30);
   put_be32(c + 0x00, kIoLs);
@@ -283,6 +316,7 @@ void stage_job(Thread& t, const u8* d, const JobInfo& ji) {
   t.pc = kSlotA;
   t.stop_request = false;
   t.int_enabled = false;  // SPU_CHAIN is enabled; hook PCs are kept cold in the lookup cache
+  return true;
 }
 
 bool code_words_ok(const Thread& t, u32 pc, const u32* words, size_t n) {
@@ -308,8 +342,31 @@ void alloc_gate(Worker& w, Thread& t) {
   w.alloc_ret = pref(t, 0) & 0x3fffc;
   const u64 c0 = g_cfg.stats ? cyc_now() : 0;
   std::unique_lock lk(g_am);
-  g_acv.wait(lk, [&] { return int(w.seq - g_alloc_next) <= 0 && !g_alloc_inuse; });
+  const auto ready = [&] { return int(w.seq - g_alloc_next) <= 0 && !g_alloc_inuse; };
+  if (!ready()) {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_cfg.gate_timeout_ms);
+    while (!ready()) {
+      if (g_acv.wait_until(lk, dl) == std::cv_status::timeout) {
+        if (ready()) break;
+        LOG_E("jq", "GATE WATCHDOG: worker %u seq %u blocked >%d ms (alloc_next %u inuse %d holder worker %d seq %u push %llu "
+                   "done %llu failed %llu); forcing gate release",
+              w.idx, w.seq, g_cfg.gate_timeout_ms, g_alloc_next, int(g_alloc_inuse), g_gate_holder_idx.load(),
+              g_gate_holder_seq.load(), (unsigned long long)g_push.load(std::memory_order_relaxed),
+              (unsigned long long)g_done.load(std::memory_order_relaxed),
+              (unsigned long long)g_failed.load(std::memory_order_relaxed));
+        g_failed.fetch_add(1, std::memory_order_relaxed);
+        g_invalid.store(true, std::memory_order_relaxed);
+        g_alloc_inuse = false;
+        g_gate_holder_idx.store(-1);
+        g_gate_holder_seq.store(0);
+        if (int(w.seq - g_alloc_next) > 0) g_alloc_next = w.seq;
+        break;
+      }
+    }
+  }
   g_alloc_inuse = true;
+  g_gate_holder_idx.store(int(w.idx));
+  g_gate_holder_seq.store(w.seq);
   w.holding = true;
   if (g_cfg.stats) { g_cyc_gate.fetch_add(cyc_now() - c0, std::memory_order_relaxed); w.hold_start = cyc_now(); }
 }
@@ -325,6 +382,8 @@ void alloc_done(Worker& w) {
   {
     std::lock_guard lk(g_am);
     g_alloc_inuse = false;
+    g_gate_holder_idx.store(-1);
+    g_gate_holder_seq.store(0);
     advance_adone_locked(w.seq);
   }
   g_acv.notify_all();
@@ -342,41 +401,6 @@ void finish_alloc_seq(Worker& w) {
   g_acv.notify_all();
 }
 
-// ---- ring wait block hook ----
-void ring_wait(Worker& w, Thread& t) {
-  const u64 rc0 = g_cfg.stats ? cyc_now() : 0;
-  const u32 ea = pref(t, 90), start = pref(t, 15), end = pref(t, 16);
-  const u8* gmem = ppu::mem();
-  if (ea >= 0x10000u && ea < 0xd0000000u && !(ea & 127u) && be32(gmem + ea) == start && be32(gmem + ea + 8) == end) {
-    const u32 cur = be32(gmem + ea + 12);
-    if (cur != pref(t, 13) && cur >= start && cur <= end) {
-      const u32 size = pref(t, 19) - start;
-      set_pref(t, 13, cur);
-      set_pref(t, 10, cur + size);
-    }
-  }
-  g_ringwait.fetch_add(1, std::memory_order_relaxed);
-  const u32 park = rsx::fifo_park_ea();
-  if (park && w.hole >= 0x10000u && park == w.hole) {
-    g_ringpark.fetch_add(1, std::memory_order_relaxed);
-    const u32 bound = pref(t, 13);
-    static std::atomic<unsigned long long> n{0};
-    const unsigned long long k = n.fetch_add(1, std::memory_order_relaxed);
-    if ((k & (k - 1)) == 0 && g_cfg.stats)
-      LOG_I("jq", "RSX parked on a waiting job (seq %u): ring bound %08x hole %08x (%llu)", w.seq, bound, w.hole,
-            (unsigned long long)k);
-    set_pref(t, 7, bound);
-    set_pref(t, 17, 0);
-  } else {
-    for (int k = 0; k < 32; ++k) pause_();
-    yield_();
-  }
-  set_pref(t, 4, 2400);
-  set_pref(t, 5, 2400);
-  t.pc = kRingWaitResumeLs;
-  if (g_cfg.stats) g_cyc_ring.fetch_add(cyc_now() - rc0, std::memory_order_relaxed);
-}
-
 // ---- queue client ----
 int submit_desc(const u8* desc, u32 size) {
   const int mode = native_enabled();
@@ -387,6 +411,14 @@ int submit_desc(const u8* desc, u32 size) {
     if (n <= 8) {
       LOG_I("jq", "declined push #%llu", n);
       log_desc("declined", desc, size);
+    }
+    return 0;
+  }
+  if (!inputs_committed(desc, ji)) {
+    const unsigned long long n = g_argdecl.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8) {
+      LOG_I("jq", "argdecl #%llu: input list touches uncommitted guest memory", n);
+      log_desc("argdecl", desc, size);
     }
     return 0;
   }
@@ -409,18 +441,17 @@ int submit_desc(const u8* desc, u32 size) {
     if (g_cfg.stats && (g_head & 4095u) == 0) {
       const unsigned long long done = g_done.load(std::memory_order_relaxed) + 1;
       const unsigned long long gate = g_gate.load(std::memory_order_relaxed);
-      LOG_I("jq", "stats: push %llu done %llu declined %llu failed %llu full %llu gate %llu adone %llu ringwait %llu park %llu trysync_eagain %llu | per-job kcyc run %.1f qwait %.1f gatewait %.1f hold %.1f ring %.1f",
+      LOG_I("jq", "stats: push %llu done %llu declined %llu argdecl %llu failed %llu full %llu gate %llu adone %llu trysync_eagain %llu r8nz %llu | per-job kcyc run %.1f qwait %.1f gatewait %.1f hold %.1f",
             (unsigned long long)g_push.load(std::memory_order_relaxed), (unsigned long long)g_done.load(std::memory_order_relaxed),
-            (unsigned long long)g_declined.load(std::memory_order_relaxed), (unsigned long long)g_failed.load(std::memory_order_relaxed),
+            (unsigned long long)g_declined.load(std::memory_order_relaxed), (unsigned long long)g_argdecl.load(std::memory_order_relaxed),
+            (unsigned long long)g_failed.load(std::memory_order_relaxed),
             (unsigned long long)g_full.load(std::memory_order_relaxed), gate,
-            (unsigned long long)g_alloc_done.load(std::memory_order_relaxed), (unsigned long long)g_ringwait.load(std::memory_order_relaxed),
-            (unsigned long long)g_ringpark.load(std::memory_order_relaxed), (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
+            (unsigned long long)g_alloc_done.load(std::memory_order_relaxed), (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
+            (unsigned long long)g_r8nz.load(std::memory_order_relaxed),
             double(g_cyc_run.load(std::memory_order_relaxed)) / done / 1000.0, double(g_cyc_qwait.load(std::memory_order_relaxed)) / done / 1000.0,
-            double(g_cyc_gate.load(std::memory_order_relaxed)) / done / 1000.0, double(g_cyc_hold.load(std::memory_order_relaxed)) / done / 1000.0,
-            double(g_cyc_ring.load(std::memory_order_relaxed)) / done / 1000.0);
+            double(g_cyc_gate.load(std::memory_order_relaxed)) / done / 1000.0, double(g_cyc_hold.load(std::memory_order_relaxed)) / done / 1000.0);
       if (g_spu_jobs.load(std::memory_order_relaxed))
-        LOG_I("jq", "stats: spujobs %llu argdecl %llu", (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed),
-              (unsigned long long)g_argdecl.load(std::memory_order_relaxed));
+        LOG_I("jq", "stats: spujobs %llu", (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed));
     }
   }
   if (g_cfg.sync)
@@ -459,10 +490,21 @@ void run_job(Worker& w, const u8* desc) {
   Thread& t = *w.t;
   JobInfo ji;
   if (!desc_ok(desc, &ji)) {
-    g_declined.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long long n = g_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_invalid.store(true, std::memory_order_relaxed);
+    LOG_E("jq", "job seq %u failed descriptor re-validation (#%llu)", w.seq, n);
     return;
   }
-  stage_job(t, desc, ji);
+  if (!stage_job(t, desc, ji)) {
+    const unsigned long long n = g_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_invalid.store(true, std::memory_order_relaxed);
+    LOG_E("jq", "job seq %u input staging failed (uncommitted guest memory) (#%llu)", w.seq, n);
+    return;
+  }
+  if (w.desc_ea) {
+    std::memcpy(ppu::mem() + w.desc_ea, desc, kDescSize);
+    put_be32(t.ls + kCtxLs + 0x2c, w.desc_ea);
+  }
   // Reset per-job channel/atomic state (the worker thread is reused).
   t.tag_mask = 0;
   t.tag_stat_valid = false;
@@ -484,10 +526,30 @@ void run_job(Worker& w, const u8* desc) {
   t_halt_pc = 0;
   if (t.pc != kRetLs) {
     const unsigned long long n = g_failed.fetch_add(1, std::memory_order_relaxed) + 1;
-    (void)n;
-    if (n <= 8)
-      LOG_E("jq", "job seq %u did not return: pc=%05x r0=%05x r1=%05x failed=%llu", w.seq, t.pc & 0x3ffffu,
-            pref(t, 0) & 0x3ffff, pref(t, 1) & 0x3ffff, n);
+    g_invalid.store(true, std::memory_order_relaxed);
+    if (n <= 8 || (n & 255u) == 0)
+      LOG_E("jq", "job seq %u did not return: pc=%05x r0=%05x r1=%05x stop=%d failed=%llu (run invalid; geometry lost)",
+            w.seq, t.pc & 0x3ffffu, pref(t, 0) & 0x3ffff, pref(t, 1) & 0x3ffff, int(t.stop_request.load()), n);
+  }
+}
+
+void watchdog_main() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const unsigned long long now = mono_ms();
+    for (int i = 0; i < int(kMaxThreads); ++i) {
+      if (!g_watch_busy[i].load(std::memory_order_acquire)) continue;
+      if (g_watch_triggered[i].load(std::memory_order_relaxed)) continue;
+      const unsigned long long st = g_watch_start_ms[i].load(std::memory_order_relaxed);
+      if (st == 0 || now - st < (unsigned long long)g_cfg.job_timeout_ms) continue;
+      g_watch_triggered[i].store(1, std::memory_order_relaxed);
+      Thread* t = g_watch_t[i].load(std::memory_order_relaxed);
+      LOG_E("jq", "JOB WATCHDOG: worker %d seq %u running %llu ms (>%d ms); stopping job and invalidating run (pc=%05x)",
+            i, g_watch_seq[i].load(std::memory_order_relaxed), now - st, g_cfg.job_timeout_ms,
+            t ? t->pc & 0x3ffffu : 0u);
+      g_invalid.store(true, std::memory_order_relaxed);
+      if (t) t->stop_request.store(true, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -504,8 +566,11 @@ void worker_main(u32 idx) {
   Worker w;
   w.t = t;
   w.idx = idx;
+  w.desc_ea = vm::alloc(vm::Area::Main, 0x1000, 0x1000);
+  if (!w.desc_ea) LOG_W("jq", "worker %u: no guest page for eaJobDescriptor scratch; ctx+0x2c stays 0", idx);
   t_worker = &w;
   t_halt_pc = 0;
+  g_watch_t[idx].store(t, std::memory_order_relaxed);
   g_ready.fetch_add(1, std::memory_order_release);
   for (;;) {
     u8 desc[kDescSize];
@@ -524,11 +589,15 @@ void worker_main(u32 idx) {
     const u64 r0 = g_cfg.stats ? cyc_now() : 0;
     if (g_cfg.stats) g_cyc_qwait.fetch_add(r0 - q0, std::memory_order_relaxed);
     w.seq = seq;
-    w.hole = be32(desc + 0x74);
     w.holding = false;
     w.alloc_ret = 0;
     w.hold_start = 0;
+    g_watch_seq[idx].store(seq, std::memory_order_relaxed);
+    g_watch_start_ms[idx].store(mono_ms(), std::memory_order_relaxed);
+    g_watch_triggered[idx].store(0, std::memory_order_relaxed);
+    g_watch_busy[idx].store(1, std::memory_order_release);
     run_job(w, desc);
+    g_watch_busy[idx].store(0, std::memory_order_release);
     if (g_cfg.stats) g_cyc_run.fetch_add(cyc_now() - r0, std::memory_order_relaxed);
     finish_alloc_seq(w);
     g_done.fetch_add(1, std::memory_order_relaxed);
@@ -555,6 +624,15 @@ int start_workers(int n) {
     return 0;
   }
   const u8* gmem = ppu::mem();
+  {
+    u64 h = 0xcbf29ce484222325ull;
+    for (u32 i = 0; i < kJobFileSize; ++i) h = (h ^ gmem[kJobEa + i]) * 0x100000001b3ull;
+    if (h != kJobHash) {
+      LOG_E("jq", "job binary at 0x%08x has hash %016llx, expected VD image %016llx; staying off", kJobEa,
+            (unsigned long long)h, (unsigned long long)kJobHash);
+      return 0;
+    }
+  }
   g_job.assign(gmem + kJobEa, gmem + kJobEa + kJobFileSize);
   g_ring = static_cast<u8(*)[kDescSize]>(std::calloc(kRing, kDescSize));
   g_fin = static_cast<u8*>(std::calloc(kRing, 1));
@@ -568,6 +646,7 @@ int start_workers(int n) {
     ++started;
   }
   while (g_ready.load(std::memory_order_acquire) < started) yield_();
+  std::thread(watchdog_main).detach();
   return started;
 }
 
@@ -581,6 +660,22 @@ bool push_hook(Thread& t) {
   const u32 job_ls = pref(t, 4), size = pref(t, 5), tag = pref(t, 6), dma_tag = pref(t, 7);
   if (capture_on()) capture_push(t);
   if (native_enabled() <= 0) return false;
+  // The kernel-0 call site (0xb81c) passes r8 = splat(1), r9 = r10 = 0 (verified in 7.5M
+  // pushes and disassembly of 0xb75c..0xb81c). Anything else falls back to the lifted code.
+  {
+    const bool r8ok = t.gpr[8].u32x[0] == 1u && t.gpr[8].u32x[1] == 1u && t.gpr[8].u32x[2] == 1u &&
+                      t.gpr[8].u32x[3] == 1u;
+    const u32 r9o = t.gpr[9].u32x[0] | t.gpr[9].u32x[1] | t.gpr[9].u32x[2] | t.gpr[9].u32x[3];
+    const u32 r10o = t.gpr[10].u32x[0] | t.gpr[10].u32x[1] | t.gpr[10].u32x[2] | t.gpr[10].u32x[3];
+    if (!r8ok || r9o || r10o) {
+      const unsigned long long n = g_r8nz.fetch_add(1, std::memory_order_relaxed) + 1;
+      const unsigned long long a = g_argdecl.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (a <= 8)
+        LOG_W("jq", "argdecl #%llu: PushJob2 unexpected r8..r10: r8 %08x %08x %08x %08x r9o %08x r10o %08x (r8nz %llu)",
+              a, t.gpr[8].u32x[3], t.gpr[8].u32x[2], t.gpr[8].u32x[1], t.gpr[8].u32x[0], r9o, r10o, n);
+      return false;
+    }
+  }
   auto arg_bad = [&]() {
     const unsigned long long n = g_argdecl.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8)
@@ -633,12 +728,6 @@ bool worker_pc_hook(Thread& t) {
     if (code_words_ok(t, kAllocGateLs, kAllocGateBytes, 4)) alloc_gate(*w, t);
     return false;
   }
-  if (t.pc == kRingWaitLs) {
-    if (code_words_ok(t, kRingWaitLs, kRingWaitBytes, 3)) {
-      ring_wait(*w, t);
-      return true;
-    }
-  }
   return false;
 }
 
@@ -675,8 +764,9 @@ void capture_push(Thread& t) {
   if (n.fetch_add(1) >= 4) return;
   const u32 eah = pref(t, 3), eal = t.gpr[3].u32x[2];
   const u32 job_ls = pref(t, 4), size = pref(t, 5), tag = pref(t, 6), dma_tag = pref(t, 7);
-  LOG_I("jqcap", "push %s: r3=%08x:%08x job_ls=%05x size=%u tag=%u dma=%u r0=%05x", t.name.c_str(), eah, eal, job_ls,
-        size, tag, dma_tag, pref(t, 0));
+  LOG_I("jqcap", "push %s: r3=%08x:%08x job_ls=%05x size=%u tag=%u dma=%u r8=%08x %08x %08x %08x r0=%05x",
+        t.name.c_str(), eah, eal, job_ls, size, tag, dma_tag, t.gpr[8].u32x[3], t.gpr[8].u32x[2], t.gpr[8].u32x[1],
+        t.gpr[8].u32x[0], pref(t, 0));
   if (job_ls + kDescSize <= kLsSize) log_desc("jqcap push", t.ls + job_ls, size);
 }
 
@@ -746,6 +836,21 @@ int selftest(const std::string& eboot, u64 job_offset) {
     return 1;
   }
   std::printf("jq selftest: descriptor validation ok (top=0x%x s_ls=0x%x)\n", ji.top, ji.s_ls);
+  {
+    u8 small_ok[kDescSize];
+    std::memcpy(small_ok, d, sizeof d);
+    put_be32(small_ok + 0x30, 4);
+    put_be32(small_ok + 0x34, 0x20004);
+    if (!desc_ok(small_ok, &ji)) {
+      std::printf("jq selftest: naturally aligned small input rejected\n");
+      return 1;
+    }
+    put_be32(small_ok + 0x34, 0x20002);
+    if (desc_ok(small_ok, &ji)) {
+      std::printf("jq selftest: misaligned small input accepted\n");
+      return 1;
+    }
+  }
   // Staging check needs guest memory for the input list.
   if (!vm::init()) {
     std::printf("jq selftest: vm init failed\n");
@@ -759,7 +864,10 @@ int selftest(const std::string& eboot, u64 job_offset) {
   std::memset(t->ls, 0, sizeof t->ls);
   std::memcpy(t->ls + kSlotA, job.data(), std::min<size_t>(job.size(), kLsSize - kSlotA));
   std::memset(t->gpr, 0x5a, sizeof t->gpr);
-  stage_job(*t, d, ji);
+  if (!stage_job(*t, d, ji)) {
+    std::printf("jq selftest: staging failed\n");
+    return 1;
+  }
   bool ok = true;
   const u8* c = t->ls + kCtxLs;
   ok &= be32(c + 0x00) == kIoLs;
@@ -783,6 +891,37 @@ int selftest(const std::string& eboot, u64 job_offset) {
   }
   std::printf("jq selftest: staging ok\n");
   return 0;
+}
+
+void summary() {
+  static std::atomic<bool> done{false};
+  if (done.exchange(true)) return;
+  const unsigned long long failed = g_failed.load(std::memory_order_relaxed);
+  const bool bad = failed != 0 || g_invalid.load(std::memory_order_relaxed);
+  const char* fmt = "summary: push %llu done %llu declined %llu argdecl %llu failed %llu full %llu gate %llu adone %llu "
+                    "trysync_eagain %llu spujobs %llu r8nz %llu%s";
+  if (bad)
+    LOG_E("jq", fmt, (unsigned long long)g_push.load(std::memory_order_relaxed),
+          (unsigned long long)g_done.load(std::memory_order_relaxed),
+          (unsigned long long)g_declined.load(std::memory_order_relaxed),
+          (unsigned long long)g_argdecl.load(std::memory_order_relaxed), failed,
+          (unsigned long long)g_full.load(std::memory_order_relaxed),
+          (unsigned long long)g_gate.load(std::memory_order_relaxed),
+          (unsigned long long)g_alloc_done.load(std::memory_order_relaxed),
+          (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
+          (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed),
+          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), " (INVALID RUN)");
+  else
+    LOG_I("jq", fmt, (unsigned long long)g_push.load(std::memory_order_relaxed),
+          (unsigned long long)g_done.load(std::memory_order_relaxed),
+          (unsigned long long)g_declined.load(std::memory_order_relaxed),
+          (unsigned long long)g_argdecl.load(std::memory_order_relaxed), failed,
+          (unsigned long long)g_full.load(std::memory_order_relaxed),
+          (unsigned long long)g_gate.load(std::memory_order_relaxed),
+          (unsigned long long)g_alloc_done.load(std::memory_order_relaxed),
+          (unsigned long long)g_trysync_eagain.load(std::memory_order_relaxed),
+          (unsigned long long)g_spu_jobs.load(std::memory_order_relaxed),
+          (unsigned long long)g_r8nz.load(std::memory_order_relaxed), "");
 }
 
 }  // namespace rt::spu::jq

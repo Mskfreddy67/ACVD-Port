@@ -27,6 +27,7 @@
 #include "runtime/spu/fmod_native.h"
 #include "runtime/audio_prio.h"
 #include "runtime/spu/jq_native.h"
+#include "runtime/spu/k0_ring.h"
 #include "runtime/spu/spu.h"
 #include "spu/spu_gen.h"
 #include "spu/spu_isa.h"
@@ -249,6 +250,7 @@ bool self_branch(const Thread& t, u32 pc) {
 // game's own TrySync runs as before. The idea comes from OveredV (the Armored Core V port,
 // acv_hook_jq_trysync; the same library code there sits 0x180 lower in LS).
 constexpr u32 kPushJob2Pc = 0x13110;  // cellSpursJobQueuePort2PushJob2
+constexpr u32 kPushJob2Code[] = {0x327f9500u, 0x00200000u, 0x04000382u, 0x3fe0040au};
 constexpr u32 kTrySyncPc = 0x13360;  // il $4, 0; br <lock-and-call at 0x13138>
 constexpr u32 kTrySyncCode[] = {0x40800004u, 0x327fba80u};
 constexpr u32 kLockCallPc = 0x13138;
@@ -637,12 +639,13 @@ void interpret(Thread& t) {
       t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
       continue;
     }
-    if (t.pc == kPushJob2Pc && jq::push_hook(t)) continue;
+    if (t.pc == kPushJob2Pc && code_is(t, kPushJob2Pc, kPushJob2Code, 4) && jq::push_hook(t)) continue;
     if (t.pc == kTrySyncPc) {
       if (code_is(t, kTrySyncPc, kTrySyncCode, 2) && code_is(t, kLockCallPc, kLockCallCode, 12) && jq::trysync_hook(t))
         continue;
       trysync_wait(t);
     }
+    if (k0::hook_pc(t.pc) && k0::hook(t)) continue;
     if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
     if ((t.pc == fmod::kMix8Pc || t.pc == fmod::kLowpassPc) && fmod::call(t)) continue;  // FMOD code ran natively and returned
     if (__builtin_expect(jq_capture, 0) && !jq::worker_active() && (t.pc == edge::kSlotA || t.pc == edge::kSlotB))
@@ -695,7 +698,8 @@ void interpret(Thread& t) {
     // Keep chunk lookups cold at the hook PCs so SPU_CHAIN always returns to the dispatcher there
     // (otherwise chain_next calls the compiled chunk directly and skips the hook).
     if ((jq::worker_active() && jq::worker_hook_pc(t.pc)) ||
-        (jq::native_active() && (t.pc == kPushJob2Pc || t.pc == kTrySyncPc))) {
+        (jq::native_active() && (t.pc == kPushJob2Pc || t.pc == kTrySyncPc)) ||
+        (k0::active() && k0::hook_pc(t.pc))) {
       Thread::CacheEnt& e = t.dcache[(t.pc >> 2) & (kLsSize / 4 - 1)];
       e.gen = 0;
       e.fn = nullptr;

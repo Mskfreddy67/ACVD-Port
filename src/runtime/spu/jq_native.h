@@ -22,8 +22,11 @@ extern thread_local void* t_worker;
 extern thread_local u32 t_halt_pc;
 inline bool worker_active() { return t_worker != nullptr; }
 inline bool halt_reached(const Thread& t) { return t_halt_pc != 0 && t.pc == t_halt_pc; }
-// PCs whose chunk lookup cache must stay cold so SPU_CHAIN never bypasses the hooks.
-inline bool worker_hook_pc(u32 pc) { return pc == 0x9b28u || pc == 0xd2b4u || pc == 0x82b8u; }
+// PCs whose chunk lookup cache must stay cold so SPU_CHAIN never bypasses the hooks. 0x9b28 is
+// a BRSL target and 0xd2b4 its return point (chunk entries). 0x82b8 (the ring-wait delay loop)
+// is reached by direct branches inside one chunk and is deliberately NOT hooked; the original
+// decrementer delay loop runs unchanged.
+inline bool worker_hook_pc(u32 pc) { return pc == 0x9b28u || pc == 0xd2b4u; }
 bool native_active();
 
 // Hooks called from the SPU dispatcher (spu_interp.cpp). Return true if the instruction at t.pc
@@ -41,5 +44,8 @@ void diag_spu_entry(Thread& t);
 
 // --jq-selftest [eboot.elf] [job file offset]: descriptor validation / staging checks.
 int selftest(const std::string& eboot, u64 job_offset);
+
+// End-of-run summary (main.cpp stop path): push/done/declined/argdecl/failed/full + status.
+void summary();
 
 }  // namespace rt::spu::jq
