@@ -100,6 +100,8 @@ inline __m128i xf_enc4(__m256d v) {
 [[gnu::always_inline]] inline __m128 fm(__m128 a, __m128 b) { return xf(2, a, b, b, _mm_mul_ps(a, b)); }
 [[gnu::always_inline]] inline __m128 fma(__m128 a, __m128 b, __m128 c) { return xf(3, a, b, c, _mm_fmadd_ps(a, b, c)); }
 [[gnu::always_inline]] inline __m128 fnms(__m128 a, __m128 b, __m128 c) { return xf(5, a, b, c, _mm_fnmadd_ps(a, b, c)); }
+[[gnu::always_inline]] inline __m128 fm4(__m128 a, __m128 b) { return fm(a, b); }
+[[gnu::always_inline]] inline __m128 fma4(__m128 a, __m128 b, __m128 c) { return fma(a, b, c); }
 inline __m128 frest(__m128 a) { return _mm_div_ps(_mm_set1_ps(1.0f), a); }
 inline __m128i fcgt(__m128 a, __m128 b) { return _mm_cmpgt_epi32(ops::xf_key(a), ops::xf_key(b)); }
 inline u32 be32(const u8* p) {
@@ -108,6 +110,11 @@ inline u32 be32(const u8* p) {
   return __builtin_bswap32(v);
 }
 inline __m128 frsqest(__m128 a) { return _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), a))); }
+inline u16 be16(const u8* p) { return u16((u16(p[0]) << 8) | p[1]); }
+inline void put_be32(u8* p, u32 v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(p, &v, 4);
+}
 
 // Big-endian float4 in LS <-> host lanes (lane k = element k).
 inline __m128 load_be(const u8* p) {
@@ -560,6 +567,210 @@ bool skin(Thread& t) {
   return true;
 }
 
+// ---- edgeGeomDecompressVertexes(EdgeGeomSpuContext* ctx, void* src) ----
+// The 0xFE compressed vertex format: 16-bit fixed-point XYZ positions (scale/offset FMA),
+// packed N-bit bone indices and quantized skin weights. Other formats and out-of-range inputs
+// stay with the SPU code.
+constexpr u32 kDecompLen = 0xc88;  // through its return (bi $0 at +0x800c)
+constexpr u64 kDecompHash = 0x185e9aee80098faaull;
+
+inline bool tbl_range(u32 ptr, u32 bytes) {
+  return ((ptr & 15) == 0 && ptr < kLsSize && bytes <= kLsSize - ptr);
+}
+
+bool decomp(Thread& t) {
+  const u32 sp0 = t.gpr[1].u32x[3] & 0x3fff0;
+  const u32 eg = t.gpr[3].u32x[3], src = t.gpr[4].u32x[3];
+  if ((eg & 15) || eg > kLsSize - 0x1a0) return false;
+  if ((src & 15) || src > kLsSize - 0x30) return false;
+  u8* c = t.ls + eg;
+  if (c[2] != 0xFE) return false;
+  const u32 num_verts = be16(c + 8);
+  if (num_verts == 0 || num_verts > 16384) return false;
+  const u32 flavor = c[6] & 0xf;
+  const u32 n8 = (num_verts + 7) & ~7u;
+  const u32 pos_in_bytes = n8 * 6;
+  if (u32(src) + 0x30 > kLsSize || pos_in_bytes > kLsSize - (src + 0x30)) return false;
+  const u32 ut0 = be32(c + 0x10), ut1 = be32(c + 0x14), ut2 = be32(c + 0x18);
+  if (!tbl_range(ut0, n8 * 16)) return false;
+  const u8* sh = t.ls + src;
+  const u32 off_idx = be32(sh + 0x20), off_wt = be32(sh + 0x24);
+  const u32 bits_per_idx = sh[0x28], num_comp = sh[0x29];
+  const u32 idx_src = src + off_idx, wt_src = src + off_wt;
+  u32 idx_out_verts = 0, idx_in_bytes = 0, wt_out_verts = 0, wt_in_bytes = 0;
+  const bool do_skin_idx = (flavor >= 1 && flavor <= 6);
+  const bool do_skin_wt = (flavor >= 1 && flavor <= 3);
+  if (do_skin_idx) {
+    if (bits_per_idx == 0) {
+      idx_out_verts = (num_verts + 15) & ~15u;
+    } else {
+      if (bits_per_idx > 8 || num_comp == 0 || num_comp > 4) return false;
+      if (off_idx >= kLsSize - src || (idx_src & 15) != 0) return false;
+      const u32 bpv = bits_per_idx * num_comp;
+      const u32 total_bits = (bpv * num_verts + 3) & ~3u;
+      const u32 step = bpv * 4u;
+      idx_out_verts = ((total_bits + step - 1) / step) * 4u;
+      idx_in_bytes = ((idx_out_verts * bpv + 7) >> 3) + 2u;
+      if (idx_in_bytes > kLsSize - idx_src) return false;
+    }
+    if (!tbl_range(ut1, idx_out_verts * 16)) return false;
+  }
+  if (do_skin_wt) {
+    if (num_comp < 2 || num_comp > 4) return false;
+    if (off_wt >= kLsSize - src || (wt_src & 15) != 0) return false;
+    if (num_comp == 2) {
+      wt_out_verts = (num_verts + 15) & ~15u;
+      wt_in_bytes = wt_out_verts;
+    } else if (num_comp == 3) {
+      wt_out_verts = (num_verts + 7) & ~7u;
+      wt_in_bytes = wt_out_verts * 2u;
+    } else {
+      wt_out_verts = (num_verts + 15) & ~15u;
+      wt_in_bytes = wt_out_verts * 3u;
+    }
+    if (wt_in_bytes > kLsSize - wt_src) return false;
+    if (!tbl_range(ut2, wt_out_verts * 16)) return false;
+  }
+  // Reject overlap between input streams and output uniform tables.
+  const u32 ut0_len = n8 * 16, ut1_len = idx_out_verts * 16, ut2_len = wt_out_verts * 16;
+  if (ut0 < src + 0x30 + pos_in_bytes && src < ut0 + ut0_len) return false;
+  if (do_skin_idx && idx_in_bytes > 0) {
+    if (ut0 < idx_src + idx_in_bytes && idx_src < ut0 + ut0_len) return false;
+    if (ut1 < idx_src + idx_in_bytes && idx_src < ut1 + ut1_len) return false;
+  }
+  if (do_skin_wt) {
+    if (ut0 < wt_src + wt_in_bytes && wt_src < ut0 + ut0_len) return false;
+    if (ut1 < wt_src + wt_in_bytes && wt_src < ut1 + ut1_len) return false;
+    if (ut2 < wt_src + wt_in_bytes && wt_src < ut2 + ut2_len) return false;
+  }
+  const __m128 scale = load_be(sh), offset = load_be(sh + 0x10);
+  const __m128i einf = _mm_set1_epi32(0x7f800000);
+  auto exp255 = [&](__m128 v) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), einf), einf); };
+  const __m128i bad = _mm_or_si128(exp255(scale), exp255(offset));
+  const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+  const __m128 big = _mm_or_ps(_mm_cmpgt_ps(_mm_and_ps(scale, absmask), _mm_set1_ps(2.5e33f)),
+                               _mm_cmpgt_ps(_mm_and_ps(offset, absmask), _mm_set1_ps(1.7e38f)));
+  if (!_mm_testz_si128(bad, bad) || _mm_movemask_ps(big) != 0) return false;
+
+  // 1. Context fields.
+  put_be32(c + 0x54, src);
+  std::memset(c + 0x160, 0, 16);
+  c[0x160] = 1;
+  c[0x161] = 2;
+  c[0x162] = 3;
+  put_be32(c + 0x5c, ut0);
+  put_be32(c + 0x60, ut1);
+  put_be32(c + 0x64, ut2);
+
+  // 2. Decompress n8 fixed-point 16-bit XYZ positions.
+  const __m128i sh0 = _mm_setr_epi8(1, 0, -1, -1, 3, 2, -1, -1, 5, 4, -1, -1, -1, -1, -1, -1);
+  const __m128i sh1 = _mm_setr_epi8(7, 6, -1, -1, 9, 8, -1, -1, 11, 10, -1, -1, -1, -1, -1, -1);
+  const __m128i sh2 = _mm_setr_epi8(13, 12, -1, -1, 15, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i sh2b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 1, 0, -1, -1, -1, -1, -1, -1);
+  const __m128i sh3 = _mm_setr_epi8(3, 2, -1, -1, 5, 4, -1, -1, 7, 6, -1, -1, -1, -1, -1, -1);
+  const __m128i sh4 = _mm_setr_epi8(9, 8, -1, -1, 11, 10, -1, -1, 13, 12, -1, -1, -1, -1, -1, -1);
+  const __m128i sh5 = _mm_setr_epi8(15, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i sh5b = _mm_setr_epi8(-1, -1, -1, -1, 1, 0, -1, -1, 3, 2, -1, -1, -1, -1, -1, -1);
+  const __m128i sh6 = _mm_setr_epi8(5, 4, -1, -1, 7, 6, -1, -1, 9, 8, -1, -1, -1, -1, -1, -1);
+  const __m128i sh7 = _mm_setr_epi8(11, 10, -1, -1, 13, 12, -1, -1, 15, 14, -1, -1, -1, -1, -1, -1);
+  const u8* sp = t.ls + src + 0x30;
+  u8* dp = t.ls + ut0;
+  for (u32 i = 0; i < n8; i += 8, sp += 48, dp += 128) {
+    const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+    const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16));
+    const __m128i q2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32));
+    const __m128 v0 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q0, sh0)), scale, offset);
+    const __m128 v1 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q0, sh1)), scale, offset);
+    const __m128 v2 = fma4(_mm_cvtepi32_ps(_mm_or_si128(_mm_shuffle_epi8(q0, sh2), _mm_shuffle_epi8(q1, sh2b))), scale, offset);
+    const __m128 v3 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q1, sh3)), scale, offset);
+    const __m128 v4 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q1, sh4)), scale, offset);
+    const __m128 v5 = fma4(_mm_cvtepi32_ps(_mm_or_si128(_mm_shuffle_epi8(q1, sh5), _mm_shuffle_epi8(q2, sh5b))), scale, offset);
+    const __m128 v6 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q2, sh6)), scale, offset);
+    const __m128 v7 = fma4(_mm_cvtepi32_ps(_mm_shuffle_epi8(q2, sh7)), scale, offset);
+    store_be(dp + 0, v0);
+    store_be(dp + 16, v1);
+    store_be(dp + 32, v2);
+    store_be(dp + 48, v3);
+    store_be(dp + 64, v4);
+    store_be(dp + 80, v5);
+    store_be(dp + 96, v6);
+    store_be(dp + 112, v7);
+  }
+
+  // 3. Packed bone indices.
+  if (do_skin_idx) {
+    u8* idst = t.ls + ut1;
+    if (bits_per_idx == 0) {
+      std::memset(idst, 0, idx_out_verts * 16u);
+    } else {
+      const u8* isrc = t.ls + idx_src;
+      const u32 mask = (1u << bits_per_idx) - 1u;
+      u32 bit_pos = 0;
+      for (u32 v = 0; v < idx_out_verts; ++v) {
+        u8* q = idst + v * 16u;
+        std::memset(q, 0, 16);
+        for (u32 k = 0; k < num_comp; ++k) {
+          const u32 bo = bit_pos >> 3, bi = bit_pos & 7;
+          const u32 raw16 = (u32(isrc[bo]) << 8) | isrc[bo + 1];
+          q[k * 4u + 3u] = u8((raw16 >> (16u - bi - bits_per_idx)) & mask);
+          bit_pos += bits_per_idx;
+        }
+      }
+    }
+  }
+
+  // 4. Quantized skin weights.
+  if (do_skin_wt) {
+    const u8* wsrc = t.ls + wt_src;
+    u8* wdst = t.ls + ut2;
+    const u32 inv_bits = 0x3B808080u;
+    float inv255;
+    std::memcpy(&inv255, &inv_bits, 4);
+    const __m128 v_inv = _mm_set1_ps(inv255);
+    if (num_comp == 2) {
+      for (u32 v = 0; v < wt_out_verts; ++v) {
+        const u32 w0 = wsrc[v];
+        const u32 w1 = u16(255u - w0);
+        const __m128 wf = fm4(_mm_cvtepi32_ps(_mm_setr_epi32(int(w0), int(w1), 0, 0)), v_inv);
+        store_be(wdst + v * 16u, wf);
+      }
+    } else if (num_comp == 3) {
+      for (u32 v = 0; v < wt_out_verts; v += 2) {
+        const u32 s0 = wsrc[v * 2u] + wsrc[v * 2u + 1u];
+        const u32 s1 = wsrc[v * 2u + 2u] + wsrc[v * 2u + 3u];
+        // The SPU subtracts packed 16-bit lanes in 32-bit words: the odd vertex's borrow
+        // into the even vertex when its own sum is > 255.
+        const u32 w2_a = u16(255u - s0 - (s1 > 255u ? 1u : 0u));
+        const u32 w2_b = (255u - s1) & 0xFFu;
+        for (u32 k = 0; k < 2; ++k) {
+          const u32 x = v + k;
+          const u32 w0 = wsrc[x * 2u], w1 = wsrc[x * 2u + 1u];
+          const u32 w2 = k ? w2_b : w2_a;
+          const __m128 wf = fm4(_mm_cvtepi32_ps(_mm_setr_epi32(int(w0), int(w1), int(w2), 0)), v_inv);
+          store_be(wdst + x * 16u, wf);
+        }
+      }
+    } else {
+      for (u32 v = 0; v < wt_out_verts; ++v) {
+        const u32 w0 = wsrc[v * 3u], w1 = wsrc[v * 3u + 1u], w2 = wsrc[v * 3u + 2u];
+        // The SPU's 3-byte packing adds the three bytes in a 32-bit lane; the carry out of
+        // (w1 + w2) lands in the complemented byte it selects for w3.
+        const u32 carry = (w1 + w2 > 255u) ? 1u : 0u;
+        const u32 w3 = (255u - w0 - w1 - w2 - carry) & 0xFFu;
+        const __m128 wf = fm4(_mm_cvtepi32_ps(_mm_setr_epi32(int(w0), int(w1), int(w2), int(w3))), v_inv);
+        store_be(wdst + v * 16u, wf);
+      }
+    }
+  }
+  put_be32(c + 0x58, src);  // freePtr = src
+  ops::store_ls(t, sp0 + 0x10, t.gpr[0]);  // the link register, in the caller's frame
+  note_ls_write(t, ut0, ut0_len);
+  if (do_skin_idx) note_ls_write(t, ut1, ut1_len);
+  if (do_skin_wt) note_ls_write(t, ut2, ut2_len);
+  note_ls_write(t, eg, 0x1a0);
+  return true;
+}
+
 // ---- dispatch ----
 struct Fn {
   u32 off, len;
@@ -568,6 +779,7 @@ struct Fn {
 };
 constexpr Fn kFns[] = {{kNormalizeOff, kNormalizeLen, kNormalizeHash, normalize},
                        {kTransformOff, kTransformLen, kTransformHash, transform},
+                       {kDecompOff, kDecompLen, kDecompHash, decomp},
                        {kSkinOff, kSkinLen, kSkinHash, skin}};
 
 // Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen.
@@ -795,12 +1007,15 @@ int test_transform(Rig& g, u32 slot, std::mt19937& rng) {
 // Prints the first difference.
 bool ls_equal(Thread& a, Thread& b, u32 skip_a, u32 skip_n, u32 skip_b, u32 skip_m, const char* what) {
   for (u32 x = 0; x < kLsSize; x += 16) {
-    if ((x >= skip_a && x - skip_a < skip_n) || (x >= skip_b && x - skip_b < skip_m)) continue;
-    if (std::memcmp(a.ls + x, b.ls + x, 16) == 0) continue;
-    for (u32 k = 0; k < 16; k += 4)
-      if (std::memcmp(a.ls + x + k, b.ls + x + k, 4))
-        std::printf("%s: LS %05x: SPU %08x, native %08x\n", what, x + k, be32(a.ls + x + k), be32(b.ls + x + k));
-    return false;
+    for (u32 k = 0; k < 16; ++k) {
+      const u32 p = x + k;
+      if ((p >= skip_a && p - skip_a < skip_n) || (p >= skip_b && p - skip_b < skip_m)) continue;
+      if (a.ls[p] != b.ls[p]) {
+        const u32 w = p & ~3u;
+        std::printf("%s: LS %05x: SPU %08x, native %08x\n", what, w, be32(a.ls + w), be32(b.ls + w));
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -958,6 +1173,128 @@ int test_skin(Rig& g, u32 slot, std::mt19937& rng) {
   return bad ? 1 : 0;
 }
 
+int decomp_case(Rig& g, u32 slot, const char* what) {
+  Thread& ref = *g.ref;
+  Thread& nat = *g.nat;
+  const u32 sp = ref.gpr[1].u32x[3] & 0x3fff0;
+  ref.pc = nat.pc = slot + kDecompOff;
+  if (!run_to(ref, kSentinel, 1u << 22)) {
+    std::printf("%s: the SPU code did not return\n", what);
+    return 1;
+  }
+  if (!call(nat)) {
+    std::memcpy(nat.ls, ref.ls, kLsSize);
+    return -1;
+  }
+  if (nat.pc != kSentinel) {
+    std::printf("%s: the native version returned to %05x\n", what, nat.pc);
+    return 1;
+  }
+  const bool eq = ls_equal(ref, nat, sp - 0x2000, 0x2000, 0, 0, what);
+  std::memcpy(nat.ls, ref.ls, kLsSize);
+  return eq ? 0 : 1;
+}
+
+int test_decomp(Rig& g, u32 slot, std::mt19937& rng) {
+  constexpr u32 kEg = 0x13000, kSrc = 0x13400, kUt0 = 0x16000, kUt1 = 0x18000, kUt2 = 0x1a000, kExtra = 0x1c000;
+  constexpr u32 kRegion = 0x13000, kRegionLen = 0xa000;
+  u64 verts = 0, cases = 0, bad = 0, declined = 0;
+  std::uniform_real_distribution<float> u(-100.0f, 100.0f);
+  for (int it = 0; it < 240 && bad <= 5; ++it) {
+    const u32 count = it % 23 == 0 ? 1 + u32(it / 23 % 16) : 1 + rng() % 64;
+    const u32 flavor = 1 + rng() % 6;
+    const bool do_skin_idx = (flavor >= 1 && flavor <= 6);
+    const bool do_skin_wt = (flavor >= 1 && flavor <= 3);
+    const u32 bits = rng() % 5 == 0 ? 0 : 1 + rng() % 8;
+    const u32 num_comp = do_skin_wt ? 2 + rng() % 3 : 1 + rng() % 4;
+    const u32 n8 = (count + 7) & ~7u;
+    const u32 pos_bytes = n8 * 6;
+    const u32 off_idx = (0x30 + pos_bytes + 15) & ~15u;
+    u32 idx_out_verts = 0, idx_in_bytes = 0, wt_out_verts = 0, wt_in_bytes = 0;
+    if (do_skin_idx) {
+      if (bits == 0) {
+        idx_out_verts = (count + 15) & ~15u;
+      } else {
+        const u32 bpv = bits * num_comp;
+        const u32 total_bits = (bpv * count + 3) & ~3u;
+        const u32 step = bpv * 4u;
+        idx_out_verts = ((total_bits + step - 1) / step) * 4u;
+        idx_in_bytes = ((idx_out_verts * bpv + 7) >> 3) + 2u;
+      }
+    }
+    const u32 off_wt = (off_idx + idx_in_bytes + 15) & ~15u;
+    if (do_skin_wt) {
+      if (num_comp == 2) {
+        wt_out_verts = (count + 15) & ~15u;
+        wt_in_bytes = wt_out_verts;
+      } else if (num_comp == 3) {
+        wt_out_verts = (count + 7) & ~7u;
+        wt_in_bytes = wt_out_verts * 2u;
+      } else {
+        wt_out_verts = (count + 15) & ~15u;
+        wt_in_bytes = wt_out_verts * 3u;
+      }
+    }
+    (void)wt_in_bytes;
+    Thread& t = *g.ref;
+    for (u32 o = 0; o < kRegionLen; o += 4) put_be(t.ls + kRegion + o, rng());
+    u8* c = t.ls + kEg;
+    std::memset(c, 0, 0x1a0);
+    c[0] = 0x83;
+    c[2] = 0xFE;
+    c[6] = u8(flavor);
+    c[7] = 0;
+    c[8] = u8(count >> 8);
+    c[9] = u8(count);
+    put_be32(c + 0x10, kUt0);
+    put_be32(c + 0x14, kUt1);
+    put_be32(c + 0x18, kUt2);
+    put_be32(c + 0x1c, kExtra);
+    put_be32(c + 0x50, 0x12340);
+    put_be32(c + 0x54, 0x22220);
+    put_be32(c + 0x58, 0x12340);
+    put_be32(c + 0x5c, 0x33330);
+    put_be32(c + 0x60, 0x33340);
+    put_be32(c + 0x64, 0x33350);
+    std::memset(c + 0x160, 0xAA, 16);
+    u8* sh = t.ls + kSrc;
+    put_be32(sh + 0x20, off_idx);
+    put_be32(sh + 0x24, off_wt);
+    sh[0x28] = u8(bits);
+    sh[0x29] = u8(num_comp);
+    std::memset(sh + 0x2a, 0, 6);
+    for (int k = 0; k < 4; ++k) {
+      float sf = u(rng) * 1e2f;
+      if (rng() % 12 == 0) sf = 0.0f;
+      put_be32(sh + k * 4, fbits(sf));
+    }
+    for (int k = 0; k < 4; ++k) {
+      float of = u(rng) * 1e4f;
+      if (rng() % 12 == 0) of = 0.0f;
+      put_be32(sh + 0x10 + k * 4, fbits(of));
+    }
+    std::memcpy(g.nat->ls + kRegion, t.ls + kRegion, kRegionLen);
+    for (Thread* th : {g.ref.get(), g.nat.get()}) {
+      for (auto& r : th->gpr) r = ppu::v128{};
+      th->gpr[0] = ops::scalar(kSentinel);
+      th->gpr[1] = ops::scalar(0x3fe00);
+      th->gpr[3] = ops::scalar(kEg);
+      th->gpr[4] = ops::scalar(kSrc);
+    }
+    char what[96];
+    std::snprintf(what, sizeof what, "decomp, count %u, flavor %u, bits %u, comp %u, idx %u, wt %u",
+                  count, flavor, bits, num_comp, idx_out_verts, wt_out_verts);
+    const int rc = decomp_case(g, slot, what);
+    if (rc > 0) ++bad;
+    if (rc < 0) ++declined;
+    verts += count;
+    ++cases;
+  }
+  std::printf("decomp, slot %05x: %llu calls, %llu vertexes, %llu left to the SPU code, %llu differ\n", slot,
+              (unsigned long long)cases, (unsigned long long)verts, (unsigned long long)declined, (unsigned long long)bad);
+  return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int selftest(const std::string& eboot, u64 job_offset) {
@@ -1010,6 +1347,7 @@ int selftest(const std::string& eboot, u64 job_offset) {
     }
     rc |= test_normalize(g, slot, rng);
     rc |= test_transform(g, slot, rng);
+    rc |= test_decomp(g, slot, rng);
     rc |= test_skin(g, slot, rng);
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
