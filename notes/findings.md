@@ -1371,3 +1371,20 @@ watch on given addresses).
   256/128/64 chain at 0xc2ff0000, 512x256 at 0xc389de00), none a depth buffer. Effects seen
   through objects are therefore not a stale-depth transfer. Next suspect: pixel-count reports
   (~90 per combat frame), which games use to hide glows behind objects.
+
+## 2026-12-15: SPU sampler in combat: the workers are the bottleneck now, not kernel 0
+- Sampler (local/diag/k0_sampler_diag.patch, removed): a host thread looks at the four graphics
+  SPURS kernels ~1200 times a second (t.pc by 16 bytes, t.wait_ch); no timing in the SPU threads.
+  User's run 20261215-145021, story mission, combat 93-190 s (11-26 fps), 19 five-second windows.
+- Kernel 0: 63% of samples at 0x13360, the TrySync wait (step 2's read-only wait): it waits for
+  the workers. Ring loop and handlers (0x5430, 0x37b0, 0x54xx, 0xa9xx, 0x8280) ~15%, channels 1.6%.
+  On 2026-12-12 the TrySync wait was 17%: the ring and Edge natives moved the bottleneck.
+  ("busiest threads" shows kernel 0 at 98% because that wait spins.)
+- Workers (kernels 1-3, the same in all three): waiting for work (ch0) ~17%. By Edge job function,
+  slot A (LS 0x7c00) + slot B (0x34300):
+  cull triangle loop +0x540C (0xd000 + 0x39700) ~20%; SkinVertexes +0x8060 (native) ~13%;
+  +0x69F0/+0x6A08 (0xe600 + 0x3ad00) ~6%; DecompressVertexes +0x7580 (0xf180 + 0x3b880) ~4.6%;
+  TransformVertexesForCull +0x45E0 (native) ~4.4%; +0x6768 (0xe360 + 0x3aa60) ~3.9%; JobQueue
+  module and kernel (0x4830, 0x3770, 0x5d10, 0x340) ~3%; NormalizeUniformTable (native) below
+  0.5%; the rest (~28%) in chunks under 0.5% each.
+- Next FPS step: a native cull triangle loop (the largest piece of worker time not yet native).
