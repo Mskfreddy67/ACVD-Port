@@ -219,6 +219,9 @@ struct Group {
 void run_thread(Thread& t);
 // Interpreter entry (spu_interp.cpp).
 void interpret(Thread& t);
+// One step of the interpreter loop (a native function, a compiled chunk or an interpreted block),
+// for a thread run by the host outside a thread group (jq_native.cpp). False: the program stopped.
+bool step(Thread& t);
 
 // Resets per-start state and deploys the image (§9.5). Called with the thread stopped.
 void prepare_start(Thread& t);

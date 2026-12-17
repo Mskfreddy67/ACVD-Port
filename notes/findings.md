@@ -1508,3 +1508,21 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   Context: +0 ioBuffer (0x12900 here), +0x14 0x20007a10, +0x18 numIoBuffer << 16, +0x1c oBuffer,
   +0x20 sBuffer = ioBuffer + io, +0x2c eaJobDescriptor = the queue's copy (0x36f1a180 + n*0x100;
   OveredV passes 0: check that the job does not use it).
+
+## 2026-12-17: step 7, first version of the native job runner (not yet tried in a mission)
+- src/runtime/spu/jq_native.cpp: PushJob2 (kernel 0, LS 0x13110) is answered by the port for the
+  Edge job; 4 host threads stage and run it; TrySync answers EAGAIN while jobs are outstanding;
+  "full" at 40 in flight; a job starts within 2 x threads of the oldest unfinished one; the output
+  ring transaction (VD: LS 0x9b28, same as ACV) is made in push order. Slot A only.
+  ACVD_JQ_NATIVE=0 off, =N threads; local/run_jq_off.bat.
+- Not done: OveredV's ring-wait hook (stale write position; "RSX parked on this job's hole" counts
+  the ring as empty). If the ring fills, the picture may freeze: the log then has "[jq] STALL".
+- Built; headless 60 s with no errors (no 3D there, so no job reached the runner); edge selftest
+  all equal.
+- First mission run with the runner (20261217-154459, m3400 then m3330, the user playing): up to
+  46k jobs/s, failed 0, declined 0, no stall, no errors, "full" ~35/s (of 40k jobs/s). m3330
+  combat (33 windows) mean 20.9 fps against 15.9 (run 151831) and 16.3 (152331) in the same
+  mission without it; the two earlier runs carried probes and were shorter, so not yet an A/B.
+  CPU used by the game 70% (before ~50%). Kernel 0 still 99%. Audio: 333 missed blocks, all in
+  the last 100 s with the FMOD SPU thread at 92-96%; earlier runs without the runner had both
+  fewer (16) and far more (25941).

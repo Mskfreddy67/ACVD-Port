@@ -26,6 +26,7 @@
 #include "runtime/spu/ring_native.h"
 #include "runtime/spu/fmod_native.h"
 #include "runtime/audio_prio.h"
+#include "runtime/spu/jq_native.h"
 #include "runtime/spu/spu.h"
 #include "spu/spu_gen.h"
 #include "spu/spu_isa.h"
@@ -421,7 +422,11 @@ void interpret(Thread& t) {
       t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
       continue;
     }
-    if (t.pc == kTrySyncPc) trysync_wait(t);
+    if (t.pc == jq::kPushPc && jq::push(t)) continue;  // an Edge job went to the host threads
+    if (t.pc == kTrySyncPc) {
+      if (jq::trysync_busy(t)) continue;
+      trysync_wait(t);
+    }
     if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
     if ((t.pc == fmod::kMix8Pc || t.pc == fmod::kLowpassPc) && fmod::call(t)) continue;  // FMOD code ran natively and returned
     if ((t.pc == ring::kLoopPc || t.pc == ring::kReturnPc) && ring::call(t)) continue;  // a render ring command fetched natively
@@ -436,6 +441,12 @@ void interpret(Thread& t) {
       if (!interpret_block(t, 4096)) return;
     }
   }
+}
+
+bool step(Thread& t) {
+  if (edge::candidate(t.pc) && edge::call(t)) return true;
+  const spu_gen::Chunk* c = lookup(t, t.pc);
+  return c ? c->fn(t) : interpret_block(t, 4096);
 }
 
 bool run_to(Thread& t, u32 stop_pc, u64 max_blocks) {

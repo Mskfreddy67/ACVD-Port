@@ -1,0 +1,263 @@
+#include "runtime/spu/jq_native.h"
+
+#include <windows.h>
+#include <immintrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+
+#include "runtime/log.h"
+#include "runtime/ppu_runtime.h"
+
+namespace rt::spu::jq {
+namespace {
+
+// The job binary in guest memory and where its pieces go in LS (slot A of the policy module).
+constexpr u32 kBinEa = 0x01b7fc00, kBinSize = 0xaca0, kBinLs = 0x7c00;
+constexpr u32 kCtxLs = 0x68d0, kIoLs = 0x12900, kDescLs = 0x3f000, kLimitLs = 0x3ef00;
+constexpr u32 kReturnLs = 0x3ff00;  // the job's link register: the run ends when it gets there
+constexpr u32 kAllocPc = 0x9b28;    // the job's output ring transaction (entry)
+constexpr u32 kEagain = 0x80410a01;
+constexpr u32 kPushCode[] = {0x327f9500u, 0x00200000u, 0x04000382u, 0x3fe0040au};
+constexpr u32 kRing = 4096;  // descriptors queued at once (a power of two)
+constexpr int kDepth = 40;   // jobs in flight before a push is answered "full"; the game flushes
+                             // to the RSX only then (the real queue reaches ~43 in flight)
+
+u32 be32(const u8* p) { return __builtin_bswap32(*reinterpret_cast<const u32*>(p)); }
+u32 be16(const u8* p) { return u32(p[0]) << 8 | p[1]; }
+void put32(u8* p, u32 v) { *reinterpret_cast<u32*>(p) = __builtin_bswap32(v); }
+
+struct Runner {
+  int threads = 0, window = 0;
+  SRWLOCK mu = SRWLOCK_INIT;
+  CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+  u8 ring[kRing][256];
+  u8 fin[kRing] = {};
+  u32 head = 0, tail = 0, base = 0;  // under mu: next to push, next to start, oldest unfinished
+  int sleepers = 0;                  // under mu
+  std::atomic<int> outstanding{0};
+  // The ring transactions are made one at a time and in push order.
+  SRWLOCK alloc_mu = SRWLOCK_INIT;
+  u8 alloc_done[kRing] = {};  // under alloc_mu
+  std::atomic<u32> alloc_next{0};
+  std::atomic<bool> alloc_busy{false};
+  // Statistics.
+  std::atomic<u64> done{0}, failed{0};
+  u64 full = 0, declined = 0;  // kernel 0 only
+};
+Runner* g = nullptr;
+
+bool desc_ok(const u8* d, u32* top) {
+  if (be32(d) != 0 || (be32(d + 4) & ~1u) != kBinEa || be16(d + 8) << 4 != kBinSize) return false;
+  const u32 list = be16(d + 10);
+  if (list > 0x40 || (list & 7)) return false;
+  if (be32(d + 12) != 0 || be32(d + 24) != 0 || be32(d + 36) != 0) return false;  // eaHighInput, out, cache
+  const u32 io = be32(d + 20), stack = be16(d + 28) << 4, scratch = be16(d + 30) << 4;
+  if ((io & 127) || io > 0x20000 || scratch > 0x30000) return false;
+  const u32 t = kIoLs + io + scratch + (stack ? stack : 0x2000);
+  if (t > kLimitLs) return false;
+  u32 used = 0;
+  for (u32 i = 0; i < list; i += 8) {
+    const u32 sz = be32(d + 0x30 + i) & 0x7fff, ea = be32(d + 0x34 + i);
+    if (!sz) continue;
+    if (ea < 0x10000 || ea > 0xe0000000 || (sz >= 16 && (ea & 15))) return false;
+    used = (((used + 15) & ~15u) + (ea & 15) + sz + 15) & ~15u;
+  }
+  if (used > io) return false;
+  *top = t;
+  return true;
+}
+
+// The calling job's turn at the output ring: waits for the jobs pushed before it.
+void alloc_enter(u32 seq) {
+  u32 spins = 0;
+  while (s32(seq - g->alloc_next.load(std::memory_order_acquire)) > 0) {
+    if (++spins < 4000) _mm_pause();
+    else SwitchToThread();
+  }
+  while (g->alloc_busy.exchange(true, std::memory_order_acquire)) SwitchToThread();
+}
+
+// Job `seq` has made its transaction, or ended without one: move the turn past it.
+void alloc_pass(u32 seq) {
+  AcquireSRWLockExclusive(&g->alloc_mu);
+  u32 next = g->alloc_next.load(std::memory_order_relaxed);
+  if (s32(seq - next) >= 0) {
+    g->alloc_done[seq % kRing] = 1;
+    while (g->alloc_done[next % kRing]) g->alloc_done[next++ % kRing] = 0;
+    g->alloc_next.store(next, std::memory_order_release);
+  }
+  ReleaseSRWLockExclusive(&g->alloc_mu);
+}
+
+void run_job(Thread& t, const u8* d, u32 seq) {
+  u32 top = 0;
+  if (!desc_ok(d, &top)) return;
+  const u32 list = be16(d + 10), io = be32(d + 20), s_ls = kIoLs + io;
+  std::memcpy(t.ls + kDescLs, d, 256);
+  // The input DMA list, as the MFC does it: each element at the running LSA with the low four
+  // bits of its EA.
+  u32 lsa = kIoLs;
+  for (u32 i = 0; i < list; i += 8) {
+    const u32 sz = be32(d + 0x30 + i) & 0x7fff, ea = be32(d + 0x34 + i);
+    if (!sz) continue;
+    std::memcpy(t.ls + (lsa | (ea & 15)), ppu::mem() + ea, sz);
+    lsa += (sz + 15) & ~15u;
+  }
+  u8* c = t.ls + kCtxLs;
+  std::memset(c, 0, 0x30);
+  put32(c + 0x00, kIoLs);
+  put32(c + 0x14, 0x20007a10);
+  put32(c + 0x18, (list / 8) << 16);  // numIoBuffer
+  put32(c + 0x1c, s_ls);              // oBuffer
+  put32(c + 0x20, s_ls);              // sBuffer
+  const u32 sp = top - 0x60;
+  std::memset(t.ls + sp, 0, 0x60);
+  std::memset(t.gpr, 0, sizeof t.gpr);
+  t.gpr[0].u32x[3] = kReturnLs;
+  t.gpr[1].u32x[3] = sp;
+  t.gpr[1].u32x[2] = sp - (s_ls + (be16(d + 30) << 4));
+  t.gpr[3].u32x[3] = kCtxLs;
+  t.gpr[4].u32x[3] = kDescLs;
+  t.pc = kBinLs;
+
+  u32 alloc_return = 0;  // while in the ring transaction: where it returns to
+  while (t.pc != kReturnLs) {
+    if (t.pc == kAllocPc && !alloc_return) {
+      alloc_enter(seq);
+      alloc_return = t.gpr[0].u32x[3] & 0x3fffc;
+    } else if (alloc_return && t.pc == alloc_return) {
+      alloc_return = 0;
+      g->alloc_busy.store(false, std::memory_order_release);
+      alloc_pass(seq);
+    }
+    if (!step(t)) {
+      if (g->failed.fetch_add(1) < 8) LOG_E("jq", "native job %u stopped at pc %05x", seq, t.pc);
+      break;
+    }
+  }
+  if (alloc_return) g->alloc_busy.store(false, std::memory_order_release);
+  alloc_pass(seq);  // a job that made no transaction gives up its turn here
+}
+
+DWORD WINAPI worker(LPVOID arg) {
+  _mm_setcsr(_mm_getcsr() | 0xE040);  // SPU float mode (spu_interp.cpp)
+  auto t = std::make_unique<Thread>();
+  t->name = ac4::strprintf("acvd_jq%u", u32(reinterpret_cast<uintptr_t>(arg)));
+  std::memset(t->ls, 0, sizeof t->ls);
+  std::memcpy(t->ls + kBinLs, ppu::mem() + kBinEa, kBinSize);
+  t->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
+  u8 d[256];
+  AcquireSRWLockExclusive(&g->mu);
+  for (;;) {
+    // A job starts only within `window` of the oldest unfinished one: the RSX draws in push
+    // order, so jobs that run far ahead of a preempted one could fill the ring with output it
+    // cannot reach yet.
+    while (g->head == g->tail || g->tail - g->base >= u32(g->window)) {
+      ++g->sleepers;
+      SleepConditionVariableSRW(&g->cv, &g->mu, INFINITE, 0);
+      --g->sleepers;
+    }
+    const u32 seq = g->tail++;
+    std::memcpy(d, g->ring[seq % kRing], 256);
+    ReleaseSRWLockExclusive(&g->mu);
+    run_job(*t, d, seq);
+    g->done.fetch_add(1, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&g->mu);
+    g->fin[seq % kRing] = 1;
+    const u32 base0 = g->base;
+    while (g->base != g->tail && g->fin[g->base % kRing]) g->fin[g->base++ % kRing] = 0;
+    if (g->base != base0 && g->sleepers) WakeAllConditionVariable(&g->cv);
+    g->outstanding.fetch_sub(1, std::memory_order_release);
+  }
+}
+
+// Logs the job rate every 5 s, and jobs that stop finishing.
+DWORD WINAPI watch(LPVOID) {
+  u64 last = 0, logged = 0;
+  for (int tick = 1, quiet = 0;; ++tick) {
+    Sleep(500);
+    const u64 done = g->done.load();
+    const int out = g->outstanding.load();
+    quiet = (done == last && out) ? quiet + 1 : 0;
+    last = done;
+    if (quiet == 6)
+      LOG_E("jq", "STALL: %d jobs outstanding, none finished for 3 s (next ring turn %u, oldest %u, started %u, pushed %u)", out,
+            g->alloc_next.load(), g->base, g->tail, g->head);
+    if (tick % 10 == 0 && done != logged) {
+      LOG_I("jq", "native jobs: %.0f/s, failed %llu, declined %llu, full answers %llu", double(done - logged) / 5.0,
+            (unsigned long long)g->failed.load(), (unsigned long long)g->declined, (unsigned long long)g->full);
+      logged = done;
+    }
+  }
+}
+
+bool start() {
+  const char* e = std::getenv("ACVD_JQ_NATIVE");
+  const int n = e ? std::min(std::atoi(e), 8) : 4;
+  if (n <= 0) return false;
+  g = new Runner;
+  g->threads = n;
+  g->window = 2 * n;
+  for (int i = 0; i < n; ++i)
+    CloseHandle(CreateThread(nullptr, 16u << 20, worker, reinterpret_cast<LPVOID>(uintptr_t(i)),
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+  CloseHandle(CreateThread(nullptr, 0, watch, nullptr, 0, nullptr));
+  LOG_I("jq", "native Edge job runner: %d threads (ACVD_JQ_NATIVE=0 turns it off)", n);
+  return true;
+}
+
+void ret(Thread& t, u32 value) {
+  for (int i = 0; i < 4; ++i) t.gpr[3].u32x[i] = value;
+  t.pc = t.gpr[0].u32x[3] & 0x3fffc;
+}
+
+}  // namespace
+
+bool push(Thread& t) {
+  for (u32 i = 0; i < 4; ++i)
+    if (be32(t.ls + kPushPc + 4 * i) != kPushCode[i]) return false;
+  static const bool on = start();  // kernel 0 is the only pusher
+  if (!on) return false;
+  const u32 ls = t.gpr[4].u32x[3], size = t.gpr[5].u32x[3];
+  u32 top = 0;
+  if (size != 256 || ls > kLsSize - 256 || (ls & 15) || !desc_ok(t.ls + ls, &top)) {
+    if (g->declined++ < 8) LOG_W("jq", "declined a push: size %u, LS %05x", size, ls);
+    return false;
+  }
+  if (g->outstanding.load(std::memory_order_acquire) >= kDepth) {
+    for (int k = 0; k < 4000 && g->outstanding.load(std::memory_order_acquire) >= kDepth; ++k) _mm_pause();
+    if (g->outstanding.load(std::memory_order_acquire) >= kDepth) {
+      ++g->full;
+      ret(t, kEagain);
+      return true;
+    }
+  }
+  AcquireSRWLockExclusive(&g->mu);
+  std::memcpy(g->ring[g->head % kRing], t.ls + ls, 256);
+  ++g->head;
+  g->outstanding.fetch_add(1, std::memory_order_release);
+  if (g->sleepers) WakeConditionVariable(&g->cv);
+  ReleaseSRWLockExclusive(&g->mu);
+  ret(t, 0);
+  return true;
+}
+
+bool trysync_busy(Thread& t) {
+  if (!g || !g->outstanding.load(std::memory_order_acquire)) return false;
+  u32 spin = 16;
+  for (int i = 0; i < 80; ++i) {
+    for (u32 k = 0; k < spin; ++k) _mm_pause();
+    if (!g->outstanding.load(std::memory_order_acquire)) return false;
+    if (t.stop_request.load(std::memory_order_relaxed)) break;
+    if (spin < 256) spin <<= 1;
+    else if ((i & 7) == 7) SwitchToThread();
+  }
+  ret(t, kEagain);
+  return true;
+}
+
+}  // namespace rt::spu::jq
