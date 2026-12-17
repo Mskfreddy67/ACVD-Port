@@ -1496,3 +1496,8 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   already ~50% busy.
 - Next: src/runtime/spu/jq_probe_diag.h (temporary) logs the pushed descriptors in a mission, to
   check VD's layout and whether only the Edge job is pushed.
+- Probe of the pushes in a mission (run 20261217-151831): ~110k pushes per 5 s (~22k/s), all the
+  EdgeGeometry job (0x01b7fc00, 0xaca0 bytes) on one queue (0x36f1a080), 256-byte descriptors,
+  DMA list 0x40, io <= 0x3a00, scratch <= 0x12a00, no stack size, no out or cache buffers: the
+  shape OveredV's runner accepts. Next probe: the job's entry state (registers, context, input
+  staging).
