@@ -1526,3 +1526,9 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   CPU used by the game 70% (before ~50%). Kernel 0 still 99%. Audio: 333 missed blocks, all in
   the last 100 s with the FMOD SPU thread at 92-96%; earlier runs without the runner had both
   fewer (16) and far more (25941).
+- Second run with the runner (20261217-161858, 21 min, five sorties m3600 / m3210 / m3500 /
+  m3730 / m3100): no errors, no failed jobs, no "[jq] STALL", up to 33k jobs/s. Combat mostly
+  22-30 fps; m3730 the heaviest (~18). Audio: 22213 missed blocks, most in sortie m3500
+  (495-700 s, 500-600 of ~980 per 5 s) with FMOD's SPU thread at 95-97% while the machine was at
+  ~60% and the runner carried ~10k jobs/s: FMOD's own mixer is the limit there, as before the
+  runner (run 20261215-201123: 25941).
