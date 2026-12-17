@@ -1532,3 +1532,35 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   (495-700 s, 500-600 of ~980 per 5 s) with FMOD's SPU thread at 95-97% while the machine was at
   ~60% and the runner carried ~10k jobs/s: FMOD's own mixer is the limit there, as before the
   runner (run 20261215-201123: 25941).
+
+## 2026-12-17: FMOD's SPU thread on the fast cores (ACVD_FMOD_PCORE, not yet tried in combat)
+- spu_interp.cpp place_fmod: the thread may use any P-core logical processor but kernel 0's core
+  (no core reserved); every 5 s the log has "FMOD SPU thread: N% of its work on E-cores".
+- Headless menu runs of 45 s: with it 0%; with ACVD_FMOD_PCORE=0 0-8%. So at light load Windows
+  already keeps it mostly on P-cores; whether combat pushes it to E-cores, and whether this helps
+  there, the user's run will show. local/run_fmod_pcore_off.bat.
+- First play run with it (20261217-164600, ~20 min): FMOD's thread 0% on E-cores, port 0 missed
+  1719 (the previous run 22213, other missions, so not comparable). Freeze near the end of a
+  sortie (m3700): at ~937 s, just after a cross press, the output went to digital zero and stayed
+  so until the game was closed at 1215 s. The game kept drawing at 30 fps (19.0k jobs/s,
+  constant), FMOD kept delivering blocks on time (missed 0), no errors, no "[jq] STALL", no file
+  reads. Not seen in earlier runs. Cause not found; new in this build: the job runner and the
+  FMOD core choice.
+
+## 2026-12-17: render artifacts from the user's play (screenshots), no frame dump yet
+- A flat T-shaped grey sheet in the sky (story cutscene), solid black smoke with blocky edges,
+  and after a long mission the AC in the Workshop glowing pink. Suspected to share a cause with
+  the black AC (the surfaces the materials and effects sample); not confirmed.
+- Diagnostic in the tree (not committed): local/diag/frame_dump_textures.patch plus F9 as the
+  trigger and colour-target snapshots every 40 draws; output local/testuser/dumpN.
+- Frame dumps of the user's run 20261217-172632 (dump1-5): the solid black shapes appear in the
+  HDR target during the effect particle draws (dump3: draws 1014-1046 on 17b0000, programs
+  0x416b001 / 0x416b181 / 0x416d281 / 0x3af3901 / 0x3b2de01, t1 = the 640x360 effect buffer,
+  mostly exact zero), with blocky edges. Likely NaN (not verified per pixel). Change
+  (ACVD_FP_SAFE, default on; local/run_fp_safe_off.bat): NRM / DIV / DIVSQ / RCP / RSQ / LG2 give
+  numbers where plain HLSL gives NaN or infinity. The pink AC (dump5) is not analysed yet.
+- The user, run 20261217-175221 with ACVD_FP_SAFE on: explosions look right (the black shapes are
+  gone). Hitches during them: 77 frames >= 100 ms in 279 s, mostly while the shaders were
+  compiled again (the helper functions changed every shader's source); later ones (100-195 ms,
+  nothing compiled) at 82-91% machine CPU. The run ended in the F9 dump tool (a destroyed surface
+  kept by pointer, fixed: fr_forget). Committed: the fp_hlsl change.
