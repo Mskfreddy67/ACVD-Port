@@ -1423,3 +1423,15 @@ watch on given addresses).
   connects in the session); teardown frees host threads and ids, nothing found leaking.
   DIRECT image imports allocate a segment array that only sys_spu_image_close frees (close is
   not logged, so whether the game closes them is unknown).
+
+## 2026-12-17: worker profile with the native cull loop in (plan step 1)
+- User's run 20261217-142556 with local/diag/k0_sampler_diag.patch (removed again), combat
+  204-276 s, ~15 fps (13-18), other programs ~11% CPU.
+- Workers (kernels 1-3), share of samples by Edge job function (chunk entry, 256-byte bins):
+  skin +0x80xx (native) 13.6%; cull +0x54xx (the native loop now) 6.4% (was ~20%);
+  +0x6A00 5.7%; transform +0x45xx (native) 4.6%; DecompressVertexes +0x75xx 4.5%;
+  +0x6700 3.5%; JobQueue module and kernel ~3%; waiting for work 29% (was 17%); the rest (~28%)
+  in chunks under 0.5% each.
+- Kernel 0: 54% in the TrySync wait at 0x13360 (was 63%).
+- Next: native +0x69F0, then DecompressVertexes, then +0x6768. Each is 3.5-6% of worker time,
+  so one step alone is probably within one mission's FPS spread.
