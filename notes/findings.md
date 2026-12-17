@@ -1464,3 +1464,14 @@ watch on given addresses).
   sqrt and divide, while the second pass does one for 8 rows. The estimate before (25-35% faster)
   was wrong. Gaining here would need 4 rows per step and packed d2; the ceiling is small.
   Reverted.
+
+## 2026-12-17: how much a native JobQueue runner could remove (plan step 4)
+- User's run 20261217-151059, combat 70-106 s and 120-171 s (12-18 fps), sampler with region
+  totals (k0_sampler_diag.patch plus totals by LS below / above 0x7c00; removed again).
+- Workers: SPURS kernel + JobQueue module code (LS < 0x7c00) 17.2%, job code 64.3%, waiting for
+  work 18.0%, other channel waits 0.5%. Other programs ~5% CPU.
+- Kernel 0: 98.6% busy (includes its TrySync wait).
+- Upper bound: all system code gone would shorten a batch by ~20% (17 of 82 busy); kernel 0 waits
+  for the batch about half of its time (54% in the previous run), so at most ~10% more FPS.
+  Realistic 3-7%: a runner still has to fetch jobs, do their DMA and signal completion. The keep
+  criterion for a large change is +8%.
