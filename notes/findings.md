@@ -1564,3 +1564,14 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   compiled again (the helper functions changed every shader's source); later ones (100-195 ms,
   nothing compiled) at 82-91% machine CPU. The run ended in the F9 dump tool (a destroyed surface
   kept by pointer, fixed: fr_forget). Committed: the fp_hlsl change.
+- Pink AC (Workshop only, dump5): the HDR scene 1ee0000 already holds the AC in saturated red
+  before the post-processing; the pink halo is the bloom of it. The sky, the ground and the cube
+  map (4840780) look normal. Open: whether this is the AC's chosen paint or a wrong material
+  constant / lookup texture.
+- A tower in missions draws as a flat grey sheet (the user's screenshot of how it should look,
+  2026-12-17). Needs an F9 dump at that spot.
+- Tower (dump7, run 20261217-184905): a cut-out picture on quads in the 17b0000 target (cf 11),
+  its transparent parts drawn solid. The alpha test was switched off for every float target;
+  now only for 32-bit float ones (ACVD_FP16_ALPHA=0: off as before; local/run_fp16_alpha_off.bat).
+  Not yet confirmed in the game. The frame dump now lists alpha state and fragment constants, for
+  the red AC too (dump it once in the right colours and once red).

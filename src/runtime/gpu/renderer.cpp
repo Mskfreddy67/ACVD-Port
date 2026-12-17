@@ -2421,8 +2421,14 @@ void flush_draw() {
   u32 tc2d = 0;
   for (u32 i = 0; i < 10; ++i) tc2d |= (reg(m::SET_TEX_COORD_CONTROL + 4 * i) & 1) << i;
   fst.flags[0] = tc2d;
-  bool float_rt = t.color_format >= 11 && t.color_format <= 13;
-  fst.flags[1] = reg(m::SET_ALPHA_TEST_ENABLE) && !float_rt ? (reg(m::SET_ALPHA_FUNC) & 7) + 1 : 0;
+  // The RSX tests alpha on 16-bit float targets too (formats 12 and 13, 32-bit floats, it does
+  // not): without it cut-out quads of the HDR scene are solid. ACVD_FP16_ALPHA=0: off, as before.
+  static const bool fp16_alpha = [] {
+    const char* e = std::getenv("ACVD_FP16_ALPHA");
+    return !(e && *e == '0');
+  }();
+  bool no_alpha_rt = t.color_format >= (fp16_alpha ? 12u : 11u) && t.color_format <= 13;
+  fst.flags[1] = reg(m::SET_ALPHA_TEST_ENABLE) && !no_alpha_rt ? (reg(m::SET_ALPHA_FUNC) & 7) + 1 : 0;
   fst.alpha[0] = (reg(m::SET_ALPHA_REF) & 0xff) / 255.0f;
   fst.alpha[2] = 1.0f / t.fx;  // window position: storage pixels -> the game's pixels
   fst.alpha[3] = 1.0f / t.fy;
