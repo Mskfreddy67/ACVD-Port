@@ -1443,3 +1443,14 @@ watch on given addresses).
   native rewrite would gain far less than the float-heavy cull loop did (estimate 1.3-2x, i.e.
   ~2% of worker time, under 1% FPS: below the keep criterion). Not written.
 - +0x7580 (DecompressVertexes, 4.5%) has 24 float instructions: a better native candidate.
+
+## 2026-12-17: where the native SkinVertexes spends its time
+- Temporary __rdtsc stage timers, replaying the two saved real calls (local/diag/skin_ls_*.bin)
+  20000 times in --edge-selftest; removed afterwards. Absolute ticks move ~2x with the machine's
+  load and clock, the shares hold.
+- Setup (checks, matrix layout) ~3-4%; the vertex loop ~45-50%; normalizing the tangent and normal
+  tables (second pass: load, byte swap, transpose, store again) ~50%. About 7-10% of the
+  normalized elements take the narrow path (some rows have exponent-255 values).
+- Change to try: normalize each vertex pair inside the skinning loop while it is still in
+  registers (no second load/swap/transpose). Guess: SkinVertexes 25-35% faster, i.e. 3-5% of the
+  workers' time; FPS gain probably under 3%.
