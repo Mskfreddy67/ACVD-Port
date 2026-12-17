@@ -1454,3 +1454,13 @@ watch on given addresses).
 - Change to try: normalize each vertex pair inside the skinning loop while it is still in
   registers (no second load/swap/transpose). Guess: SkinVertexes 25-35% faster, i.e. 3-5% of the
   workers' time; FPS gain probably under 3%.
+
+## 2026-12-17: normalizing inside the skinning loop is slower (dropped)
+- local/diag/skin_fuse.patch: the skinned normal and tangent of each vertex pair normalized in
+  registers (ACVD_SKIN_FUSE). --edge-selftest: 0 differ with it on and off; a broken variant was
+  caught. Fallbacks from the normalizing step on the two saved calls: none.
+- Replay of the two saved calls, fastest of 20000 calls, ticks, off / on: 816 vertexes
+  43-44k / 56-65k; 276 vertexes 12-13k / 16k. About 30% slower: each vertex pair pays its own
+  sqrt and divide, while the second pass does one for 8 rows. The estimate before (25-35% faster)
+  was wrong. Gaining here would need 4 rows per step and packed d2; the ceiling is small.
+  Reverted.
