@@ -3297,8 +3297,8 @@ void renderer_flush() {}
 // surface's own pitch, only the part the transfer reads, A8R8G8B8 surfaces rendered in the last
 // two frames (an older one's memory may hold newer data by now), once per rendering.
 // OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
-// Off by default (ACVD_SURFACE_STORE=1 turns it on): with it, entering a story mission removed the
-// D3D11 device (runs 20261214-202348 and -203033; notes/findings.md).
+// ACVD_SURFACE_STORE=0 turns it off. (It was off from b1d9094: entering a story mission removed the
+// D3D11 device, runs 20261214-202348 and -203033; notes/findings.md. Without it the emblems stay empty.)
 // Surfaces the game renders into main memory (io-mapped) are the CPU's to read: Verdict Day paints
 // the AC's textures on the RSX, waits for the label and DXT-compresses the pixels itself. At each
 // label or reference write the new renderings of such surfaces are stored to guest memory.
@@ -3315,7 +3315,7 @@ void renderer_store_main_surfaces() {
 void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
   static const bool on = [] {
     const char* e = std::getenv("ACVD_SURFACE_STORE");
-    return e && *e == '1';
+    return !e || *e != '0';
   }();
   if (on && g_have_device && bytes) store_surfaces(ea, bytes, false);
 }
