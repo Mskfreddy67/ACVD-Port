@@ -1501,3 +1501,10 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   DMA list 0x40, io <= 0x3a00, scratch <= 0x12a00, no stack size, no out or cache buffers: the
   shape OveredV's runner accepts. Next probe: the job's entry state (registers, context, input
   staging).
+- Probe of the job entry in a mission (run 20261217-152331, 1.4M list elements checked, 0
+  differ): the staging is OveredV's. Entry 0x7c00 (slot A) or 0x34300 (slot B); r0 = 0x5838 (into
+  the policy module), r3 = context (0x68d0 / 0x6900), r4 = descriptor (0x3f000 / 0x3f100), r1 =
+  top - 0x60 where top = io + size + scratch + 0x2000, r1 word 1 = space left above sBuffer.
+  Context: +0 ioBuffer (0x12900 here), +0x14 0x20007a10, +0x18 numIoBuffer << 16, +0x1c oBuffer,
+  +0x20 sBuffer = ioBuffer + io, +0x2c eaJobDescriptor = the queue's copy (0x36f1a180 + n*0x100;
+  OveredV passes 0: check that the job does not use it).
