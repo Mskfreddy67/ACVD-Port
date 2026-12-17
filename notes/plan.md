@@ -1,6 +1,8 @@
 # Plan (state on 2026-12-17)
 
-Order set by the user on 2026-12-17: FPS first, then the black AC, then the other bugs. Details
+Order set by the user on 2026-12-17: FPS first, then the black AC, then the other bugs.
+Start: FPS section 1, step 1, when the user says so; the user checks every step personally
+by playing. Details
 of past work: notes/findings.md; FPS steps and their results table: notes/perf-roadmap.md;
 bug descriptions: notes/backlog.md.
 
