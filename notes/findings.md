@@ -1475,3 +1475,24 @@ watch on given addresses).
   for the batch about half of its time (54% in the previous run), so at most ~10% more FPS.
   Realistic 3-7%: a runner still has to fetch jobs, do their DMA and signal completion. The keep
   criterion for a large change is +8%.
+
+## 2026-12-17: step 7 protocol, read from OveredV's runner (MIT; credit if code or design is used)
+Source: OveredV port/acv_jq_native.c, acv_hook_jq_push / trysync in acv_spu_hooks.c,
+acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addresses differ
+(PushJob2 0x13110, TrySync 0x13360).
+- The push is taken before it reaches the queue: the 256-byte descriptor (eaBinary +4, binary
+  size +8 >> 4, DMA list size +0xA, io +0x14, stack +0x1C >> 4, scratch +0x1E >> 4, list from
+  +0x30) is queued; a host thread stages it as the policy module does (context at LS 0x68D0,
+  input list to 0x12880, descriptor at 0x3F000, r0 = a halt address) and runs the job's compiled
+  entry. The job does its own output DMA.
+- TrySync returns EAGAIN while native jobs are outstanding.
+- Ordering traps they hit: a job may start only within a window of 2 x threads of the oldest
+  unfinished one; output-ring allocations are made in push order (a gate at the allocator); the
+  push returns "full" at ~40 jobs in flight (the game flushes to the RSX only then); the ring
+  record write-back after a failed allocation can undo another job's allocation.
+- Their gain: +30% (Linux), +48-59% (Windows). The ceiling of ~10% in the section above is wrong:
+  it assumed the same 3 workers. A host runner can use more threads than the 3 SPUs, which
+  shortens the batch kernel 0 waits for. How much it gives here is unknown; our 12 threads are
+  already ~50% busy.
+- Next: src/runtime/spu/jq_probe_diag.h (temporary) logs the pushed descriptors in a mission, to
+  check VD's layout and whether only the Edge job is pushed.
