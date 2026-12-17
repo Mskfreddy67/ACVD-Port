@@ -1408,3 +1408,18 @@ watch on given addresses).
   20261215-134440 (52 min), both before this change: a long-session leak or fragmentation of the
   FMOD callback heap, not the cull loop. ~10k sys_spu_image_import of FMOD DSP images
   (0x01c4af80 lowpass_simple: 9752) in the session, no image close logged.
+
+## 2026-12-17: "the sound gets worse with time" (run 20261215-201123, 48 min, 9 sorties)
+- The sound breaks (port 0 missed ~600 of ~940 periods per 5 s, 60% silence) exactly when the
+  FMOD SPURS kernel (host thread spu:CellSpursKernel0) is at 95-99%. In combat it is at 70-80%
+  anyway (menus ~30%, the same at the start and at the end: no growing load, no leak there).
+- Per sortie: missed 160 / 16 / 80 / 48 / 0 / 59 / 7024 / 0 / 18554. Sortie 8 (after the bad 7)
+  was clean, so it is not a steady build-up; sorties 7 and 9 tipped over. Other programs' CPU
+  in combat went from 11-16% (sorties 1-5) to 17-24% (6-9); FMOD SPU in sortie 9: 93-97%.
+- Conclusion: FMOD's SPU work has little headroom in combat; more load from outside (or a
+  heavier mission) pushes it over. Next: profile which FMOD SPU code takes the kernel's time now
+  (the 8x8 mix and lowpass_simple are native already) and move the next piece to native code.
+- Side notes: FileMan creates and destroys an SPU thread group ~37 times a second (#106800
+  connects in the session); teardown frees host threads and ids, nothing found leaking.
+  DIRECT image imports allocate a segment array that only sys_spu_image_close frees (close is
+  not logged, so whether the game closes them is unknown).
