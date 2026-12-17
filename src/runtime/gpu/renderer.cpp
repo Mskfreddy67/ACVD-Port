@@ -3299,15 +3299,32 @@ void renderer_flush() {}
 // OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
 // Off by default (ACVD_SURFACE_STORE=1 turns it on): with it, entering a story mission removed the
 // D3D11 device (runs 20261214-202348 and -203033; notes/findings.md).
+// Surfaces the game renders into main memory (io-mapped) are the CPU's to read: Verdict Day paints
+// the AC's textures on the RSX, waits for the label and DXT-compresses the pixels itself. At each
+// label or reference write the new renderings of such surfaces are stored to guest memory.
+static void store_surfaces(u32 ea, u32 bytes, bool main_only);
+
+void renderer_store_main_surfaces() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_MAIN_SURFACE");
+    return !e || *e != '0';
+  }();
+  if (on && g_have_device) store_surfaces(0, ~0u, true);
+}
+
 void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
   static const bool on = [] {
     const char* e = std::getenv("ACVD_SURFACE_STORE");
     return e && *e == '1';
   }();
-  if (!on || !g_have_device || !bytes) return;
+  if (on && g_have_device && bytes) store_surfaces(ea, bytes, false);
+}
+
+static void store_surfaces(u32 ea, u32 bytes, bool main_only) {
   const u64 rd_end = u64(ea) + bytes;
   for (Surface* s : g_surfaces) {
     if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
+    if (main_only && s->location != 1) continue;
     if ((s->format != 4 && s->format != 5 && s->format != 8) || s->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
     if (s->last_frame_written + 2 < g_frame) continue;
     const u32 sea = offset_to_ea(s->offset, s->location), sp = s->pitch;
@@ -3350,11 +3367,9 @@ void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
       hi = std::max(hi, row_ea + x1 * 4);
     }
     if (hi > lo) renderer_memory_written(u32(lo), u32(hi - lo));
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      LOG_I("gpu", "rendered surface stored to memory for an RSX transfer (0x%08x, %ux%u, pitch %u)", sea, s->gw, s->gh, sp);
-    }
+    static u32 stored = 0;
+    if (++stored <= 3 || stored % 100 == 0)
+      LOG_I("gpu", "rendered surface stored to guest memory (0x%08x, %ux%u, pitch %u), %u so far", sea, s->gw, s->gh, sp, stored);
   }
 }
 

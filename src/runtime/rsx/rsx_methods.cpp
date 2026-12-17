@@ -248,6 +248,7 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
   g.regs[ri] = arg;
   switch (method) {
     case m::SET_REFERENCE:
+      renderer_store_main_surfaces();
       ppu::w32(kControlAddr + 8, arg);
       return;
     case m::SEMAPHORE_OFFSET_406E:
@@ -259,16 +260,19 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
       return;
     case m::SEMAPHORE_RELEASE:
       if (sem_offset_406e >= 0x1000) fifo_desync("semaphore offset outside the label area", sem_offset_406e);
+      renderer_store_main_surfaces();
       if (!renderer_hold_label(kLabelAddr + sem_offset_406e, arg)) ppu::w32(kLabelAddr + sem_offset_406e, arg);
       return;
     case m::BACK_END_WRITE_SEMAPHORE_RELEASE: {
       renderer_flush();
+      renderer_store_main_surfaces();
       u32 v = (arg & 0xff00ff00) | ((arg & 0xff) << 16) | ((arg >> 16) & 0xff);
       if (!renderer_hold_label(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v)) ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v);
       return;
     }
     case m::TEXTURE_READ_SEMAPHORE_RELEASE:
       renderer_flush();
+      renderer_store_main_surfaces();
       ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), arg);
       return;
     case m::GET_REPORT:

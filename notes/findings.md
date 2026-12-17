@@ -1575,3 +1575,38 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   now only for 32-bit float ones (ACVD_FP16_ALPHA=0: off as before; local/run_fp16_alpha_off.bat).
   Not yet confirmed in the game. The frame dump now lists alpha state and fragment constants, for
   the red AC too (dump it once in the right colours and once red).
+- Black AC in a mission (dump8, run 20261217-190715; dump9 = the Workshop, drawn right): the AC
+  is drawn by the forward material programs 0x3b3ac81 / 0x3b15a01 into 17b0000. Their shadow
+  masks (2660000, 3260000: white), normal buffer and environment cube are good, and the fragment
+  constants hold no paint colour. The darkness is in the programs or the vertex stage. F9 now
+  writes each draw's HLSL (vp_*, fp_*) and vertex constants (vc_*); one more dump needed.
+- dump10 (run 20261217-192003, cutscene): the AC's forward material (fp 3b3ac81) multiplies the
+  diffuse texture by interpolant tc[5] (vertex output o12) and others; the vertex program was not
+  usable (all draws' vp files had one name, the last draw overwrote it). Fixed: vp_<draw>.hlsl,
+  and vc_<draw>.txt now ends with the vertex attributes. One more dump needed.
+- dump11 (run 20261217-192713, the same cutscene): the AC vertex program passes attribute v3
+  (4 bytes, "vertex colour") to tc[5]; the fragment program multiplies the diffuse texture by it
+  and squares the result. Its material has no paint colour constants; the Workshop material
+  (fp 3b33f01) has them (constants 6 and 12, with a paint mask in t6). So a black AC in a mission
+  comes from t0 or v3. F9 now also writes level 0 of the DXT textures (raw_*.bin) and the byte
+  ranges of 4-byte attributes (end of vc_*.txt). Needs a dump of the user's own black AC in a
+  mission (the cutscene AC may be black by design).
+- dump13 (run 20261217-193323, the user's AC in a mission): every colour texture of the AC (DXT1,
+  e.g. 0xce070400, 0xce17a180, 0xce956200) holds only the blocks 00000000 ffffffff (black), the
+  normal maps next to them are good, v3 is white. So the baked paint textures are never written.
+  Now in the tree (not committed): a write watch on 0xce070400 and 0xce17a180 (end of
+  renderer.cpp, log lines "texwatch" with the writer's stack as acvd.exe offsets). Also on the way:
+  2026-12-14 "Rendered surfaces read by RSX transfers" (same kind of bake, fixed for NV3089).
+- Run 20261217-195001 (watch): the two AC textures are filled by the SPU program
+  spu_c_74f8e1c5d3a1808a with black blocks, so its input is black. Surface read-back before RSX
+  transfers (renderer_surface_read, off since b1d9094 for a device removal at mission entry) is on
+  by default in the tree for a test (ACVD_SURFACE_STORE=0: off; local/run_surface_store_off.bat).
+  SPU DMA from surfaces does not go through it.
+- Surface read-back on by default did not colour the AC (run 20261217-195739); reverted to off. The textures are written once at load and never again. Added a DIAG in spu_channels (log lines jobdma): the DMA reads of the job before it writes the two textures.
+- Run 20261217-200329 (jobdma): the job only copies main memory 0x32336e60 to the texture; the source already holds the black blocks. Now watched: 0x32336e60 too (writers and file reads).
+- Run 20261217-200856: the buffer 0x32336e60 is reused; SPU program spu_c_d63f19314c4534f7 writes into it shortly before the copy. Now logged: DMA puts of the black blocks into main memory (jobdma ... BLACK) and the writers just before the buffer turns black (texwatch before black).
+- Black blocks come from the game's own CPU recolour of the AC textures: f_0148bf20 (DXT1 blocks from two paint colours), called by f_0148bb90 (0x0148bea0). DIAG: local/gen/spu untouched; local/gen/ppu/ppu_gen_230.cpp calls acvd_diag_paint (original in local/diag/ppu_gen_230.orig; restore after), log lines 'paint'.
+- paint log (run 20261217-202434): every call of f_0148bf20 gets black colours; the code around it (f_013e63cc -> f_0148e1d0 -> f_0148ca68) reads as a DXT compressor, so its source pixels are probably black. DIAG acvd_diag_src at f_013e63cc (ppu_gen_222.cpp, original local/diag/ppu_gen_222.orig), log lines dxtsrc.
+- dxtsrc log (run 20261217-202950): the compressor's source is a stack block, black, filled by f_013d6158 from its R8 image. DIAG moved to the entry of f_013d6158 (log lines compose), caller f_0125e6bc (layer table of the object: pitch, pointer).
+- ROOT CAUSE of the black mission AC (compose log, run 20261217-203457): the game composites the AC texture on the RSX into a main-memory surface (ea 0x38800000 = io 0x00100000), waits for the label and DXT-compresses it on the CPU; our surfaces stay on the host, so it read zeros. FIX: main-location surfaces are stored to guest memory before label/reference writes (renderer_store_main_surfaces, ACVD_MAIN_SURFACE=0 off). TexWatch, jobdma and vfs diagnostics removed; compose hook (ppu_gen_222) still in; paint hook removed.
+- Black AC: confirmed by the user in a mission (run 20261217-204154: 100+ surface stores, composer input nonzero, 0 errors): the AC has its colours.
