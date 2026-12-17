@@ -39,6 +39,14 @@ for them 63% of the time (findings 2026-12-15).
    host threads without the SPURS policy module). The largest step.
 FPS steps also free CPU for FMOD (sound, section 3).
 
+Step 4 chosen by the user on 2026-12-17 (the steps before it gave little: +0x69F0 is integer
+only, fused skinning was slower). First, before any code:
+- measure the workers in combat split into SPURS/JobQueue system code, job code and waiting
+  (sampler with region totals, one mission by the user). A runner can remove at most the system
+  code and part of the DMA cost, not the waiting for kernel 0.
+- then read the JobQueue module's protocol (queue line, job descriptors, DMA lists, completion)
+  from the LS, and write it down before replacing it.
+
 ## 2. Black AC (Workshop and combat)
 Known: the cube maps and light buffers it samples are correct now (findings 2026-12-14); t3, the
 zero 1x1 texture, is also used by the terrain, so it is not the cause.
