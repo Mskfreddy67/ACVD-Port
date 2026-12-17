@@ -1435,3 +1435,11 @@ watch on given addresses).
 - Kernel 0: 54% in the TrySync wait at 0x13360 (was 63%).
 - Next: native +0x69F0, then DecompressVertexes, then +0x6768. Each is 3.5-6% of worker time,
   so one step alone is probably within one mission's FPS spread.
+
+## 2026-12-17: +0x69F0 looked at before writing it natively
+- 0x69F0..0x71F0 (about 520 instructions, three software-pipelined loops; by its bit-count and
+  stream handling most likely DecompressIndexes, not confirmed): integer only, 0 float
+  instructions, 50 SHUFB. spu_ops.h already runs SHUFB and the quadword shifts with SIMD, so a
+  native rewrite would gain far less than the float-heavy cull loop did (estimate 1.3-2x, i.e.
+  ~2% of worker time, under 1% FPS: below the keep criterion). Not written.
+- +0x7580 (DecompressVertexes, 4.5%) has 24 float instructions: a better native candidate.
