@@ -489,7 +489,7 @@ void start_checks() {
       std::lock_guard lk(g_check_mu);
       if (gen != g_check_gen) return;
       g_disc_check = d;
-      g_eboot_ok = d.verdict == Verdict::Ok ? f.eboot_elf : fs::path();
+      g_eboot_ok = d.verdict == Verdict::Ok || d.verdict == Verdict::Warn ? f.eboot_elf : fs::path();
       g_files_check = m;
       g_checked = true;
     }
@@ -521,7 +521,7 @@ bool ensure_source(bool report) {
 
 bool inputs_ok() {
   std::lock_guard lk(g_check_mu);
-  return g_disc_check.verdict == Verdict::Ok && g_files_check.verdict == Verdict::Ok;
+  return (g_disc_check.verdict == Verdict::Ok || g_disc_check.verdict == Verdict::Warn) && g_files_check.verdict == Verdict::Ok;
 }
 
 // Decrypted files are missing or wrong: the window offers to prepare them with RPCS3.
@@ -1218,6 +1218,18 @@ void start_setup() {
     update_buttons();
     return;
   }
+  {  // a game version the port has not been tested with: say so once more, and let the player go on
+    std::string warn;
+    {
+      std::lock_guard lk(g_check_mu);
+      if (g_disc_check.verdict == Verdict::Warn) warn = g_disc_check.text;
+    }
+    if (!warn.empty() &&
+        message(widen(warn) + L"\n\nContinue anyway?", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+      update_buttons();
+      return;
+    }
+  }
   g_setup_reported = false;
   g_setup.start(g_cfg, [] { PostMessageW(g_wnd, WM_SETUP, 0, 0); });
   update_buttons();
@@ -1273,7 +1285,7 @@ Verdict verdict_of(int id) {
   return id == kDiscState ? g_disc_check.verdict : g_files_check.verdict;
 }
 COLORREF verdict_color(Verdict v) {
-  return v == Verdict::Ok ? RGB(0, 120, 40) : v == Verdict::Bad ? RGB(190, 30, 30) : GetSysColor(COLOR_GRAYTEXT);
+  return v == Verdict::Ok ? RGB(0, 120, 40) : v == Verdict::Warn ? RGB(176, 96, 0) : v == Verdict::Bad ? RGB(190, 30, 30) : GetSysColor(COLOR_GRAYTEXT);
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {

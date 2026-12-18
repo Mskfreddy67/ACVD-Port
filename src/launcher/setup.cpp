@@ -315,6 +315,9 @@ void Setup::start(const SetupConfig& c, std::function<void()> notify) {
 }
 
 void Setup::run(SetupConfig c) {
+  // The player was warned about a game version the port has not been tested with (inputs.cpp) and went on:
+  // the tools below then warn instead of stopping (acvd-prep import, acvd-recomp patch rules).
+  SetEnvironmentVariableA("ACVD_ALLOW_UNVERIFIED", "1");
   std::error_code ec;
   fs::create_directories(c.data, ec);
   if (log_file_) std::fclose(log_file_);
