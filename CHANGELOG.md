@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (since 0.8.0-acvd, to 2026-12-11)
+## 0.1.0-beta (2026-12-18, pre-release)
+
+Changes up to 2026-12-11 are listed here; later work (native job queue, game version check,
+launcher SPU collection, fixes) is described in `notes/findings.md`.
 
 The game now gets past Setup into the World Menu, Workshop and Sortie, plays missions and the AC
 test, and returns from them. Not playable yet: combat runs at ~8-9 fps.
@@ -39,7 +42,7 @@ Tools
 - ACVD_CTRL control file and `tools/ctl.ps1` for scripted test runs; HLE/LLE call logs only with
   `--trace-hle`.
 
-## 0.8.0-acvd (2026-11-15): first Verdict Day bring-up
+## First bring-up (2026-11-15, before 0.1.0-beta)
 
 First static recompilation and native run of **ARMORED CORE: VERDICT DAY** (PS3, BLUS31194) on
 64-bit Windows with Direct3D 11, on the runtime of the ARMORED CORE 4 port (0.7.0). The
