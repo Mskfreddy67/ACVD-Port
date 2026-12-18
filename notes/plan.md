@@ -17,10 +17,15 @@ bug descriptions: notes/backlog.md.
 
 ## Release blockers (release announced for Friday 2026-12-18)
 A player's PC regenerates everything through the launcher; these break that path:
-1. The hand edit in local/gen/ppu (trophy-check bypass in f_0091f410, dialog 30004) must become a
-   recompiler patch rule or an HLE fix; a fresh `acvd-recomp emit` loses it today.
-2. No data/spu_manifest.txt: on a fresh setup all SPU code runs in the interpreter (combat at a
-   few fps). Generate it from local/spu_cache (gen_spu_manifest.py, untested).
+1. DONE (2026-12-18): the trophy-check bypass in f_0091f410 (dialog 30004) is a recompiler patch rule,
+   `word 0x0091f434 0x419e0030 0x60000000` in data/ppu_patches.txt (acvd-recomp emit --patches; the
+   launcher passes it and its hash is part of the recompile stamp). A fresh emit of all modules gives the
+   same f_0091f410 as the hand edit (the branch is gone); local/gen/ppu is still the old hand-edited gen
+   with stale diagnostics (br-trace, probes): regenerate it with the launcher's emit when convenient.
+2. DONE (2026-12-18): data/spu_manifest.txt, 5041 records (positions and file hashes only), made by the
+   rewritten acvd-recomp/gen_spu_manifest.py from local/spu_cache; `--verify acvd-prep.exe` rebuilt every
+   record byte for byte. 264 records hold code built at run time and are not in it (those chunks are
+   still collected by --spu-collect). Not yet run: the launcher's kSpu step on a clean data dir.
 3. No data/shader_manifest.txt: shaders compile while playing (hitches the first time).
 4. The launcher's window and a full import were never run end to end.
 5. test/unconfirmed (keys.txt reading, cull loop) is not in main yet.

@@ -93,7 +93,7 @@ std::string stamp(const SetupConfig& c, size_t step) {
     }
     case kRecompile:
       return "prepared " + content_hash(prepared(c) / "manifest.txt") + "\nlle " + content_hash(prepared(c) / "lle" / "manifest.txt") +
-             "\nhooks " + content_hash(c.src / "data" / "ppu_hooks.txt") + "\nrecompiler " + file_stamp(build_dir(c) / "acvd-recomp.exe");
+             "\nhooks " + content_hash(c.src / "data" / "ppu_hooks.txt") + "\npatches " + content_hash(c.src / "data" / "ppu_patches.txt") + "\nrecompiler " + file_stamp(build_dir(c) / "acvd-recomp.exe");
     case kSpu:
       return "prepared " + content_hash(prepared(c) / "manifest.txt") + "\nlle " + content_hash(prepared(c) / "lle" / "manifest.txt") +
              "\nmanifest " + content_hash(c.src / "data" / "spu_manifest.txt") + "\nspurecomp " +
@@ -448,6 +448,7 @@ void Setup::run(SetupConfig c) {
            std::vector<std::wstring> a = {L"emit", w(prepared(c) / "eboot.elf"), w(gen_dir(c) / "ppu")};
            for (const char* m : ki::kModules) a.insert(a.end(), {L"--module", w(prepared(c) / "lle" / (widen(m) + L".elf"))});
            a.insert(a.end(), {L"--hooks", w(c.src / "data" / "ppu_hooks.txt")});  // the game's setjmp/longjmp (findings 2026-12-09)
+           a.insert(a.end(), {L"--patches", w(c.src / "data" / "ppu_patches.txt")});  // the trophy check bypass
            return exec(build_dir(c) / "acvd-recomp.exe", a, c.data);
          },
          "Translating the game code failed"},
