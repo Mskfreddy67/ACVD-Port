@@ -839,13 +839,11 @@ bool cull(Thread& t) {
   const CullGroup second = load_group(1), none{_mm_setzero_si128(), _mm_setzero_si128()};
   store_group(none, 15);  // the two pipeline-fill iterations
   store_group(none, 15);
-  u32 m = cull_mask(cur) | (1 == groups ? tail : 0);
   for (u32 k = 0; k < groups; ++k) {
+    const u32 m = cull_mask(cur) | (k + 1 == groups ? tail : 0);
     const CullGroup after = k == 0 ? second : k + 1 < groups ? load_group(k + 1) : none;
-    const u32 mn = k + 1 < groups ? cull_mask(after) | (k + 2 == groups ? tail : 0) : 0;
     store_group(cur, m);
     cur = after;
-    m = mn;
   }
 
   // +0x4FB0..+0x4FE0: count to ctx+0x190, call +0x190 (ctx, aligned end).
