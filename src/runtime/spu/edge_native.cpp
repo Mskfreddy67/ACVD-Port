@@ -865,6 +865,47 @@ bool cull(Thread& t) {
   return true;
 }
 
+// ---- the zero fill at +0x6768 ----
+// $3 = destination, $5 = fill (the zero path is taken when its preferred slot is 0), $7 = count of
+// quadwords, rounded up to 16: the SPU code stores 16 zero quadwords per loop turn, 256 bytes,
+// and the loop ends when a counter that starts at the rounded count and drops 16 per turn is 0.
+// It was 17% of the job code time in combat (the loop is 16 stores per chunk entry). Registers at
+// the return as the SPU code leaves them: $3 = $6 = rounded count - 16 * turns, $4 = count + 15,
+// $5 = 0, $7 = $20 = destination + 256 * turns (every lane, the way the vector instructions do).
+constexpr u32 kFillLen = 0x78;  // through the return (bi $0 at +0x6774)
+constexpr u64 kFillHash = 0xf52e970a52cb90eeull;
+std::atomic<u64> g_fill_native{0}, g_fill_bytes{0};
+
+bool zero_fill(Thread& t) {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_EDGE_FILL");
+    return !e || std::strcmp(e, "0") != 0;
+  }();
+  if (!on) return false;
+  const u32 dst_raw = t.gpr[3].u32x[3], fill = t.gpr[5].u32x[3], count = t.gpr[7].u32x[3];
+  if (fill != 0 || count == 0 || count > 16384) return false;
+  const u32 turns = (count + 15) / 16, dst = dst_raw & 0x3fff0, bytes = turns * 256;
+  if (bytes > kLsSize - dst) return false;
+  std::memset(t.ls + dst, 0, bytes);
+  note_ls_write(t, dst, bytes);
+  for (int k = 0; k < 4; ++k) {
+    const u32 r3 = t.gpr[3].u32x[k], r7 = t.gpr[7].u32x[k];
+    const u32 r4 = r7 + 15, left = (r4 & ~15u) - 16 * turns, end = r3 + bytes;
+    t.gpr[4].u32x[k] = r4;
+    t.gpr[3].u32x[k] = left;
+    t.gpr[6].u32x[k] = left;
+    t.gpr[5].u32x[k] = 0;
+    t.gpr[7].u32x[k] = end;
+    t.gpr[20].u32x[k] = end;
+  }
+  g_fill_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  const u64 n = g_fill_native.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || (n >= 65536 && (n & (n - 1)) == 0))
+    LOG_I("edge", "zero fill run natively %llu times, %llu MB (ACVD_EDGE_FILL=0 turns it off)", (unsigned long long)n,
+          (unsigned long long)(g_fill_bytes.load() >> 20));
+  return true;
+}
+
 // ---- dispatch ----
 struct Fn {
   u32 off, len;
@@ -873,7 +914,8 @@ struct Fn {
 };
 constexpr Fn kFns[] = {{kNormalizeOff, kNormalizeLen, kNormalizeHash, normalize},
                        {kTransformOff, kTransformLen, kTransformHash, transform},
-                       {kSkinOff, kSkinLen, kSkinHash, skin}};
+                       {kSkinOff, kSkinLen, kSkinHash, skin},
+                       {kFillOff, kFillLen, kFillHash, zero_fill}};
 
 // Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen.
 struct Checked {
@@ -1003,6 +1045,73 @@ int test_normalize(Rig& g, u32 slot, std::mt19937& rng) {
   }
   std::printf("normalize, slot %05x: %llu calls, %llu elements, %llu differ\n", slot, (unsigned long long)cases,
               (unsigned long long)verts, (unsigned long long)bad);
+  return bad ? 1 : 0;
+}
+
+// The zero fill: random destinations (aligned or not), counts, junk around and in the vector
+// registers; every general register and the whole LS must be equal afterwards.
+int test_fill(Rig& g, u32 slot, std::mt19937& rng) {
+  constexpr u32 kLo = 0x13000, kHi = 0x30000;
+  u64 cases = 0, bad = 0, declined_ok = 0;
+  std::vector<u8> junk(kHi - kLo + 0x2000);
+  while (cases < 4000) {
+    const u32 count = cases < 70 ? u32(cases + 1) : 1 + rng() % (cases % 7 == 0 ? 2000 : 300);
+    const u32 turns = (count + 15) / 16;
+    u32 dst = kLo + (rng() % ((kHi - kLo - turns * 256) / 16)) * 16;
+    if (cases % 3 == 0) dst += rng() % 16;  // an unaligned destination: the stores mask the low bits
+    const bool nonzero_fill = cases % 11 == 10;
+    for (size_t i = 0; i < junk.size(); i += 4) {
+      const u32 w = rng();
+      std::memcpy(&junk[i], &w, 4);
+    }
+    spu::Thread& a = *g.ref;
+    for (Thread* t : {g.ref.get(), g.nat.get()}) {
+      std::memcpy(t->ls + kLo - 0x100, junk.data(), kHi - kLo + 0x2000);
+      std::mt19937 r2(u32(cases) * 7919u + 1);
+      for (int i = 2; i < 128; ++i)
+        for (int k = 0; k < 4; ++k) t->gpr[i].u32x[k] = r2();
+      t->gpr[3].u32x[3] = dst;
+      t->gpr[5].u32x[3] = nonzero_fill ? 7 : 0;
+      t->gpr[7].u32x[3] = count;
+      t->gpr[0] = ops::scalar(kSentinel);
+      t->gpr[1] = ops::scalar(0x3fe00);
+      t->pc = slot + kFillOff;
+    }
+    (void)a;
+    if (nonzero_fill) {
+      if (call(*g.nat) || g.nat->pc != slot + kFillOff) {
+        std::printf("fill: a non-zero fill value was not declined\n");
+        return 1;
+      }
+      ++declined_ok;
+      ++cases;
+      continue;
+    }
+    if (!run_to(*g.ref, kSentinel, 1u << 20)) {
+      std::printf("fill: the SPU code did not return (count %u)\n", count);
+      return 1;
+    }
+    if (!call(*g.nat) || g.nat->pc != kSentinel) {
+      std::printf("fill: the native version did not run (count %u)\n", count);
+      return 1;
+    }
+    bool diff = false;
+    for (int i = 0; i < 128 && !diff; ++i)
+      if (std::memcmp(&g.ref->gpr[i], &g.nat->gpr[i], 16)) {
+        if (bad < 5) {
+          std::printf("fill: count %u dst %05x: register $%d: SPU %08x %08x %08x %08x, native %08x %08x %08x %08x\n", count, dst, i, g.ref->gpr[i].u32x[3], g.ref->gpr[i].u32x[2], g.ref->gpr[i].u32x[1],
+                      g.ref->gpr[i].u32x[0], g.nat->gpr[i].u32x[3], g.nat->gpr[i].u32x[2], g.nat->gpr[i].u32x[1], g.nat->gpr[i].u32x[0]);
+        }
+        diff = true;
+      }
+    if (!diff && std::memcmp(g.ref->ls + kLo - 0x100, g.nat->ls + kLo - 0x100, kHi - kLo + 0x2000)) {
+      if (bad < 5) std::printf("fill: count %u dst %05x: the LS differs\n", count, dst);
+      diff = true;
+    }
+    if (diff) ++bad;
+    ++cases;
+  }
+  std::printf("zero fill, slot %05x: %llu calls (%llu declined as expected), %llu differ\n", slot, (unsigned long long)cases, (unsigned long long)declined_ok, (unsigned long long)bad);
   return bad ? 1 : 0;
 }
 
@@ -1447,6 +1556,7 @@ int selftest(const std::string& eboot, u64 job_offset) {
     rc |= test_transform(g, slot, rng);
     rc |= test_skin(g, slot, rng);
     rc |= test_cull(g, slot, rng);
+    rc |= test_fill(g, slot, rng);  // last: the other tests' random sequences stay as they were
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
   return rc;
