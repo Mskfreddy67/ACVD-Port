@@ -501,7 +501,7 @@ void interpret(Thread& t) {
 }
 
 bool step(Thread& t) {
-  if (edge::candidate(t.pc) && edge::call(t)) return true;
+  if (!t.no_native && edge::candidate(t.pc) && edge::call(t)) return true;
   const spu_gen::Chunk* c = lookup(t, t.pc);
   return c ? c->fn(t) : interpret_block(t, 4096);
 }

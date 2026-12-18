@@ -5,6 +5,8 @@
 // the job as the policy module does and runs its compiled code. The design follows OveredV's
 // acv_jq_native.c (MIT, see THIRD_PARTY.md); no code is copied.
 // ACVD_JQ_NATIVE=0 turns it off, =N sets the number of threads (1-8, default 4).
+// ACVD_JQ_VERIFY=N (default off): every Nth job also runs on the SPU code without the native Edge hooks
+// and the two sets of DMA writes are compared (log lines "VERIFY").
 #pragma once
 #include "runtime/spu/spu.h"
 

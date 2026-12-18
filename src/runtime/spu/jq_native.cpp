@@ -47,6 +47,9 @@ struct Runner {
   // Statistics.
   std::atomic<u64> done{0}, failed{0};
   u64 full = 0, declined = 0;  // kernel 0 only
+  bool verify = false;         // ACVD_JQ_VERIFY: every Nth job also runs without the native Edge hooks
+  u32 verify_every = 1;
+  std::atomic<u64> v_checked{0}, v_differ{0}, v_skipped{0};
 };
 Runner* g = nullptr;
 
@@ -93,7 +96,7 @@ void alloc_pass(u32 seq) {
   ReleaseSRWLockExclusive(&g->alloc_mu);
 }
 
-void run_job(Thread& t, const u8* d, u32 seq) {
+void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
   u32 top = 0;
   if (!desc_ok(d, &top)) return;
   const u32 list = be16(d + 10), io = be32(d + 20), s_ls = kIoLs + io;
@@ -125,8 +128,14 @@ void run_job(Thread& t, const u8* d, u32 seq) {
   t.pc = kBinLs;
 
   u32 alloc_return = 0;  // while in the ring transaction: where it returns to
+  u64 ref_steps = 0;
   while (t.pc != kReturnLs) {
-    if (t.pc == kAllocPc && !alloc_return) {
+    if (ref) {
+      if (t.vmismatch || ++ref_steps > 3000000) {  // a replay that went another way must not hang the ring
+        t.vmismatch += 1000;
+        break;
+      }
+    } else if (t.pc == kAllocPc && !alloc_return) {
       alloc_enter(seq);
       alloc_return = t.gpr[0].u32x[3] & 0x3fffc;
     } else if (alloc_return && t.pc == alloc_return) {
@@ -139,8 +148,60 @@ void run_job(Thread& t, const u8* d, u32 seq) {
       break;
     }
   }
+  if (ref) return;
   if (alloc_return) g->alloc_busy.store(false, std::memory_order_release);
   alloc_pass(seq);  // a job that made no transaction gives up its turn here
+}
+
+// The self-check: after a normal run (which recorded its DMA writes and atomic commands), the same
+// job runs again from the same local store without the native Edge hooks, replaying the atomic
+// results and writing nothing; the two sets of writes must be equal.
+void verify_job(Thread& real, Thread& ref, const u8* saved_ls, const u8* d, u32 seq) {
+  ref.vmode = 2;
+  ref.no_native = true;
+  ref.vputs.clear();
+  ref.vatoms = real.vatoms;
+  ref.vgets = real.vgets;
+  ref.vgnext = 0;
+  ref.vnext = 0;
+  ref.vmismatch = 0;
+  std::memcpy(ref.ls, saved_ls, sizeof ref.ls);
+  run_job(ref, d, seq, true);
+  const bool ok_len = real.vputs.size() == ref.vputs.size();
+  size_t bad_at = size_t(-1), bad_byte = 0;
+  for (size_t i = 0; i < std::min(real.vputs.size(), ref.vputs.size()) && bad_at == size_t(-1); ++i) {
+    const auto &a = real.vputs[i], &b = ref.vputs[i];
+    if (a.ea != b.ea || a.data.size() != b.data.size()) {
+      bad_at = i;
+      continue;
+    }
+    if (std::memcmp(a.data.data(), b.data.data(), a.data.size()) != 0) {
+      bad_at = i;
+      while (a.data[bad_byte] == b.data[bad_byte]) ++bad_byte;
+    }
+  }
+  const bool replay_ok = ref.vmismatch == 0 && ref.vnext == real.vatoms.size() && ref.vgnext == real.vgets.size();
+  g->v_checked.fetch_add(1, std::memory_order_relaxed);
+  if (ok_len && bad_at == size_t(-1) && replay_ok) return;
+  if (g->v_differ.fetch_add(1) < 12) {
+    if (bad_at != size_t(-1)) {
+      const auto &a = real.vputs[bad_at], &b = ref.vputs[bad_at];
+      LOG_E("jq", "VERIFY: job %u differs: write %zu of %zu/%zu: ea %08x/%08x size %zu/%zu, first different byte %zu (%02x vs %02x); desc %02x%02x%02x%02x", seq,
+            bad_at, real.vputs.size(), ref.vputs.size(), a.ea, b.ea, a.data.size(), b.data.size(), bad_byte,
+            bad_byte < a.data.size() ? a.data[bad_byte] : 0, bad_byte < b.data.size() ? b.data[bad_byte] : 0, d[0x30], d[0x31], d[0x32], d[0x33]);
+    } else {
+      LOG_E("jq", "VERIFY: job %u differs: %zu writes (native) against %zu (SPU code); atomic commands %zu, replayed %zu, reads %zu, replayed %zu, mismatches %u", seq,
+            real.vputs.size(), ref.vputs.size(), real.vatoms.size(), ref.vnext, real.vgets.size(), ref.vgnext, ref.vmismatch);
+    }
+    for (const Thread* th : {&real, &ref}) {  // the last MFC commands of each run
+      std::string ring;
+      for (u32 k = 6; k > 0; --k) {
+        const auto& m = th->mfc_ring[(th->mfc_ring_pos - k) & 15];
+        ring += ac4::strprintf(" [%02x lsa %05x ea %08x size %x]", m.cmd, m.lsa, m.ea, m.size);
+      }
+      LOG_E("jq", "VERIFY:   %s last commands:%s", th == &real ? "native" : "SPU code", ring.c_str());
+    }
+  }
 }
 
 DWORD WINAPI worker(LPVOID arg) {
@@ -150,6 +211,15 @@ DWORD WINAPI worker(LPVOID arg) {
   std::memset(t->ls, 0, sizeof t->ls);
   std::memcpy(t->ls + kBinLs, ppu::mem() + kBinEa, kBinSize);
   t->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
+  std::unique_ptr<Thread> ref;  // the self-check's reference thread and the local store it starts from
+  std::unique_ptr<u8[]> saved;
+  if (g->verify) {
+    ref = std::make_unique<Thread>();
+    ref->name = t->name + "ref";
+    std::memset(ref->ls, 0, sizeof ref->ls);
+    ref->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
+    saved.reset(new u8[sizeof t->ls]);
+  }
   u8 d[256];
   AcquireSRWLockExclusive(&g->mu);
   for (;;) {
@@ -164,7 +234,18 @@ DWORD WINAPI worker(LPVOID arg) {
     const u32 seq = g->tail++;
     std::memcpy(d, g->ring[seq % kRing], 256);
     ReleaseSRWLockExclusive(&g->mu);
-    run_job(*t, d, seq);
+    if (g->verify && seq % g->verify_every == 0) {
+      std::memcpy(saved.get(), t->ls, sizeof t->ls);
+      t->vmode = 1;
+      t->vputs.clear();
+      t->vatoms.clear();
+      t->vgets.clear();
+      run_job(*t, d, seq);
+      t->vmode = 0;
+      verify_job(*t, *ref, saved.get(), d, seq);
+    } else {
+      run_job(*t, d, seq);
+    }
     g->done.fetch_add(1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&g->mu);
     g->fin[seq % kRing] = 1;
@@ -190,6 +271,9 @@ DWORD WINAPI watch(LPVOID) {
     if (tick % 10 == 0 && done != logged) {
       LOG_I("jq", "native jobs: %.0f/s, failed %llu, declined %llu, full answers %llu", double(done - logged) / 5.0,
             (unsigned long long)g->failed.load(), (unsigned long long)g->declined, (unsigned long long)g->full);
+      if (g->verify)
+        LOG_I("jq", "VERIFY: %llu jobs checked against the SPU code, %llu differ", (unsigned long long)g->v_checked.load(),
+              (unsigned long long)g->v_differ.load());
       logged = done;
     }
   }
@@ -202,11 +286,18 @@ bool start() {
   g = new Runner;
   g->threads = n;
   g->window = 2 * n;
+  if (const char* v = std::getenv("ACVD_JQ_VERIFY"); v && std::atoi(v) > 0) {
+    g->verify = true;
+    g->verify_every = u32(std::atoi(v));
+  }
   for (int i = 0; i < n; ++i)
     CloseHandle(CreateThread(nullptr, 16u << 20, worker, reinterpret_cast<LPVOID>(uintptr_t(i)),
                              STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
   CloseHandle(CreateThread(nullptr, 0, watch, nullptr, 0, nullptr));
   LOG_I("jq", "native Edge job runner: %d threads (ACVD_JQ_NATIVE=0 turns it off)", n);
+  if (g->verify)
+    LOG_W("jq", "VERIFY on (ACVD_JQ_VERIFY=%u): every %u. job also runs without the native Edge hooks and the DMA writes are compared; slower",
+          g->verify_every, g->verify_every);
   return true;
 }
 
