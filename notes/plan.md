@@ -25,7 +25,7 @@ A player's PC regenerates everything through the launcher; these break that path
    rewritten acvd-recomp/gen_spu_manifest.py from local/spu_cache; `--verify acvd-prep.exe` rebuilt every
    record byte for byte. 264 records hold code built at run time and are not in it (those chunks are
    still collected by --spu-collect). Not yet run: the launcher's kSpu step on a clean data dir.
-3. No data/shader_manifest.txt: shaders compile while playing (hitches the first time).
+3. No data/shader_manifest.txt: shaders compile while playing (hitches the first time). Status of all blockers: notes/release-checklist.md. tools/release/export.py exists since 2026-12-18; SPU code made at run time is collected and translated after the first session.
 4. The launcher's window and a full import were never run end to end.
 5. test/unconfirmed (keys.txt reading, cull loop) is not in main yet.
 
