@@ -30,6 +30,8 @@ A player's PC regenerates everything through the launcher; these break that path
 5. test/unconfirmed (keys.txt reading, cull loop) is not in main yet.
 
 ## After the beta (improvements, not blockers)
+- Launcher design: the next update after 0.1.0-beta (clearer steps, a check for keys.txt, game version
+  check already warns; layout and look to be decided).
 - Shader manifest (`data/shader_manifest.txt`): a tool that finds the recorded shader programs
   (`--shader-collect`, `.shrec`) inside the game's archives (they are compressed there, not among
   the plain disc files) and writes positions only, so the launcher can warm the shader cache
