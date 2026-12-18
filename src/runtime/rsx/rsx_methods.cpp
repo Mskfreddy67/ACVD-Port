@@ -77,6 +77,7 @@ void buffer_copy() {
     LOG_E("rsx", "NV0039 copy ignored (src 0x%x dst 0x%x strides %u/%u)", src, dst, in_stride, out_stride);
     return;
   }
+  renderer_surface_read(src, lines == 1 ? line_len : u32(std::abs(in_pitch)), lines == 1 ? line_len : u32(std::abs(in_pitch)) * (lines - 1) + line_len);
   if (lines == 1 && in_stride == 1 && out_stride == 1) {
     std::memmove(gptr(dst), gptr(src), line_len);
   } else {
@@ -181,6 +182,7 @@ void scaled_image() {
     LOG_E("rsx", "NV3089 blit to unmapped destination 0x%x", dst_base);
     return;
   }
+  renderer_surface_read(src, in_pitch, in_pitch * (in_h - 1) + in_w * in_bpp);
   // Destination rectangle = output rectangle intersected with the clip rectangle.
   s32 x0 = std::max(out_x, clip_x), y0 = std::max(out_y, clip_y);
   s32 x1 = std::min<s32>(out_x + s32(out_w), clip_x + s32(clip_w)), y1 = std::min<s32>(out_y + s32(out_h), clip_y + s32(clip_h));
@@ -246,6 +248,7 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
   g.regs[ri] = arg;
   switch (method) {
     case m::SET_REFERENCE:
+      renderer_store_main_surfaces();
       ppu::w32(kControlAddr + 8, arg);
       return;
     case m::SEMAPHORE_OFFSET_406E:
@@ -257,16 +260,19 @@ void execute_method(u32 ri, u32 arg, u32 count, u32 index) {
       return;
     case m::SEMAPHORE_RELEASE:
       if (sem_offset_406e >= 0x1000) fifo_desync("semaphore offset outside the label area", sem_offset_406e);
+      renderer_store_main_surfaces();
       if (!renderer_hold_label(kLabelAddr + sem_offset_406e, arg)) ppu::w32(kLabelAddr + sem_offset_406e, arg);
       return;
     case m::BACK_END_WRITE_SEMAPHORE_RELEASE: {
       renderer_flush();
+      renderer_store_main_surfaces();
       u32 v = (arg & 0xff00ff00) | ((arg & 0xff) << 16) | ((arg >> 16) & 0xff);
       if (!renderer_hold_label(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v)) ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), v);
       return;
     }
     case m::TEXTURE_READ_SEMAPHORE_RELEASE:
       renderer_flush();
+      renderer_store_main_surfaces();
       ppu::w32(kLabelAddr + reg(m::SET_SEMAPHORE_OFFSET), arg);
       return;
     case m::GET_REPORT:

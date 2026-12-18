@@ -95,6 +95,28 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     return;
   }
   lsa &= kLsSize - 1;
+  if (get && t.vmode == 2) {  // reference run: the same bytes the real run read
+    if (t.vgnext >= t.vgets.size() || t.vgets[t.vgnext].ea != ea || t.vgets[t.vgnext].data.size() != size || t.vgets[t.vgnext].lsa != lsa) {
+      ++t.vmismatch;
+      return;
+    }
+    const Thread::VGet& g = t.vgets[t.vgnext++];
+    const u32 first = std::min(size, kLsSize - lsa);
+    std::memcpy(t.ls + lsa, g.data.data(), first);
+    if (first < size) std::memcpy(t.ls, g.data.data() + first, size - first);
+    note_ls_write(t, lsa, size);
+    return;
+  }
+  if (!get && t.vmode) {  // job self-check: the data written, in order
+    Thread::VPut p;
+    p.ea = ea;
+    p.data.resize(size);
+    const u32 first = std::min(size, kLsSize - lsa);
+    std::memcpy(p.data.data(), t.ls + lsa, first);
+    if (first < size) std::memcpy(p.data.data() + first, t.ls, size - first);
+    t.vputs.push_back(std::move(p));
+    if (t.vmode == 2) return;  // the reference run writes nothing
+  }
   Thread* other = nullptr;
   u32 off = 0;
   u8* mem = resolve_ea(t, ea, size, &other, &off);
@@ -111,6 +133,13 @@ void dma(Thread& t, bool get, u32 lsa, u32 ea, u32 size) {
     std::memcpy(t.ls + lsa, mem, first);
     if (first < size) std::memcpy(t.ls, mem + first, size - first);
     note_ls_write(t, lsa, size);
+    if (t.vmode == 1) {
+      Thread::VGet g;
+      g.ea = ea;
+      g.lsa = lsa;
+      g.data.assign(mem, mem + size);
+      t.vgets.push_back(std::move(g));
+    }
   } else {
     if (other) note_ls_write(*other, off, size);  // PUT into a sibling SPU's local store
     if (first == size && size > 16) {
@@ -191,6 +220,26 @@ void update_tag_stat(Thread& t) {
 
 void mfc_atomic(Thread& t, u32 cmd) {
   u32 line = t.mfc_eal & ~127u, lsb = t.mfc_lsa & 0x3FF80;
+  if (t.vmode == 2) {  // reference run: the real run's atomic results, nothing touches memory
+    const char kind = cmd == MFC_GETLLAR ? 'G' : cmd == MFC_PUTLLC ? 'P' : 'U';
+    if (t.vnext >= t.vatoms.size() || t.vatoms[t.vnext].kind != kind) {
+      ++t.vmismatch;
+      t.atomic_stat = kind == 'P' ? ATOMIC_PUTLLC_FAILURE : ATOMIC_GETLLAR_SUCCESS;
+      t.atomic_valid = true;
+      return;
+    }
+    const Thread::VAtom& a = t.vatoms[t.vnext++];
+    if (kind == 'G') {
+      std::memcpy(t.ls + lsb, a.line, 128);
+      note_ls_write(t, lsb, 128);
+      t.atomic_stat = ATOMIC_GETLLAR_SUCCESS;
+    } else {
+      if (std::memcmp(a.line, t.ls + lsb, 128) != 0) ++t.vmismatch;  // a different line written
+      t.atomic_stat = kind == 'P' ? (a.ok ? ATOMIC_PUTLLC_SUCCESS : ATOMIC_PUTLLC_FAILURE) : ATOMIC_PUTLLUC_SUCCESS;
+    }
+    t.atomic_valid = true;
+    return;
+  }
   u8* mem = resolve_ea(t, line, 128, nullptr, nullptr);
   if (!mem) {
     LOG_E("spu", "SPU %s: atomic command 0x%x on unsupported EA 0x%08x", t.name.c_str(), cmd, t.mfc_eal);
@@ -217,6 +266,12 @@ void mfc_atomic(Thread& t, u32 cmd) {
       }
       std::memcpy(t.ls + lsb, snap, 128);
       note_ls_write(t, lsb, 128);
+      if (t.vmode == 1) {
+        Thread::VAtom a;
+        a.kind = 'G';
+        std::memcpy(a.line, snap, 128);
+        t.vatoms.push_back(a);
+      }
       if (res::watched(line)) res::watch_record('G', t.id, line, true, nullptr, nullptr);
       t.atomic_stat = ATOMIC_GETLLAR_SUCCESS;
       t.atomic_valid = true;
@@ -276,6 +331,13 @@ void mfc_atomic(Thread& t, u32 cmd) {
         t.res_valid = false;
       }
       if (!ok) ++t.putllc_fail_count;
+      if (t.vmode == 1) {
+        Thread::VAtom a;
+        a.kind = 'P';
+        a.ok = ok;
+        std::memcpy(a.line, t.ls + lsb, 128);
+        t.vatoms.push_back(a);
+      }
       if (ok) res::notify();
       if (!ok && trace_on(t, 1)) LOG_I("spu-trace", "%s   PUTLLC failed", t.name.c_str());
       t.atomic_stat = ok ? ATOMIC_PUTLLC_SUCCESS : ATOMIC_PUTLLC_FAILURE;
@@ -284,6 +346,12 @@ void mfc_atomic(Thread& t, u32 cmd) {
     }
     case MFC_PUTLLUC:
     case MFC_PUTQLLUC: {
+      if (t.vmode == 1) {
+        Thread::VAtom a;
+        a.kind = 'U';
+        std::memcpy(a.line, t.ls + lsb, 128);
+        t.vatoms.push_back(a);
+      }
       if (trace_on(t, 1)) LOG_I("spu-trace", "%s pc %05x PUTLLUC ea %08x:%s", t.name.c_str(), t.pc, line, line_diff(mem, t.ls + lsb).c_str());
       {
         res::LineLock lk(line);
@@ -328,7 +396,13 @@ void mfc_command(Thread& t, u32 cmd) {
       dma(t, false, lsa, ea, size);
       return;
     case MFC_SDCRZ: {
-      u8* mem = size ? resolve_ea(t, ea, size, nullptr, nullptr) : nullptr;
+      if (t.vmode && size) {  // job self-check: a write of zeros
+        Thread::VPut p;
+        p.ea = ea;
+        p.data.assign(size, 0);
+        t.vputs.push_back(std::move(p));
+      }
+      u8* mem = size && t.vmode != 2 ? resolve_ea(t, ea, size, nullptr, nullptr) : nullptr;
       if (mem) std::memset(mem, 0, size);
       return;
     }

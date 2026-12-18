@@ -502,6 +502,8 @@ bool window_create(const std::string& title, int w, int h, bool visible) {
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+  wc.hIconSm = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));  // title bar, its own size
   wc.lpszClassName = L"ac4_window";
   RegisterClassExW(&wc);
   RECT r{0, 0, w, h};

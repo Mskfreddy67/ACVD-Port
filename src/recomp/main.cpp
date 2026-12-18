@@ -102,11 +102,14 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     Analysis an(img);
     an.run();
-    // Instruction rewrites (--patches FILE, any command, after analysis: they change immediates
-    // only, never control flow; the emitter reads instruction words from the image). Lines:
+    // Instruction rewrites (--patches FILE, any command, after analysis; the emitter reads
+    // instruction words from the image). Lines:
     //   imm <function entry> addis|lis <old> <new> <count>   [# comment]
     // rewrite the 16-bit immediate of every addis (rA != 0) or lis (rA == 0) in the function whose
     // immediate is <old>; the number of matches must be <count>.
+    //   word <address> <old word> <new word>   [# comment]
+    // replace one instruction word; the old word must match (another game version fails loudly).
+    // The analysis ran before, so a replaced branch only leaves its target label unused.
     for (int i = 3; i + 1 < argc; ++i) {
       if (std::string(argv[i]) != "--patches") continue;
       std::vector<u8> raw = ac4::read_file(argv[i + 1]);
@@ -118,6 +121,16 @@ int main(int argc, char** argv) {
         std::istringstream ls(line);
         std::string kind, fn, mn, o, v, cnt;
         if (!(ls >> kind)) continue;
+        if (kind == "word") {
+          if (!(ls >> fn >> o >> v)) throw std::runtime_error("bad patch line: " + line);
+          u32 at = parse_u32(fn.c_str());
+          if (!img.mapped(at, 4) || img.r32(at) != parse_u32(o.c_str()))
+            throw std::runtime_error(ac4::strprintf("patch: word at 0x%08x is not 0x%s (another game version?)", at, o.c_str() + (o.rfind("0x", 0) == 0 ? 2 : 0)));
+          img.patch32(at, parse_u32(o.c_str()), parse_u32(v.c_str()));
+          ++rules;
+          ++words;
+          continue;
+        }
         if (kind != "imm" || !(ls >> fn >> mn >> o >> v >> cnt) || (mn != "addis" && mn != "lis"))
           throw std::runtime_error("bad patch line: " + line);
         u32 entry = parse_u32(fn.c_str()), old_imm = parse_u32(o.c_str()), new_imm = parse_u32(v.c_str());

@@ -38,6 +38,7 @@
 
 #include <immintrin.h>
 
+#include "runtime/ab_switch.h"
 #include "runtime/log.h"
 #include "spu/spu_ops.h"
 
@@ -73,7 +74,7 @@ bool enabled() {
     const char* e = std::getenv("ACVD_FMOD_NATIVE");
     return !(e && *e && std::atoi(e) == 0);
   }();
-  return on;
+  return on && rt::ab::other_on();
 }
 
 // A routine whose code is checked by hash before the native version runs.

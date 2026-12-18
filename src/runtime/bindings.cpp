@@ -96,19 +96,36 @@ std::vector<u32> g_menu[kControlCount];  // [menu]: in the game's menus first
 std::atomic<double> g_sensitivity_x{1.0}, g_sensitivity_y{1.0};
 std::atomic<bool> g_invert_x{false}, g_invert_y{false};
 std::atomic<MouseMode> g_mouse_mode{MouseMode::Stick};
+std::atomic<double> g_mouse_deadzone{0.2}, g_mouse_curve{0.65};
 std::chrono::steady_clock::time_point g_wheel_up_until, g_wheel_down_until;
 // The mouse as the right stick: the deflection the game's last read got (-1..1 per axis), and when.
 double g_mouse_rx = 0, g_mouse_ry = 0;
 std::chrono::steady_clock::time_point g_mouse_read;
-// Counts per second (times the sensitivity) that deflect the stick fully, and the deflection the
-// slowest movement gets (the game's dead zone swallows less).
-constexpr double kMouseFullSpeed = 1500.0, kMouseMinDeflect = 0.2;
+// Counts per second (times the sensitivity) that deflect the stick fully.
+constexpr double kMouseFullSpeed = 1500.0;
 
-double mouse_deflect(double counts_per_s, double sensitivity) {
-  const double m = std::min(1.0, std::abs(counts_per_s) * sensitivity / kMouseFullSpeed);
-  if (m < 1e-3) return 0.0;
-  const double d = kMouseMinDeflect + (1.0 - kMouseMinDeflect) * m;
-  return counts_per_s < 0 ? -d : d;
+// The mouse's velocity (counts/s, sensitivities applied) as a right-stick deflection. Taken as one
+// vector, so a diagonal keeps its direction instead of each axis saturating on its own; its length
+// goes through the curve and starts at the dead-zone floor. An axis that carries a real part of the
+// movement (a quarter or more) gets at least the floor, so it is not lost in the game's per-axis
+// dead zone; a stray small component stays small, so a sideways sweep does not drift up or down.
+// After OveredV's map_vector_to_stick (port/acv_input.cpp, MIT), simplified.
+void mouse_stick(double vx, double vy, double* rx, double* ry) {
+  const double len = std::hypot(vx, vy) / kMouseFullSpeed;
+  *rx = *ry = 0;
+  if (len < 1e-3) return;
+  const double dz = g_mouse_deadzone.load(std::memory_order_relaxed), curve = g_mouse_curve.load(std::memory_order_relaxed);
+  const double d = dz + (1.0 - dz) * std::pow(std::min(1.0, len), curve);
+  const double ux = vx / (len * kMouseFullSpeed), uy = vy / (len * kMouseFullSpeed);
+  auto axis = [&](double u) {
+    double a = u * d;
+    if (std::abs(u) >= 0.25 && std::abs(a) < dz) a = u < 0 ? -dz : dz;
+    return a;
+  };
+  *rx = axis(ux);
+  *ry = axis(uy);
+  const double out = std::hypot(*rx, *ry);
+  if (out > 1.0) *rx /= out, *ry /= out;
 }
 
 std::string trim(std::string s) {
@@ -206,6 +223,15 @@ void load(const ac4::Ini& ini) {
     if (equal_ci(trim(*v), "camera")) m.mode = MouseMode::Camera;
     else if (!equal_ci(trim(*v), "stick")) LOG_W("input", "settings [mouse] mode '%s' ignored (use stick or camera)", v->c_str());
   }
+  auto unit = [&](const char* key, double lo, double hi, double* out) {
+    if (auto v = ini.get("mouse", key)) {
+      double x = std::atof(v->c_str());
+      if (x >= lo && x <= hi) *out = x;
+      else LOG_W("input", "settings [mouse] %s '%s' ignored (use %.2f to %.2f)", key, v->c_str(), lo, hi);
+    }
+  };
+  unit("deadzone", 0.0, 0.6, &m.deadzone);
+  unit("curve", 0.3, 1.5, &m.curve);
   set_mouse(m);
   size_t bound = 0;
   std::string bound_list, unbound_list;
@@ -222,9 +248,9 @@ void load(const ac4::Ini& ini) {
       }
     }
   }
-  LOG_I("input", "keyboard/mouse: %zu of %zu controls bound; mouse as the %s, sensitivity %.3f x, %.3f y%s%s", bound, kControlCount,
-        m.mode == MouseMode::Camera ? "camera" : "right stick", m.sensitivity_x, m.sensitivity_y, m.invert_x ? ", X inverted" : "",
-        m.invert_y ? ", Y inverted" : "");
+  LOG_I("input", "keyboard/mouse: %zu of %zu controls bound; mouse as the %s, sensitivity %.3f x, %.3f y, dead zone %.2f, curve %.2f%s%s",
+        bound, kControlCount, m.mode == MouseMode::Camera ? "camera" : "right stick", m.sensitivity_x, m.sensitivity_y, m.deadzone, m.curve,
+        m.invert_x ? ", X inverted" : "", m.invert_y ? ", Y inverted" : "");
   LOG_I("input", "key map: %zu bound controls:%s", bound, bound_list.c_str());
   LOG_I("input", "key map: %zu unbound controls:%s", kControlCount - bound, unbound_list.c_str());
 }
@@ -247,6 +273,8 @@ void store(ac4::Ini& ini) {
   ini.set("mouse", "invert_x", g_invert_x.load() ? "true" : "false");
   ini.set("mouse", "invert_y", g_invert_y.load() ? "true" : "false");
   ini.set("mouse", "mode", mouse_mode_name(g_mouse_mode.load()));
+  ini.set("mouse", "deadzone", ac4::strprintf("%.2f", g_mouse_deadzone.load()));
+  ini.set("mouse", "curve", ac4::strprintf("%.2f", g_mouse_curve.load()));
 }
 
 std::vector<u32> get(size_t c, Layer l) {
@@ -342,8 +370,8 @@ PadOut sample(bool deliver) {
     const double dt = std::clamp(std::chrono::duration<double>(now - g_mouse_read).count(), 0.004, 0.25);
     g_mouse_read = now;
     if (input_mouse_captured()) {
-      g_mouse_rx = mouse_deflect(double(dx) / dt, g_sensitivity_x.load(std::memory_order_relaxed));
-      g_mouse_ry = mouse_deflect(double(dy) / dt, g_sensitivity_y.load(std::memory_order_relaxed));
+      mouse_stick(double(dx) / dt * g_sensitivity_x.load(std::memory_order_relaxed),
+                  double(dy) / dt * g_sensitivity_y.load(std::memory_order_relaxed), &g_mouse_rx, &g_mouse_ry);
       if (g_invert_x.load(std::memory_order_relaxed)) g_mouse_rx = -g_mouse_rx;
       if (g_invert_y.load(std::memory_order_relaxed)) g_mouse_ry = -g_mouse_ry;
     } else {
@@ -384,7 +412,8 @@ std::string mission_button(size_t c) {
 MouseSettings mouse() {
   return {g_sensitivity_x.load(std::memory_order_relaxed), g_sensitivity_y.load(std::memory_order_relaxed),
           g_invert_x.load(std::memory_order_relaxed), g_invert_y.load(std::memory_order_relaxed),
-          g_mouse_mode.load(std::memory_order_relaxed)};
+          g_mouse_mode.load(std::memory_order_relaxed), g_mouse_deadzone.load(std::memory_order_relaxed),
+          g_mouse_curve.load(std::memory_order_relaxed)};
 }
 
 void set_mouse(const MouseSettings& m) {
@@ -393,6 +422,8 @@ void set_mouse(const MouseSettings& m) {
   g_invert_x = m.invert_x;
   g_invert_y = m.invert_y;
   g_mouse_mode = m.mode;
+  g_mouse_deadzone = m.deadzone;
+  g_mouse_curve = m.curve;
 }
 
 }  // namespace rt::bindings

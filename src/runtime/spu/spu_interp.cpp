@@ -23,8 +23,10 @@
 #include "runtime/log.h"
 #include "runtime/lv2/lv2.h"
 #include "runtime/spu/edge_native.h"
+#include "runtime/spu/ring_native.h"
 #include "runtime/spu/fmod_native.h"
 #include "runtime/audio_prio.h"
+#include "runtime/spu/jq_native.h"
 #include "runtime/spu/spu.h"
 #include "spu/spu_gen.h"
 #include "spu/spu_isa.h"
@@ -377,6 +379,58 @@ void pin_kernel0(const Thread& t) {
         t.name.c_str(), mine[0], core, eff, mine.size(), others.size(), a, b, c);
 }
 
+// FMOD's SPU mixer thread on the fast cores (hybrid CPUs only; ACVD_FMOD_PCORE=0 leaves it to
+// Windows, which tends to put it on the E-cores: a calm mix round took 3.5 ms there and 1.3 ms on
+// a P-core, and in heavy combat the thread has no headroom, notes/findings.md 2026-12-13 / 17).
+// Any logical processor of the fastest class except the last core, which kernel 0 keeps; no core
+// is reserved for FMOD (that cost a fifth of the arena's frames). Also which logical processors
+// are E-cores, for the share logged by fmod_core_sample.
+u8 s_slow_cpu[64];  // by logical processor number; written once, before the samples
+
+void place_fmod(const Thread& t) {
+  ULONG len = 0;
+  GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+  std::vector<u8> buf(len);
+  auto* info = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data());
+  if (!len || !GetSystemCpuSetInformation(info, len, &len, GetCurrentProcess(), 0)) return;
+  std::vector<const SYSTEM_CPU_SET_INFORMATION*> sets;
+  u8 eff = 0, low = 255, core = 0;
+  for (ULONG off = 0; off < len;) {
+    const auto* s = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+    if (s->Type == CpuSetInformation) {
+      sets.push_back(s);
+      eff = std::max(eff, s->CpuSet.EfficiencyClass), low = std::min(low, s->CpuSet.EfficiencyClass);
+    }
+    off += s->Size;
+  }
+  if (eff == low) return;  // one core type
+  for (const auto* s : sets)
+    if (s->CpuSet.EfficiencyClass == eff) core = std::max(core, s->CpuSet.CoreIndex);
+  std::vector<ULONG> fast;
+  for (const auto* s : sets) {
+    if (s->CpuSet.LogicalProcessorIndex < 64) s_slow_cpu[s->CpuSet.LogicalProcessorIndex] = s->CpuSet.EfficiencyClass != eff;
+    if (s->CpuSet.EfficiencyClass == eff && s->CpuSet.CoreIndex != core) fast.push_back(s->CpuSet.Id);
+  }
+  const char* e = std::getenv("ACVD_FMOD_PCORE");
+  if ((e && *e && std::atoi(e) == 0) || fast.empty()) return;
+  const bool ok = SetThreadSelectedCpuSets(GetCurrentThread(), fast.data(), ULONG(fast.size())) != 0;
+  LOG_I("spu", "%s: on the fast cores (%zu logical processors, ok %d; ACVD_FMOD_PCORE=0 turns it off)", t.name.c_str(), fast.size(), ok);
+}
+
+// Every 1024 chunk runs of FMOD's SPU thread: which kind of core it is on; logged every 5 s.
+void fmod_core_sample() {
+  static u32 slow = 0, all = 0;  // one thread
+  static u64 next = 0;
+  const DWORD cpu = GetCurrentProcessorNumber();
+  slow += cpu < 64 && s_slow_cpu[cpu];
+  ++all;
+  const u64 now = lv2::system_time_us();
+  if (now < next) return;
+  if (next) LOG_I("spu", "FMOD SPU thread: %u%% of its work on E-cores (%u samples)", slow * 100 / all, all);
+  next = now + 5'000'000;
+  slow = all = 0;
+}
+
 }  // namespace
 
 void interpret(Thread& t) {
@@ -384,10 +438,12 @@ void interpret(Thread& t) {
   // thread (spu_facts.md §3.8). Recompiled code runs on the same thread.
   _mm_setcsr(_mm_getcsr() | 0xE040);
   pin_kernel0(t);
-  if (t.name == "CellSpursKernel0") {  // FMOD's SPURS instance (1 SPU): its mixer task (audio_prio.h)
+  const bool fmod_thread = t.name == "CellSpursKernel0";
+  if (fmod_thread) {  // FMOD's SPURS instance (1 SPU): its mixer task (audio_prio.h)
     thread_local bool raised = false;
     if (!raised) {
       raised = true;
+      place_fmod(t);
       if (raise_audio_thread(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
         LOG_I("spu", "%s: above normal priority, no power throttling (ACVD_AUDIO_PRIO=0 turns it off)", t.name.c_str());
     }
@@ -420,11 +476,19 @@ void interpret(Thread& t) {
       t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
       continue;
     }
-    if (t.pc == kTrySyncPc) trysync_wait(t);
+    if (t.pc == jq::kPushPc && jq::push(t)) continue;  // an Edge job went to the host threads
+    if (t.pc == kTrySyncPc) {
+      if (jq::trysync_busy(t)) continue;
+      trysync_wait(t);
+    }
     if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
     if ((t.pc == fmod::kMix8Pc || t.pc == fmod::kLowpassPc) && fmod::call(t)) continue;  // FMOD code ran natively and returned
+    if ((t.pc == ring::kLoopPc || t.pc == ring::kReturnPc) && ring::call(t)) continue;  // a render ring command fetched natively
     const spu_gen::Chunk* c = lookup(t, t.pc);
-    if ((++runs & 1023) == 0) t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+    if ((++runs & 1023) == 0) {
+      t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);
+      if (fmod_thread) fmod_core_sample();
+    }
     if (c) {
       ++t.compiled_runs;
       bump(t.total_inst_count, 100);
@@ -434,6 +498,12 @@ void interpret(Thread& t) {
       if (!interpret_block(t, 4096)) return;
     }
   }
+}
+
+bool step(Thread& t) {
+  if (!t.no_native && edge::candidate(t.pc) && edge::call(t)) return true;
+  const spu_gen::Chunk* c = lookup(t, t.pc);
+  return c ? c->fn(t) : interpret_block(t, 4096);
 }
 
 bool run_to(Thread& t, u32 stop_pc, u64 max_blocks) {

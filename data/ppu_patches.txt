@@ -1,0 +1,8 @@
+# acvd-recomp --patches data/ppu_patches.txt: instruction rewrites made before the code is emitted.
+#   imm <function entry> addis|lis <old> <new> <count>
+#   word <address> <old word> <new word>      (the old word must match, else the emit stops)
+#
+# Trophy check (f_0091f410): the game checks the trophy data after the call to 0x01a4b2d4 and, when
+# the check fails (the port has no trophy data), shows dialog 30004 and stops. The branch
+# "bc 12,30,0x0091f464" (beq cr7, to the dialog code) becomes a nop: the failure path is never taken.
+word 0x0091f434 0x419e0030 0x60000000

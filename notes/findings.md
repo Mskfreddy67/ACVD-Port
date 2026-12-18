@@ -1205,3 +1205,490 @@ P-cores), -112250 (+ per-chunk profile), -113719 (+ decrementer delay loop skipp
   `--fmod-selftest`: 1870 calls, 657 native (126 with exponent 255 forced), 0 differ; with the d
   flip removed 280 differ. Microbenchmark, 8 ch x 256 frames: SPU code 123 us, native 15 us (x8).
 - Not yet measured in game (the user runs the battle). Binary: `local/build/release/acvd_lps.exe`.
+
+## Rendered surfaces read by RSX transfers; black AC still open (2026-12-14)
+Diagnostics: `local/diag/blackac_diag_with_fix.patch` + `blackac_diag.h` (SPU DMA from surfaces,
+RSX transfers from surfaces, all-zero textures, textures of draws that sample a cube, a write
+watch on given addresses).
+- The DXT1 cubes the AC samples in the arena and garage (0xc3c87280, 0xc6ea6580, 0xc670ad00) are
+  ordinary loaded data (49-54k of 64k bytes nonzero), not built from rendered pixels. No SPU DMA
+  reads a rendered surface.
+- NV3089 copies from rendered surfaces: 0xc2ff0000 (A8R8G8B8, rendered as 256x256, 128x128 and
+  64x64) into 0xc3b4b280, 0xc3bab280, 0xc3bcf280.. (eight 64x64), 0xc3c17280, 0xc47eb000; and
+  0xc389de00 (512x256) into 0xc391de00. Those textures were all zero: the copy read guest memory,
+  and rendered pixels never reach it. FIXED (b7ef1c2): `renderer_surface_read` stores the
+  surface first (synchronous readback, once per rendering), as OveredV's patch 0032 does. After
+  the fix the load-time copies are nonzero. Likely paint, decal and emblem images: the user should
+  check emblems and the AC's decals.
+- The AC is still dark in the arena (screenshot `local/testuser/shots/arena_fix.png`). Its material
+  program 0x03b33f01 (garage) samples: t0 0x88 1024x512, t1/t2/t13 DXT1 1024x512, t3 0x85 1x1 at
+  0xc39bcd00 (all zero, never written by SPU, RSX or a surface: the engine's own constant, probably
+  meant to be 0), t6 DXT1 512x256, t8 the rendered 128x128 cube (assembled, 6bc523d), t10/t11/t12
+  rendered 1280x720 / 640x360 surfaces (light buffers). The arena programs (0x03af..-0x03b3..) sample
+  t8 = a 32x32 A8R8G8B8 cube at 0xc2610000, a render target, plus t10-t12 surfaces.
+  Next: frame dump of an arena frame (`local/diag/frame_dump.patch`), the AC's draw: check the
+  32x32 cube at 0xc2610000 (the garage fix assembles cubes from face surfaces; is this one
+  complete?) and the light buffers t10-t12 at the AC's pixels.
+
+## 2026-12-14: busiest threads in the perf log; arena frame dump for the black AC
+- The 5-s perf line's "busiest threads" (was always "-") now lists the host threads by CPU use,
+  as a share of one logical processor (src/runtime/main.cpp busiest_threads; threads are named
+  ppu:, spu:, rsx-...). Arena (run 20261214-193947, ~13 fps with other load): DLSpursManager
+  kernel 0 96-99%, kernels 1-3 90-92%, rsx-fifo 44-49%, CellSpursKernel0 (FMOD) 33-39%,
+  rsx-submit 16-19%, ppu:DrawThread 13%, ppu:main_thread 10-12%. The four HighGraphics SPU
+  kernels are saturated and nothing else is: the frame rate (and its drop with many objects) is
+  the SPU job pipeline, with kernel 0 the serial part, as the 2026-12-12 profile found.
+- Frame dump (local/diag/frame_dump_textures.patch: per-draw textures, a PNG of every rendered
+  surface the frame samples; trigger: create local/testuser/dumpframe). Arena material draws
+  sample t8 the 32x32 environment cube (all faces assembled, real content), t10/t12 640x360
+  surfaces that are uniformly white (0x2660000, 0x3260000: shadow / light factor 1), t11 the
+  1280x720 normal buffer (correct). t3 = the zero 1x1 at 0xc39bcd00 is used by 1145 draws of the
+  frame, terrain included, so it is not what darkens the AC. Next for the black AC: dump the AC
+  draw's fragment program (dump_shaders) and its constants (paint colours).
+- One crash in this session: host 0xc0000005 in nvwgf2umx.dll (NVIDIA driver) at 257 s, while the
+  sortie loaded (run 20261214-193225); the same run repeated did not crash.
+
+## 2026-12-14: native render ring iteration on kernel 0 (src/runtime/spu/ring_native.cpp)
+- Hook at 0x5420 (loop head) and 0x56f8 (return from the handlers' post call; the chunk there
+  contains the loop, so 0x5420 alone is not reached every iteration). Code checked by hash
+  (0x5420-0x554c 0xdda5a22bbb49aaa7, 0x56f8-0x5700 0xe6261d293e34b112; the same in all 24 LS
+  snapshots in local/diag).
+- When LS 0x16a00 (the producer line copy from the last GETLLAR) shows producer != consumer, the
+  iteration runs natively without the GETLLAR and the PUTLLC of the unchanged line; GET of the
+  command block, consumer += 16, tag-9 wait, PUT of the consumer and the jump-table dispatch go
+  through the same channels; registers end as the SPU code's. Otherwise the SPU code runs.
+- ACVD_RING_CHECK=1 (SPU code, then the native iteration from the same state; the fresh line copy
+  is put in after r53-r55 are read, as the SPU code reads it before its GETLLAR; the fetched
+  block's other quadwords are excluded: the PPU writes later commands there between the two GETs):
+  4.06M iterations, 0 differ (run 20261214-200934).
+- Arena without the check (run 20261214-201534): 14.7-15.1 fps with 58-62% machine CPU from other
+  programs (not a clean A/B); sound 0 underruns / 0 missed; no errors. The user checks the FPS in
+  a mission.
+
+## 2026-12-14: mission crash (device removed) from the surface store before RSX transfers
+- User run 20261214-202348: entering a story mission (~164 s) logged "a rendered surface could not
+  be read back for an RSX transfer", then "the D3D11 device was removed (reason 0x887a0020)",
+  black screen, and a host 0xc0000005 at 178 s after "texture creation failed".
+- Cause: renderer_surface_read (b7ef1c2) wrote the surface's rows at the transfer's pitch over
+  the whole surface height: a transfer with another pitch overwrote guest memory past the
+  surface (vertex / command data), and the GPU faulted. The earlier nvwgf2umx.dll crash while a
+  sortie loaded (run 20261214-193225) was probably the same.
+- Fix: surfaces keep the pitch they were rendered with (SET_SURFACE_PITCH_A-D); only the bytes
+  the transfer reads are stored, at that pitch; only A8R8G8B8 surfaces (R8G8B8A8 storage) rendered
+  in the last two frames (an older surface's memory may hold newer data). Waiting for the user's
+  mission run.
+- The pitch fix did not help (user run 20261214-203033): again "could not be read back", device
+  removed (0x887a0020) on entering the mission, crash at 99 s. The read-back itself is the
+  trigger. call_sync ran it on the FIFO thread with the immediate context (after finish()); now it
+  runs on the submission thread through rec().call + finish(). Until that is checked in a mission,
+  the store is off by default (ACVD_SURFACE_STORE=1 turns it on): no transfer reads rendered
+  pixels again, as before b7ef1c2.
+
+## 2026-12-15: AC4 system dialogs; mouse control in other ports
+
+- Which runtime windows Verdict Day reaches (all 577 runs in `local/runs`): only cellOskDialog
+  (Pilot Name, AC Name, Team Name) and the runtime's own "Finish Setup? / Saving pilot profile..."
+  around the first GAME20C8 AutoSave2. The game saves with AutoSave2/AutoLoad2 only; the save
+  lists, overwrite/delete questions and save messages (cellSaveDataList*/Fixed*/Delete) are never
+  called. The game draws its own CAUTION / CONFIRM / NOTICE windows (sign-in, autosave notice,
+  "Start the game with these settings?", "Create new paint data?") and its own save icon.
+- 24b7e1d: the first-save question and progress window are gone (they duplicated the game's own).
+  Fresh test profile (saves set aside and restored): Setup, emblem, pilot name, and six silent
+  AutoSave2 saves committed. The run did not reach the GAME20C8 save: the Team Menu's team emblem
+  does not stick offline (the emblem previews stay empty; the 2026-12-09 run also looped there).
+- 718e578: the text entry (needed: the game takes the name from it) and the unused save windows are
+  drawn like the game's windows (band between orange rules, blue heading, OK / Cancel). A typed
+  name reaches the game (cellOskDialog result 0). The two-line key hint was not seen on screen.
+- Mouse, OveredV (ACV, MIT): `port/acv_input.*` and `port/acv_ui_mouse.*`. Two aim modes: Direct
+  stick (velocity → stick with deadzone 0.30 and gamma 0.62) and Chase reticle (the mouse moves a
+  turn target in 1280x720; the stick deflection grows with its offset and drains as the camera
+  turns, tied to the game's lock-sight reticle); zoom-scaled sensitivity, separate Y scale; mouse
+  in menus by reading the game's DRB CMenuDialog widget rects from guest memory (hover, click,
+  wheel, sliders, < > steppers); hardware cursor; F2 capture, Esc / L3+R3 overlay.
+- Mouse, GrayRats (ACV X360, GPL-3.0, ideas only): the SDK's synthetic controller, mouse = right
+  stick, F8 toggles capture, Escape releases first; no in-menu mouse.
+- Ours (`src/runtime/bindings.cpp`): mouse = right stick by speed (linear, 0.2 minimum deflection,
+  full at 1500 counts/s); `[mouse] mode = camera` is stored and shown in PC SETTINGS but nothing
+  reads it; no mouse in the game's menus.
+
+## 2026-12-15: mouse curve; the game's icon
+
+- d5f46d9: mouse → right stick as one vector: curve 0.65 on its speed from a 0.2 dead-zone floor,
+  the floor only on an axis carrying ≥ 25% of the movement ([mouse] deadzone, curve). Stronger
+  slow aim (300 counts/s: 0.36 → 0.48), diagonals keep direction, a sideways sweep with small
+  drift no longer tilts the view (vertical 0.23 → 0.05). Not yet felt in play: user to check.
+- eac64e6: tools/make_icon.ps1 makes local/acvd.ico from PS3_GAME/ICON0.PNG; the build embeds it
+  when present. GDI+'s Icon class reads PNG entries below 256 px as noise, hence DIB entries there.
+
+## 2026-12-15: launcher back, for Verdict Day; what still blocks a release
+
+- src/launcher and src/prep restored from AC4's history (5710a71^) and made Verdict Day only:
+  disc BLUS31194 01.00 (EU BLES01898 refused with a reason), EBOOT.elf checked by SHA-256
+  (58242fdd..., 31446192 bytes; EBOOT.BIN d832c502...), 11 modules (libspurs_jq added at
+  0x0c800000), flashATRAC.pic and flashMP3.pic (adbd9934..., 69695 bytes). The Game update
+  (regulation) row is gone. Names: ACVD-Launcher.exe, acvd-prep/-recomp/-spurecomp, acvd.exe,
+  data/ppu_hooks.txt, Saved Games\ARMORED CORE VERDICT DAY, "ACVD Port" in Local AppData.
+  acvd-prep import checked on the real disc and EBOOT (a wrong EBOOT is refused); the modules
+  were not at hand (no decrypted .prx left), so a full import was not run. The launcher's window
+  was not opened.
+- Blockers for a release (the launcher regenerates everything on the player's PC):
+  1. Fresh `acvd-recomp emit` differs from local/gen/ppu in 11 files: 10 are diagnostics only
+     (probes; 221 line endings), but ppu_gen_100 carries a hand edit that changes behaviour, the
+     trophy-check bypass in f_0091f410 (dialog 30004). It must become a recompiler patch rule
+     (today's --patches rewrites immediates only) or an HLE fix.
+  2. No data/spu_manifest.txt for Verdict Day: a fresh setup runs all SPU code in the interpreter.
+     acvd-recomp/gen_spu_manifest.py exists, untested (no working python here).
+  3. No data/shader_manifest.txt: shaders compile while playing.
+  4. DONE (2026-12-15): the SDATA keys are no longer in src/runtime/sdata.cpp; the player puts
+     them into keys.txt (<data>\config\ or next to acvd.exe, README). They are still in the git
+     history: rewritten 2026-12-15 (filter-branch, force-pushed main and
+     fix/3d-scene-jq-setjmp). Still on GitHub: PR #1 and #2 refs and the fork
+     WhoseverPainter/ACVD-Port (only GitHub support / the fork owner can remove those).
+
+## 2026-12-15: user's play run on test/unconfirmed (run 20261215-091344, 25 min, 6 sorties)
+
+- Combat: 23.9 fps mean over 209 five-second windows, min 5-s 14.9, ~15.7 fps 1% low (mean p99
+  64 ms); 41 frames >= 100 ms, worst 1.64 s. Menus 60 fps. Machine CPU 58-80% in combat with
+  ~20% from other programs.
+- Sound: the game printed "LIBAUDIO DROPOUT" 4116 times, almost all in combat. Host side clean
+  (0 underruns); the game's writer misses blocks in bursts (late/missed up to 120/81 per 5 s) when
+  FMOD's SPURS kernel (spu:CellSpursKernel0) reaches 80-93%: the known FMOD SPU saturation
+  (roadmap T/M), not a new fault. Earlier runs: 0-3608 per run.
+- Crash at 1488 s in the garage (Assemble, 112 s after entering, while AcModelResource threads
+  loaded parts): DrawThread, guest read at 0x8 in f_01172f4c (r3 = 0), backtrace 010c0ae0
+  010c1084 00496e40 00f69828 00f6b678. Not seen in any earlier run.
+- The watchdog's "5s BLACK SCREEN DUMP" fired 290 times in this run: diagnostic noise to remove.
+- Run 20261215-095110 (after the garage guard, 14db4e9): the guard never fired (0 "null this");
+  the game crashed at 250 s in a sortie: the D3D11 device was removed (0x887a0006 DEVICE_HUNG),
+  then renderer.cpp feedback_copy read a null srv. All three device removals ever (20261214-
+  202348, -203033 with ACVD_SURFACE_STORE on, and this one without it) came with the native render
+  ring on; none in the many sortie runs before it. The "16-bit depth sampled" warning follows the
+  removal in all three (a consequence). Suspect: the ring (d9562e0). Next: play with
+  ACVD_RING_NATIVE=0 (local\run_ring_off.bat) for a long session. 1b9dad7: a removed device now
+  ends the game with a message box instead of a crash.
+- Run 20261215-102537 (17 min, 4 sorties; the ring was ON: "in use" in the log, so not the
+  ring-off test): no device removal, no errors. Combat 22.8 fps mean, min 5-s 9.9, ~14.6 1% low,
+  101 frames >= 100 ms; 3832 LIBAUDIO DROPOUT lines.
+- DIAG transfer-reads-surface (patch local/diag/diag_transfer_reads_surface.patch, removed): RSX
+  transfers read rendered surfaces in only 4 shapes, all small A8R8G8B8 colour surfaces (a
+  256/128/64 chain at 0xc2ff0000, 512x256 at 0xc389de00), none a depth buffer. Effects seen
+  through objects are therefore not a stale-depth transfer. Next suspect: pixel-count reports
+  (~90 per combat frame), which games use to hide glows behind objects.
+
+## 2026-12-15: SPU sampler in combat: the workers are the bottleneck now, not kernel 0
+- Sampler (local/diag/k0_sampler_diag.patch, removed): a host thread looks at the four graphics
+  SPURS kernels ~1200 times a second (t.pc by 16 bytes, t.wait_ch); no timing in the SPU threads.
+  User's run 20261215-145021, story mission, combat 93-190 s (11-26 fps), 19 five-second windows.
+- Kernel 0: 63% of samples at 0x13360, the TrySync wait (step 2's read-only wait): it waits for
+  the workers. Ring loop and handlers (0x5430, 0x37b0, 0x54xx, 0xa9xx, 0x8280) ~15%, channels 1.6%.
+  On 2026-12-12 the TrySync wait was 17%: the ring and Edge natives moved the bottleneck.
+  ("busiest threads" shows kernel 0 at 98% because that wait spins.)
+- Workers (kernels 1-3, the same in all three): waiting for work (ch0) ~17%. By Edge job function,
+  slot A (LS 0x7c00) + slot B (0x34300):
+  cull triangle loop +0x540C (0xd000 + 0x39700) ~20%; SkinVertexes +0x8060 (native) ~13%;
+  +0x69F0/+0x6A08 (0xe600 + 0x3ad00) ~6%; DecompressVertexes +0x7580 (0xf180 + 0x3b880) ~4.6%;
+  TransformVertexesForCull +0x45E0 (native) ~4.4%; +0x6768 (0xe360 + 0x3aa60) ~3.9%; JobQueue
+  module and kernel (0x4830, 0x3770, 0x5d10, 0x340) ~3%; NormalizeUniformTable (native) below
+  0.5%; the rest (~28%) in chunks under 0.5% each.
+- Next FPS step: a native cull triangle loop (the largest piece of worker time not yet native).
+
+## 2026-12-15: native Edge cull triangle loop (a2e36c2), user's run 20261215-152232
+- `edge_native.cpp` cull(): the loop of edgeGeomCullTriangles after its transform (+0x540C /
+  +0x4AE0 up to the call of +0x190), mode 1-3, ctx[0x140] != 5. Read off the disassembly (stage
+  analysis of the software-pipelined loop: index loads, decision, packing/stores two groups
+  apart). --edge-selftest: 6M triangles, 0 differ (whole LS + r0/r1/r3/r4/r80/r81); a broken
+  backface test is caught at once. ~4x faster than the recompiled code (plain numbers).
+- Run 20261215-152232 (40 min, 8 sorties, other programs 12% CPU): 33.5M native calls, 0 left to
+  the SPU code (the +0x5020 loop never ran). Sortie windows (5 s, 3-31 fps): mean 25.8 fps, p10
+  19.5, min 15.1, 26 frames >= 100 ms; earlier runs today 21.5-23.4 mean, p10 13-18, min 9.9-14.9,
+  36-89 frames >= 100 ms. Sound: port 0 missed 0 per 5 s at the end (was hundreds in combat).
+- The run ended at 2427 s in the game's own panic: "FMOD callback memory allocation failed,
+  HeapId 4133, allocSize 664, FreeSize 34176, MaxFree 508" (fragmented), then DL_PANIC writes to 0
+  (f_012d9928 on MOMainThread). The same panic ended runs 20261214-175806 (36 min) and
+  20261215-134440 (52 min), both before this change: a long-session leak or fragmentation of the
+  FMOD callback heap, not the cull loop. ~10k sys_spu_image_import of FMOD DSP images
+  (0x01c4af80 lowpass_simple: 9752) in the session, no image close logged.
+
+## 2026-12-17: "the sound gets worse with time" (run 20261215-201123, 48 min, 9 sorties)
+- The sound breaks (port 0 missed ~600 of ~940 periods per 5 s, 60% silence) exactly when the
+  FMOD SPURS kernel (host thread spu:CellSpursKernel0) is at 95-99%. In combat it is at 70-80%
+  anyway (menus ~30%, the same at the start and at the end: no growing load, no leak there).
+- Per sortie: missed 160 / 16 / 80 / 48 / 0 / 59 / 7024 / 0 / 18554. Sortie 8 (after the bad 7)
+  was clean, so it is not a steady build-up; sorties 7 and 9 tipped over. Other programs' CPU
+  in combat went from 11-16% (sorties 1-5) to 17-24% (6-9); FMOD SPU in sortie 9: 93-97%.
+- Conclusion: FMOD's SPU work has little headroom in combat; more load from outside (or a
+  heavier mission) pushes it over. Next: profile which FMOD SPU code takes the kernel's time now
+  (the 8x8 mix and lowpass_simple are native already) and move the next piece to native code.
+- Side notes: FileMan creates and destroys an SPU thread group ~37 times a second (#106800
+  connects in the session); teardown frees host threads and ids, nothing found leaking.
+  DIRECT image imports allocate a segment array that only sys_spu_image_close frees (close is
+  not logged, so whether the game closes them is unknown).
+
+## 2026-12-17: worker profile with the native cull loop in (plan step 1)
+- User's run 20261217-142556 with local/diag/k0_sampler_diag.patch (removed again), combat
+  204-276 s, ~15 fps (13-18), other programs ~11% CPU.
+- Workers (kernels 1-3), share of samples by Edge job function (chunk entry, 256-byte bins):
+  skin +0x80xx (native) 13.6%; cull +0x54xx (the native loop now) 6.4% (was ~20%);
+  +0x6A00 5.7%; transform +0x45xx (native) 4.6%; DecompressVertexes +0x75xx 4.5%;
+  +0x6700 3.5%; JobQueue module and kernel ~3%; waiting for work 29% (was 17%); the rest (~28%)
+  in chunks under 0.5% each.
+- Kernel 0: 54% in the TrySync wait at 0x13360 (was 63%).
+- Next: native +0x69F0, then DecompressVertexes, then +0x6768. Each is 3.5-6% of worker time,
+  so one step alone is probably within one mission's FPS spread.
+
+## 2026-12-17: +0x69F0 looked at before writing it natively
+- 0x69F0..0x71F0 (about 520 instructions, three software-pipelined loops; by its bit-count and
+  stream handling most likely DecompressIndexes, not confirmed): integer only, 0 float
+  instructions, 50 SHUFB. spu_ops.h already runs SHUFB and the quadword shifts with SIMD, so a
+  native rewrite would gain far less than the float-heavy cull loop did (estimate 1.3-2x, i.e.
+  ~2% of worker time, under 1% FPS: below the keep criterion). Not written.
+- +0x7580 (DecompressVertexes, 4.5%) has 24 float instructions: a better native candidate.
+
+## 2026-12-17: where the native SkinVertexes spends its time
+- Temporary __rdtsc stage timers, replaying the two saved real calls (local/diag/skin_ls_*.bin)
+  20000 times in --edge-selftest; removed afterwards. Absolute ticks move ~2x with the machine's
+  load and clock, the shares hold.
+- Setup (checks, matrix layout) ~3-4%; the vertex loop ~45-50%; normalizing the tangent and normal
+  tables (second pass: load, byte swap, transpose, store again) ~50%. About 7-10% of the
+  normalized elements take the narrow path (some rows have exponent-255 values).
+- Change to try: normalize each vertex pair inside the skinning loop while it is still in
+  registers (no second load/swap/transpose). Guess: SkinVertexes 25-35% faster, i.e. 3-5% of the
+  workers' time; FPS gain probably under 3%.
+
+## 2026-12-17: normalizing inside the skinning loop is slower (dropped)
+- local/diag/skin_fuse.patch: the skinned normal and tangent of each vertex pair normalized in
+  registers (ACVD_SKIN_FUSE). --edge-selftest: 0 differ with it on and off; a broken variant was
+  caught. Fallbacks from the normalizing step on the two saved calls: none.
+- Replay of the two saved calls, fastest of 20000 calls, ticks, off / on: 816 vertexes
+  43-44k / 56-65k; 276 vertexes 12-13k / 16k. About 30% slower: each vertex pair pays its own
+  sqrt and divide, while the second pass does one for 8 rows. The estimate before (25-35% faster)
+  was wrong. Gaining here would need 4 rows per step and packed d2; the ceiling is small.
+  Reverted.
+
+## 2026-12-17: how much a native JobQueue runner could remove (plan step 4)
+- User's run 20261217-151059, combat 70-106 s and 120-171 s (12-18 fps), sampler with region
+  totals (k0_sampler_diag.patch plus totals by LS below / above 0x7c00; removed again).
+- Workers: SPURS kernel + JobQueue module code (LS < 0x7c00) 17.2%, job code 64.3%, waiting for
+  work 18.0%, other channel waits 0.5%. Other programs ~5% CPU.
+- Kernel 0: 98.6% busy (includes its TrySync wait).
+- Upper bound: all system code gone would shorten a batch by ~20% (17 of 82 busy); kernel 0 waits
+  for the batch about half of its time (54% in the previous run), so at most ~10% more FPS.
+  Realistic 3-7%: a runner still has to fetch jobs, do their DMA and signal completion. The keep
+  criterion for a large change is +8%.
+
+## 2026-12-17: step 7 protocol, read from OveredV's runner (MIT; credit if code or design is used)
+Source: OveredV port/acv_jq_native.c, acv_hook_jq_push / trysync in acv_spu_hooks.c,
+acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addresses differ
+(PushJob2 0x13110, TrySync 0x13360).
+- The push is taken before it reaches the queue: the 256-byte descriptor (eaBinary +4, binary
+  size +8 >> 4, DMA list size +0xA, io +0x14, stack +0x1C >> 4, scratch +0x1E >> 4, list from
+  +0x30) is queued; a host thread stages it as the policy module does (context at LS 0x68D0,
+  input list to 0x12880, descriptor at 0x3F000, r0 = a halt address) and runs the job's compiled
+  entry. The job does its own output DMA.
+- TrySync returns EAGAIN while native jobs are outstanding.
+- Ordering traps they hit: a job may start only within a window of 2 x threads of the oldest
+  unfinished one; output-ring allocations are made in push order (a gate at the allocator); the
+  push returns "full" at ~40 jobs in flight (the game flushes to the RSX only then); the ring
+  record write-back after a failed allocation can undo another job's allocation.
+- Their gain: +30% (Linux), +48-59% (Windows). The ceiling of ~10% in the section above is wrong:
+  it assumed the same 3 workers. A host runner can use more threads than the 3 SPUs, which
+  shortens the batch kernel 0 waits for. How much it gives here is unknown; our 12 threads are
+  already ~50% busy.
+- Next: src/runtime/spu/jq_probe_diag.h (temporary) logs the pushed descriptors in a mission, to
+  check VD's layout and whether only the Edge job is pushed.
+- Probe of the pushes in a mission (run 20261217-151831): ~110k pushes per 5 s (~22k/s), all the
+  EdgeGeometry job (0x01b7fc00, 0xaca0 bytes) on one queue (0x36f1a080), 256-byte descriptors,
+  DMA list 0x40, io <= 0x3a00, scratch <= 0x12a00, no stack size, no out or cache buffers: the
+  shape OveredV's runner accepts. Next probe: the job's entry state (registers, context, input
+  staging).
+- Probe of the job entry in a mission (run 20261217-152331, 1.4M list elements checked, 0
+  differ): the staging is OveredV's. Entry 0x7c00 (slot A) or 0x34300 (slot B); r0 = 0x5838 (into
+  the policy module), r3 = context (0x68d0 / 0x6900), r4 = descriptor (0x3f000 / 0x3f100), r1 =
+  top - 0x60 where top = io + size + scratch + 0x2000, r1 word 1 = space left above sBuffer.
+  Context: +0 ioBuffer (0x12900 here), +0x14 0x20007a10, +0x18 numIoBuffer << 16, +0x1c oBuffer,
+  +0x20 sBuffer = ioBuffer + io, +0x2c eaJobDescriptor = the queue's copy (0x36f1a180 + n*0x100;
+  OveredV passes 0: check that the job does not use it).
+
+## 2026-12-17: step 7, first version of the native job runner (not yet tried in a mission)
+- src/runtime/spu/jq_native.cpp: PushJob2 (kernel 0, LS 0x13110) is answered by the port for the
+  Edge job; 4 host threads stage and run it; TrySync answers EAGAIN while jobs are outstanding;
+  "full" at 40 in flight; a job starts within 2 x threads of the oldest unfinished one; the output
+  ring transaction (VD: LS 0x9b28, same as ACV) is made in push order. Slot A only.
+  ACVD_JQ_NATIVE=0 off, =N threads; local/run_jq_off.bat.
+- Not done: OveredV's ring-wait hook (stale write position; "RSX parked on this job's hole" counts
+  the ring as empty). If the ring fills, the picture may freeze: the log then has "[jq] STALL".
+- Built; headless 60 s with no errors (no 3D there, so no job reached the runner); edge selftest
+  all equal.
+- First mission run with the runner (20261217-154459, m3400 then m3330, the user playing): up to
+  46k jobs/s, failed 0, declined 0, no stall, no errors, "full" ~35/s (of 40k jobs/s). m3330
+  combat (33 windows) mean 20.9 fps against 15.9 (run 151831) and 16.3 (152331) in the same
+  mission without it; the two earlier runs carried probes and were shorter, so not yet an A/B.
+  CPU used by the game 70% (before ~50%). Kernel 0 still 99%. Audio: 333 missed blocks, all in
+  the last 100 s with the FMOD SPU thread at 92-96%; earlier runs without the runner had both
+  fewer (16) and far more (25941).
+- Second run with the runner (20261217-161858, 21 min, five sorties m3600 / m3210 / m3500 /
+  m3730 / m3100): no errors, no failed jobs, no "[jq] STALL", up to 33k jobs/s. Combat mostly
+  22-30 fps; m3730 the heaviest (~18). Audio: 22213 missed blocks, most in sortie m3500
+  (495-700 s, 500-600 of ~980 per 5 s) with FMOD's SPU thread at 95-97% while the machine was at
+  ~60% and the runner carried ~10k jobs/s: FMOD's own mixer is the limit there, as before the
+  runner (run 20261215-201123: 25941).
+
+## 2026-12-17: FMOD's SPU thread on the fast cores (ACVD_FMOD_PCORE, not yet tried in combat)
+- spu_interp.cpp place_fmod: the thread may use any P-core logical processor but kernel 0's core
+  (no core reserved); every 5 s the log has "FMOD SPU thread: N% of its work on E-cores".
+- Headless menu runs of 45 s: with it 0%; with ACVD_FMOD_PCORE=0 0-8%. So at light load Windows
+  already keeps it mostly on P-cores; whether combat pushes it to E-cores, and whether this helps
+  there, the user's run will show. local/run_fmod_pcore_off.bat.
+- First play run with it (20261217-164600, ~20 min): FMOD's thread 0% on E-cores, port 0 missed
+  1719 (the previous run 22213, other missions, so not comparable). Freeze near the end of a
+  sortie (m3700): at ~937 s, just after a cross press, the output went to digital zero and stayed
+  so until the game was closed at 1215 s. The game kept drawing at 30 fps (19.0k jobs/s,
+  constant), FMOD kept delivering blocks on time (missed 0), no errors, no "[jq] STALL", no file
+  reads. Not seen in earlier runs. Cause not found; new in this build: the job runner and the
+  FMOD core choice.
+
+## 2026-12-17: render artifacts from the user's play (screenshots), no frame dump yet
+- A flat T-shaped grey sheet in the sky (story cutscene), solid black smoke with blocky edges,
+  and after a long mission the AC in the Workshop glowing pink. Suspected to share a cause with
+  the black AC (the surfaces the materials and effects sample); not confirmed.
+- Diagnostic in the tree (not committed): local/diag/frame_dump_textures.patch plus F9 as the
+  trigger and colour-target snapshots every 40 draws; output local/testuser/dumpN.
+- Frame dumps of the user's run 20261217-172632 (dump1-5): the solid black shapes appear in the
+  HDR target during the effect particle draws (dump3: draws 1014-1046 on 17b0000, programs
+  0x416b001 / 0x416b181 / 0x416d281 / 0x3af3901 / 0x3b2de01, t1 = the 640x360 effect buffer,
+  mostly exact zero), with blocky edges. Likely NaN (not verified per pixel). Change
+  (ACVD_FP_SAFE, default on; local/run_fp_safe_off.bat): NRM / DIV / DIVSQ / RCP / RSQ / LG2 give
+  numbers where plain HLSL gives NaN or infinity. The pink AC (dump5) is not analysed yet.
+- The user, run 20261217-175221 with ACVD_FP_SAFE on: explosions look right (the black shapes are
+  gone). Hitches during them: 77 frames >= 100 ms in 279 s, mostly while the shaders were
+  compiled again (the helper functions changed every shader's source); later ones (100-195 ms,
+  nothing compiled) at 82-91% machine CPU. The run ended in the F9 dump tool (a destroyed surface
+  kept by pointer, fixed: fr_forget). Committed: the fp_hlsl change.
+- Pink AC (Workshop only, dump5): the HDR scene 1ee0000 already holds the AC in saturated red
+  before the post-processing; the pink halo is the bloom of it. The sky, the ground and the cube
+  map (4840780) look normal. Open: whether this is the AC's chosen paint or a wrong material
+  constant / lookup texture.
+- A tower in missions draws as a flat grey sheet (the user's screenshot of how it should look,
+  2026-12-17). Needs an F9 dump at that spot.
+- Tower (dump7, run 20261217-184905): a cut-out picture on quads in the 17b0000 target (cf 11),
+  its transparent parts drawn solid. The alpha test was switched off for every float target;
+  now only for 32-bit float ones (ACVD_FP16_ALPHA=0: off as before; local/run_fp16_alpha_off.bat).
+  Not yet confirmed in the game. The frame dump now lists alpha state and fragment constants, for
+  the red AC too (dump it once in the right colours and once red).
+- Black AC in a mission (dump8, run 20261217-190715; dump9 = the Workshop, drawn right): the AC
+  is drawn by the forward material programs 0x3b3ac81 / 0x3b15a01 into 17b0000. Their shadow
+  masks (2660000, 3260000: white), normal buffer and environment cube are good, and the fragment
+  constants hold no paint colour. The darkness is in the programs or the vertex stage. F9 now
+  writes each draw's HLSL (vp_*, fp_*) and vertex constants (vc_*); one more dump needed.
+- dump10 (run 20261217-192003, cutscene): the AC's forward material (fp 3b3ac81) multiplies the
+  diffuse texture by interpolant tc[5] (vertex output o12) and others; the vertex program was not
+  usable (all draws' vp files had one name, the last draw overwrote it). Fixed: vp_<draw>.hlsl,
+  and vc_<draw>.txt now ends with the vertex attributes. One more dump needed.
+- dump11 (run 20261217-192713, the same cutscene): the AC vertex program passes attribute v3
+  (4 bytes, "vertex colour") to tc[5]; the fragment program multiplies the diffuse texture by it
+  and squares the result. Its material has no paint colour constants; the Workshop material
+  (fp 3b33f01) has them (constants 6 and 12, with a paint mask in t6). So a black AC in a mission
+  comes from t0 or v3. F9 now also writes level 0 of the DXT textures (raw_*.bin) and the byte
+  ranges of 4-byte attributes (end of vc_*.txt). Needs a dump of the user's own black AC in a
+  mission (the cutscene AC may be black by design).
+- dump13 (run 20261217-193323, the user's AC in a mission): every colour texture of the AC (DXT1,
+  e.g. 0xce070400, 0xce17a180, 0xce956200) holds only the blocks 00000000 ffffffff (black), the
+  normal maps next to them are good, v3 is white. So the baked paint textures are never written.
+  Now in the tree (not committed): a write watch on 0xce070400 and 0xce17a180 (end of
+  renderer.cpp, log lines "texwatch" with the writer's stack as acvd.exe offsets). Also on the way:
+  2026-12-14 "Rendered surfaces read by RSX transfers" (same kind of bake, fixed for NV3089).
+- Run 20261217-195001 (watch): the two AC textures are filled by the SPU program
+  spu_c_74f8e1c5d3a1808a with black blocks, so its input is black. Surface read-back before RSX
+  transfers (renderer_surface_read, off since b1d9094 for a device removal at mission entry) is on
+  by default in the tree for a test (ACVD_SURFACE_STORE=0: off; local/run_surface_store_off.bat).
+  SPU DMA from surfaces does not go through it.
+- Surface read-back on by default did not colour the AC (run 20261217-195739); reverted to off. The textures are written once at load and never again. Added a DIAG in spu_channels (log lines jobdma): the DMA reads of the job before it writes the two textures.
+- Run 20261217-200329 (jobdma): the job only copies main memory 0x32336e60 to the texture; the source already holds the black blocks. Now watched: 0x32336e60 too (writers and file reads).
+- Run 20261217-200856: the buffer 0x32336e60 is reused; SPU program spu_c_d63f19314c4534f7 writes into it shortly before the copy. Now logged: DMA puts of the black blocks into main memory (jobdma ... BLACK) and the writers just before the buffer turns black (texwatch before black).
+- Black blocks come from the game's own CPU recolour of the AC textures: f_0148bf20 (DXT1 blocks from two paint colours), called by f_0148bb90 (0x0148bea0). DIAG: local/gen/spu untouched; local/gen/ppu/ppu_gen_230.cpp calls acvd_diag_paint (original in local/diag/ppu_gen_230.orig; restore after), log lines 'paint'.
+- paint log (run 20261217-202434): every call of f_0148bf20 gets black colours; the code around it (f_013e63cc -> f_0148e1d0 -> f_0148ca68) reads as a DXT compressor, so its source pixels are probably black. DIAG acvd_diag_src at f_013e63cc (ppu_gen_222.cpp, original local/diag/ppu_gen_222.orig), log lines dxtsrc.
+- dxtsrc log (run 20261217-202950): the compressor's source is a stack block, black, filled by f_013d6158 from its R8 image. DIAG moved to the entry of f_013d6158 (log lines compose), caller f_0125e6bc (layer table of the object: pitch, pointer).
+- ROOT CAUSE of the black mission AC (compose log, run 20261217-203457): the game composites the AC texture on the RSX into a main-memory surface (ea 0x38800000 = io 0x00100000), waits for the label and DXT-compresses it on the CPU; our surfaces stay on the host, so it read zeros. FIX: main-location surfaces are stored to guest memory before label/reference writes (renderer_store_main_surfaces, ACVD_MAIN_SURFACE=0 off). TexWatch, jobdma and vfs diagnostics removed; compose hook (ppu_gen_222) still in; paint hook removed.
+- Black AC: confirmed by the user in a mission (run 20261217-204154: 100+ surface stores, composer input nonzero, 0 errors): the AC has its colours.
+- Emblems empty (user screenshot after the black-AC fix). Likely the NV3089 copies from rendered surfaces (2026-12-14: 0xc2ff0000 -> textures, zero without the store). Surface store on by default again (ACVD_SURFACE_STORE=0 off; local/run_surface_store_off.bat); waiting for the user's run. Watch for device removal (the 2026-12-14 reason it was turned off).
+- Emblems: confirmed by the user with the surface store on by default. Next: the pink glowing AC in the workshop (the effect grows with time, user screenshot).
+- Pink AC (user dumps 15 normal / 16, 17 pink, run 20261217-210548): the AC draw (fp 0x3b33f01) has identical fragment constants, the same fp, vertex constants differ only by the camera angle, t6/t8/t10/t11/t12 equal, and the AC's colour textures hold the SAME bytes in guest memory (only their addresses differ: bd85100.. normal, ba01100.. pink, also seen in a normal run). Yet the HDR scene differs (R mean 22 vs 54 before post). Hypothesis: the host texture cache holds an older texture for the reused address (stale), guest memory is right. DIAG: frame dump logs texcheck lines (cached upload hash vs guest memory hash). The user also sees brightness/contrast cranked briefly when leaving the menu (exposure adaptation?).
+- Texcheck (run 20261218-055741, dump18 = the AC blown out to white this time): 565 texture checks, 0 stale: the texture cache is NOT the cause of the pink AC. The AC draw's fragment constants are identical again (normal, pink, white), so the varying input must be the vertex data (skinned by SPU Edge jobs; the native JobQueue runner d6e2822 is new) or something not yet logged. DIAG: the frame dump now logs min/max/mean and bad values of every float vertex attribute (vc_*.txt, lines "floats").
+- Dumps 19 (normal) / 20 (pink), run 20261218-062201: the AC draws' vertex floats are sane (no NaN, positions and normals in range), vertex constants differ only by the camera, fragment constants, programs and texture bytes the same, no stale texture. Different parts of the AC use different draw numbers in the two frames, so compare by part. Observed: the normal frames sample t3 = surface c62fc00, the pink ones c2abc00 (two pairs; both surfaces are near black). Next DIAG: the full texture descriptors (remap, address, filter, control0, border) in the frame dump log.
+- Dumps 21 (normal) / 22 (pink), run 20261218-063819: same pose and camera. All 31 AC draws (fp 0x3b33f01): identical texture descriptors (remap, address mode, filter, control0, border, mips, pitch), identical constants and programs; level 0 of t0 (DXT5) and t1 (DXT1) byte-identical although at different addresses (bd85100/bc83000 vs ba01100/b8ff000). Remaining suspect: the mip levels (8 of them) of the AC textures, built by the CPU DXT compressor from the RSX-composited surfaces (main-memory surface store). DIAG: the frame dump now writes all levels of each compressed texture.
+- Dumps 23 (normal) / 24 (white), run 20261218-064934: all mip levels of every compressed AC texture are consistent in both (per-mip mean colours checked with local/diag/mipmean.py; the textures are healthy). Pink/white is therefore not texture contents, not stale cache, not vertex data, not descriptors. Left: what the GPU actually holds (constant buffer, sampled surfaces) versus the RSX-side values. DIAG: the frame dump now reads back the GPU fragment-constant buffer for every draw and logs "fpconst check ... N differ".
+- Dumps 26 (normal) / 27, 28 (pink, 28 in photo mode), run 20261218-070918: fpconst check 989 draws, 0 differ (GPU buffer = RSX side): not an upload bug. The frame log only listed the first 48 of the AC shader's constants but the shader reads c[90]; the lighting (sun, ambient) constants live above 48. Now all are logged.
+- FOUND (dumps 29-32, run 20261218-072741; 31 normal, 32 pink; all 92 fragment constants of the AC draws compared): the only difference is constants 63, 64, 65 of the AC's fragment program 0x3b33f01: 0,0,0,0 in the normal frames, junk in the pink one ((0.011,0.0101,0,0.376), (-0.0894,0.00996,0,0.329), (61.5,0.0101,0,20.9)); the shader lights the AC with them (61.5 and 20.9 = a huge light = the red/white blowout). The constants are patched by the game into the program image in guest memory: who writes the junk? DIAG: ConstWatch (read-only page + VEH) logs the writers ("cwatch" lines) when constants 63..65 turn nonzero.
+- ConstWatch first run (20261218-075132): crashed at once: the page of the AC shader (0xc3b34000, video memory) was written by the RSX FIFO thread (a host thread; the runtime's fault handler calls that fatal, and my handler was registered behind it). So the program image with the constants is written by the RSX (an NV0039 copy from main memory into video memory), not by a guest thread. Handler now registered first; buffer_copy logs (cwatch "RSX copy") the copies over the constants with the source address and the values.
+- ConstWatch run 20261218-075632: the AC program image exists at several addresses (0xc3b34d30 zeros, 0xc3b41a20 legit 1,0.5/1,0,0,0): the first detector (any nonzero = junk) toggled per draw and filled its 40-line cap in 1 s. Rewritten: per-address state, logs only changes, up to 16 pages.
+
+## Open: guest crash in a mission (2026-12-18, to solve later)
+- Run 20261218-080532, 649 s into a mission: host exception 0xc0000005 in the guest thread 0x10000b7 'CollisionSystem', in recompiled f_00b715e0 (+0x1c6): "guest read at 0x00000087 (outside all areas)" = a null pointer plus 0x87 read. Registers: r4 = r10 = 0x312883b0, r11 = 0x312ce690, r3 = 0xd0ed87dc (stack); guest backtrace 00c78518 00af9a60 00afa9e8 00b9c27c 00c73790 009f60b0 00c73b30 009f55ec 00c813c8 00c878a4. Not caused by the ConstWatch diagnostic (it watches two video-memory pages only).
+- Same family of crashes earlier: 20261215-091344 (DrawThread), 20261215-134440 and -152232 (MOMainThread), 20261217-194445 / -194650 (FileMan, 37-62 s). Unknown whether one cause: look at what f_00b715e0 reads at +0x87 (which structure, who should have filled it), and whether a job or a race (ACVD_JQ_NATIVE, FMOD core choice) is involved. Test the same mission with local\run_jq_off.bat.
+- ConstWatch run 20261218-083824 (the AC went pink in it): at 289.9 s constants 63..65 of the program image at 0xc3b34d30 changed from zeros to (0.011,0.0101,0,0.3755 | -0.0894,0.00996,0,0.329 | 61.49,0.0101,0,20.855); the image at 0xc3b41a20 got (61.49,0.0101,0,20.855) in slot 63. The writer is the RSX FIFO thread, NV308A inline_color (rsx_methods.cpp:118) from execute_method: the game patches the program constants with inline transfers, so the junk is in the game's own command stream (its CPU/SPU-side source). DIAG: when the block appears, the guest memory is scanned for other copies of its last 16 bytes (the source buffer).
+- Run 20261218-085134 (pink again): constants 63..65 turned to (2.288,0,0,0.763 | 2.007,0,0,0.669 | 92.94,0,0,30.98) at 291.2 s (the earlier run: 61.49.. at 289.9 s; both ~290 s into the session, values differ per run, x = 3 w each: not constants but a computed value). The shader uses them as three dot products of a vector (R.h[8]) = a colour/ambient transform; normally zero. Scan: the last row's 16 bytes also exist at guest 0x3047fd10 (and 24+ copies in 0x36e1xxxx..0x36eaxxxx = a pool): the source is game memory computed by the game. DIAG next: watch the page of the first copy and print the surrounding floats and the writers.
+- Runs 20261218-090112 / -083824 / -085134: the junk always starts right after the garage is ENTERED again (emblem stat scan, threads Decoretion / AcModelResource / Garage/GarageSelectScene, then cellGcmSetFlipMode(2)), not at a time (289.9 s, 291.2 s, 1003.2 s). The first garage visit has zeros. Two runs gave identical junk (61.4901...), one a different one (92.94). Master copy of the matrix at guest 0x3047fd10 (stable address), layout: 0x3047fd00 = (0.5,0.5,0.5,1), then rows c65 (61.49,0.0101,0,20.86), c64, c63, then denormal-looking integers: a lighting/ambient object that is rebuilt on every garage entry (it looks like stale heap content). Page writes seen: object constructor f_0104ad80 (render thread). DIAG: spin-watch of page 0x3047f000 for writes to 0x3047fd00..d80 from the start, printed at the onset.
+- Run 20261218-092401: junk (0.251,0.0101,0,0.295 | 0.132,0.00996,0,0.256 | -60.84,0.0101,0,61.63) at 375 s: different again; the source scan did not fire (its range test was too narrow): fixed. The pattern in every case: columns 2 (0.0100933 / 0.00996225) and 3 (0) fixed, x and w vary.
+- Run 20261218-093348: master rows at 0x3047fd10 (57.97/22.30, -3.14/2.31, -2.78/1.43) were NOT written in the last 60 s before the onset (only 0x3047fd48/4c by thread 14776) so they are older; the watch now keeps every write to the rows (any age).
+- Run 20261218-094930 (pink after the mission round trip): the rows at 0x3047fd10 are written by a vector function f_01200b24 (called from f_01200ca0 <- f_011d73d8 <- f_010489a8 <- f_011d8960 <- f_00fdf934; in ppu_gen_200.cpp): out0..2 = (c0 - c1)*mul, (c2 - c3)*mul, (c4 - c5)*mul from six vectors at r3 (an ambient cube: +X,-X,+Y,-Y,+Z,-Z colours), out3 = (sum + add)*k; 'stvx' stores to r4. It is called about every 10 s. So the junk is junk in the six input colours (R and A channels huge, G ~0.01). DIAG: acvd_diag_amb in ppu_gen_200.cpp (original in local/diag/ppu_gen_200.orig) logs 'ambcube' lines: the six inputs, the constants and the outputs.
+- Run 20261218-100445 (junk at 462.1 s, after the round trip): f_01200b24's input (a stack buffer, six vectors) = in0 (124.0,0.889,1.127,1.5625), in1 (1795.8,2.83,1.93,0.977), in2 (0.0202,0.0199,0.0202,0.078), in3..in5 zeros; before it (the first garage visit and all earlier calls) all zeros. => out rows (-835.9,0.0101,0,320.0 | -0.97,0.00996,0,0.623 | -0.404,0.0101,0,0.514). The six colours are filled by f_01200ca0 (calls f_01262df0 per face, then a virtual fetch that writes the vector at r1+224..304; the object comes from the ambient probe data; f_01201158 decodes RGBE bytes: fcfid(byte)/F10 etc.). So the fetch returns junk for faces 0..2: stale/uninitialised probe data after a mission. DIAG: acvd_diag_pre/post around the six virtual fetches ('ambcube ... fetch fn obj args -> out'), in ppu_gen_200.cpp (original: local/diag/ppu_gen_200.orig).
+- Run 20261218-102037 (junk at 828.0 s): the six colours are read by f_01201158 (RGBE decode of 8 texels, stride 512) straight from RSX VIDEO MEMORY: face 0 from 0xc485e780, face 1 from 0xc487d780 (stride between faces 0x1F000), i.e. the game reads back, with the CPU, an image the RSX is supposed to have rendered or that was uploaded there (the probe / env capture; near the env cube t8 at 0x4840780). Decoded (124.045,0.889,1.127,1.5625) and (1.065,1.069,1.106,1.719) for faces 0 and 1, face 2 (0.0202,0.0199,0.0202,0.078), faces 3..5 not fetched => zeros. The same numbers appear in different runs: the bytes in that VRAM area are deterministic leftovers. In the normal case the whole area is zero. Hypothesis: our guest VRAM keeps content that the real RSX would have overwritten (a render target in that area that we only keep on the host GPU) or the game expects it zero. DIAG now: the 8 source rows are dumped when a fetch is junk, and the pages 0xc485e000.. 0xc487e000 are watched from the start (writers printed).
+
+## Fixed: the AC glowing pink / blown out white in the workshop (2026-12-18)
+- Cause: the workshop's environment capture (surface t8, a 128x128 cube rendered by the RSX into video memory at 0x4840780) is read back by the game's CPU: f_01201158 decodes RGBE texels from video memory (0xc485e780, 0xc487d780, 8 rows with pitch 512) and f_01200b24 turns six such colours into three lighting rows that the AC shader 0x3b33f01 reads as fragment constants 63..65. Our rendered surfaces lived only on the host GPU, so guest video memory held zeros on the first visit (no ambient light: the 'normal' look) and the leftovers of the mission's textures after a mission: junk like (124, 0.89, 1.13, 1.56), (1795.8, ...) => rows with 61..835 => the AC blown out. The junk did not depend on time but on re-entering the workshop after a mission.
+- Fix: the label/reference-time surface store (ACVD_MAIN_SURFACE) also stores the small video-memory surfaces (<= 128x128, R8G8B8A8). Verified in run 20261218-104419 (user played several workshop/mission rounds, the AC stayed fine): the six colours are now real (0.1..4.9) and the lighting rows stay below 3.6. The AC lighting is now the real ambient light, not zero: slightly different look than before. Off: ACVD_VRAM_SURFACE=0 (local/run_vram_surface_off.bat).
+- Diagnostics (frame dump F9, ConstWatch, ambcube hooks): removed; the full diag renderer is in local/diag/renderer_diag_pinkac.cpp (.patch), the hooked generated file's original in local/diag/ppu_gen_200.orig.
+
+## 2026-12-18: native runner profile in combat (run 20261218-114801, the user playing; jq_native.cpp diag, not committed)
+- Combat windows (95-190 s, 289-400 s): 23.8 fps mean, min 14.5; machine CPU 81-85%.
+- Runner threads (4): busy in jobs 63-85% of their time, of which job code ("steps") 44-59% and WAITING FOR THE RING TURN (the output transaction must be in push order) 17-27%; waiting for work 13-36%. Per job 120-145 us (steps 75-95 us). 20-30k jobs/s.
+- So a fifth of the runner's thread time is the ring-turn wait, which spins (4000 pauses, then SwitchToThread) on a machine that is at 85%: a core's worth of spinning. Option ACVD_JQ_TURNWAIT=1: spin 300 pauses, then WaitOnAddress on alloc_next (woken by alloc_pass when a waiter exists). Not measured yet.
+- The per-chunk table did not print (the '% of' in the log text was read as a format): fixed for the next run.
+- Runs 20261218-121703 (turn wait spinning, 4.5 min, 8 heavy windows) and -122206 (ACVD_JQ_TURNWAIT=1, 6.9 min, 18 heavy windows), the user playing, mission not confirmed the same. Heavy windows: fps 18.4 (sd 2.3) vs 22.7 (sd 9.4: mixed scenes, not comparable); machine CPU 79% vs 70%; ring-turn wait 26.6% vs 21.7% of runner thread time; waiting for work 18% vs 28%; per job 107 vs 114 us. The sleeping wait frees ~9 points of machine CPU but no FPS gain is shown: the keep criterion (3 pairs, same mission, +3% and 2 sigma) is not met. Reverted, patch in local/diag/jq_profile_and_turnwait.patch (profile + option).
+- Job code by chunk (share of step time, 5 combat windows): 0x8000 (SkinVertexes, native) 27.2%, 0x6700 17.0%, 0x6a00 12.9% (the integer +0x69F0), 0x5400 11.1% (cull, native), 0x4500 8.6% (transform, native), 0x7500 8.5% (DecompressVertexes), the rest ~1% each. 0x6700 is far above the earlier estimate (3.5-3.9%): next native candidate.
+
+## 2026-12-18: +0x6768 is a zero fill; native (ACVD_EDGE_FILL=0 turns it off)
+- Disassembled with local/diag/tools/spudis.cpp (a tiny SPU disassembler on src/spu/spu_isa.cpp; build with the toolchain clang++). LS 0xe368 (slot A) / 0x3aa68 (slot B), 0x78 bytes: memset(0) of $7 quadwords rounded up to 16 (256 bytes per loop turn, 16 STQD) at $3; $5 != 0 goes to the second, general path (0xe3e0..0xe5ec: bit-field stream code, not hot: bin 0x6800 < 0.3%). So the 17% in the bin 0x6700 was this loop (each turn is a chunk entry), not a decompressor.
+- Native: memset on the LS + note_ls_write, registers $3 $4 $5 $6 $7 $20 exactly as the SPU code leaves them (all lanes); declined for $5 != 0, count 0 or > 16384, or a range that leaves the LS. --edge-selftest: 4000 calls per slot (363 declined as expected: non-zero fill values), whole LS and all 128 registers equal, 0 differ; the other tests unchanged (the fill test runs last so their random sequences stay as before).
+- Side finding: with the fill test running FIRST (a shifted random sequence) the cull test showed 1 differ in 3M triangles (slot A, case 3825: 730 triangles, mode 2, fmt 6, kind 3: pc 07d90/07d90, r80 0x68a vs 0x687, registers differ); the usual sequence: 0 differ. A rare latent difference in the native cull loop, not investigated yet.
+- Not yet played: FPS A/B with local\run_edge_fill_off.bat (the fill off) vs run.bat.
+
+## 2026-12-18: DecompressVertexes, 16 bit position loop (+0x75c0) native (ACVD_EDGE_DECOMP=0 turns it off)
+- The 0x7500 bin (8.5% of job code time) is a loop of 8 vertices per turn: 48 bytes (24 u16) -> 8 shuffles with zero bytes (u16 -> word) -> CUFLT (scale 1) -> FMA with $12 (scale) and $13 (bias) -> 8 quadwords {x, y, z, 0}, 128 bytes. Code +0x75c0..+0x766b (172 bytes, hash 0xe81654427e5e78ad); $14 source, $16 destination, $15 turns left; the shuffle controls are in $17..$24.
+- Native: all turns but the last (the SPU code does the last one, so every temporary register ends as the SPU code leaves it); declined if a control byte does not zero the high half of a word, for fewer than 2 turns left, or for overlapping/out-of-LS ranges. The hook sees the loop head only after the first turn (the first entry falls through), so the first turn also stays with the SPU code.
+- Test (--edge-selftest): reference = the loop's instructions one by one with ops::shufb / float(u32) / FMA with xf_fix, all turns but the last; 3000 calls per slot (230 declined as expected: broken controls), the whole LS region and all 128 registers equal. (Running the SPU code to the loop end was not possible: the compiled chunk contains the whole function.)
+- First A/B (20261218-135845 / -140236): the hook never fired. The loop head +0x75c0 is a chunk entry, but the dispatcher only sees pc at chunk boundaries and the loop is entered from inside the chunk at +0x7580 (the return address after the third helper call, a real boundary). Fix: the hook is now at +0x7580 and does the 16 setup instructions (+0x7580..+0x75bf) itself too, then all loop turns but the last, and leaves pc at +0x75c0 for the SPU chunk. Hash over +0x7580..+0x766b (236 bytes). Self-test now covers setup + loop: 3000 calls per slot, 0 differ.
+- Second A/B (20261218-141351 on / -141709 off): the hook fired (2.1M calls, 140M turns, ~67 turns per call; 0 errors) but FPS did not rise: on 20.15 (median 18.45, sd 4.3, 22 samples), off 22.76 (median 21.50, sd 5.0, 22 samples); the difference is within the noise and not a gain. Dropped by the rule (below 3% and 2 sigma): the patch is in local/diag/decomp_loop_native.patch, the code reverted. Likely reason: the loop is ~8% of job code time by the profile's bin attribution, but one SPU turn is only about 30 instructions of vector code that the host already runs fast; the saving is small next to the 10 s noise.
+
+## 2026-12-18: paired A/B inside one mission (ACVD_AB=1, local\run_ab.bat)
+- src/runtime/ab_switch.h: with ACVD_AB=1 the Edge hooks (normalize, transform, skin, cull, fill) go on and off every 30 s (ACVD_AB_PERIOD seconds; ACVD_AB_SCOPE=all also toggles the render ring and the FMOD hooks), starting with "on". The watchdog logs each switch ("perf ab: the native SPU hooks are now ON/OFF") and every 5 s perf line ends with " ab on" / " ab off" / " ab mixed" (the state changed inside that window). Off unless ACVD_AB is set: no cost otherwise (one relaxed load per hook call).
+- Report: `python -I local/diag/perf_tools/ab_report.py <run>/acvd.log [min_jobs_per_s]` takes the busy (combat) clean windows, prints the mean +- standard error for on and off, and the paired difference over neighbouring 30 s blocks with its sigma. The window is 5 s (the perf log period), not 10 s.
+- Headless check: switch every 7 s, labels and switch lines as expected, 0 errors. Not covered: the jq native runner (ACVD_JQ_NATIVE) is not toggled, a switch while jobs run is safe since every hook is stateless per call and checks the code hash.
+
+## 2026-12-18: ACVD_JQ_VERIFY (job self-check) and what it found
+- ACVD_JQ_VERIFY=N (default off; local\run_jq_verify.bat sets 1): every Nth job of the native runner runs twice from the same local store: first normally (native Edge hooks), recording its DMA writes (EA + bytes), its DMA reads and its atomic commands (GETLLAR data, PUTLLC data and result); then a reference run on another Thread with `no_native` (step() skips the Edge hooks) that replays the recorded reads and atomic results, writes nothing to memory and records its own writes. The two lists of writes must be equal, the replay must consume every recorded read and atomic command. A reference run that diverges (a replay mismatch or 3M steps) stops itself, so a divergence cannot hang the output ring. Log: "VERIFY: N jobs checked against the SPU code, M differ" every 5 s, and per divergence (first 12) the write that differs or the two sets of last MFC commands. Costs about 3x the job time (the game runs at ~6 fps in the garage scene).
+- Two sortie runs on the test profile (20261218-152510, -153308): 2.4M and 4.8M jobs checked, 8 and 19 differ (about 4 per million), no job with different output data in the same write sequence; failed 0, no stall after the guard. Every divergence has the same signature: replay "reads 3, replayed 2", the reference run stops after the output ring's PUTLLC, i.e. the PUTLLC line (the size the job reserves in the output ring) differs between the native and the SPU path. The size depends on how many triangles the cull keeps, so this is a rare difference in the native Edge cull loop: the same as the one self-test case seen when the random sequence shifted (cull case 3825: 730 triangles, mode 2, fmt 6, kind 3, r80 0x68a SPU code against 0x687 native). 4 in a million jobs, the native version keeps or drops a few triangles differently. Not fixed yet.
+- First version of the check compared EAs only and flagged thousands: the output ring state is read by plain DMA GETs, which differ between the two runs unless replayed: the replay of reads fixed that.
+
+## 2026-12-18: SPU modules not in the game files (the 264 records outside data/spu_manifest.txt)
+- local/spu_cache has 5305 records; 5041 are found byte for byte in eboot.elf or lle/*.elf and are in data/spu_manifest.txt. The other 264 are variants of one SPU module loaded at LS 0x1b218..0x245a4 (about 37 KB, 289 entry points, 137 distinct code ranges; different records are different stages of its discovery). Their code is in none of the prepared files, nor (32 byte head searched) in any file of the disc including the 5.5 GB bind\dvdbnd_layer0.bdt: the bytes are packed in the archives or made at run time.
+- Hotness (temporary counter on chunk entries unique to these records, patch local/diag/ovdiag_spu_interp.patch): 2.5% of the SPU chunk runs in the garage scene and sortie (2.5-2.6% per 5 s window). Not hot, but not nothing: without these records that code runs interpreted until it is collected.
+- No file offsets can describe it. What the launcher could do: nothing ahead of time without unpacking the game's archives (the format is not implemented); the runtime's own way (--spu-collect records, then acvd-spurecomp) is how it is covered on the developer's PC. Open: whether the runtime should collect it by itself on the player's first run and translate it for the next start.
+
+## Стан на 2026-12-18 (зупинка посеред пунктів 1–4)
+
+**1. Розбіжність відсікання (JQ_VERIFY, ~4 на мільйон завдань).**
+- Самотест відтворює її лише з «дикими» індексами вершин (випадкове 16-бітне значення поза масивом): `ACVD_SELFTEST_ONLY=cull ACVD_SELFTEST_SEED=3|4|6|8 acvd.exe --edge-selftest` дає 1–2 різниці; з `ACVD_SELFTEST_NOWILD=1` — 0 різниць на 8 зернах. Отже різниця в порядку читання вершин відносно запису результату, коли адреса вершини потрапляє в область індексів/виходу.
+- Нові перемикачі самотесту (лише діагностика): `ACVD_SELFTEST_ONLY=cull`, `ACVD_SELFTEST_SEED=N`, `ACVD_SELFTEST_NOWILD=1`; при розбіжності друкується перший відмінний вихідний трикутник і його вершини.
+- Незакомічена правка в `cull()` (edge_native.cpp, цикл груп): маска наступної групи рахується до запису поточної (конвеєрний порядок). НЕ перевірена: збірка впала, бо acvd.exe був запущений. Перевірити тими самими зернами; якщо не допомагає — повернути, як було.
+- **Важливо:** прогін `ACVD_JQ_VERIFY=1 ACVD_EDGE_CULL=0` (лог 20261218-160143) дав ті самі ~21 розбіжностей на 5.3 млн завдань при нуль рідних викликів відсікання. Тобто відсікання, ймовірно, НЕ причина реальних розбіжностей у грі. Рішальний експеримент: `ACVD_EDGE_NATIVE=0` + verify (запущено, результат у лозі найновішого каталогу `local\runs`). Якщо й там розбіжності — причина в самій перевірці/кільці виводу, а не в рідних хуках.
+
+**2. Гараж 0 fps (лог 145954).** STALL 206.9 с був від першої версії verify (повисання еталонного прогону, пізніше захищено лімітом). STALL трапляється й у прогонах без verify (десятки логів 12-17/12-18, 1–8 разів за сесію, власні прогони користувача), тож це окрема стара проблема кільця, не гараж. Не відтворено без verify; не перевірено навмисним прогоном ≥250 с.
+
+**3. 264 записи SPU при першому запуску.** Не зроблено. Основа: `--spu-collect` пише `<data>\spu_cache`; лаунчер (setup.cpp, крок kSpu) стирає spu_cache і збирає з маніфесту; план: гра збирає під час першої сесії, лаунчер після виходу (WM_GAME_EXIT) пропонує «Оптимізувати» = `acvd-spurecomp` + збірка. README описати.
+
+**4. Блокери релізу.** `tools/release/export.py` відсутній у репозиторії (CMakeLists.txt:170 і лаунчер на нього посилаються). `data/shader_manifest.txt` відсутній (старий був від AC4 і видалений); `acvd-recomp/gen_shader_manifest.py` — заготовка з «placeholder» магіками; шейдери ACVD лежать в архівах, не серед 57 файлів диска, тож потрібен інструмент, що шукає байти з `.shrec` (`--shader-collect`, зараз 8 записів) в архівах. `release-checklist.md` не існує; статус блокерів — `notes/plan.md`.
+
+**Результат рішального прогону (лог 20261218-161349):** `ACVD_JQ_VERIFY=1 ACVD_EDGE_NATIVE=0` (жодного рідного хука): 3,89 млн завдань, 8 розбіжностей, ті самі ~2 на мільйон. Отже розбіжності НЕ від рідних Edge-хуків (відсікання теж: прогін з `ACVD_EDGE_CULL=0` дав те саме). Причина в самій перевірці (еталонний прогін не відтворює стан кільця виводу точно) або в справжній залежності завдання від часу. Правку порядку в `cull()` відкочено як непотрібну. Рідне відсікання лишається як було; дикі індекси в самотесті — штучний випадок.
+
+**Пункт 3 (записи SPU, зроблено):** гра, запущена лаунчером, пише `--spu-collect --spu-cache <data>\spu_collected` (новий прапор `--spu-cache`, типово як було `<data>/spu_cache`). Крок kSpu копіює ці записи в `spu_cache` разом із маніфестними й транслює все; хеш імен записів у штампі кроку → зміна набору веде до повторного кроку й перебудови гри. Після виходу з гри лаунчер питає «Translate them now?» (раз на кількість; «ні» → More > Rebuild the game). Перевірено лише збірку й прийняття прапора в headless (0 записів: там усе покрито). НЕ перевірено: повний цикл у лаунчері (потрібен чистий каталог/інший ПК), додати до `notes/launcher-e2e-test.md` кроки: зіграти сесію, перевірити `spu_collected`, відповісти «так», побачити в `launcher.log` рядок «SPU code the game recorded…».

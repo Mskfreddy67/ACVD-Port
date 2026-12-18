@@ -6,11 +6,21 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 
 namespace rt::gpu {
 namespace {
+
+// ACVD_FP_SAFE=0: NRM, DIV, DIVSQ, RCP, RSQ and LG2 as plain HLSL (NaN and infinity).
+bool safe_math() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_FP_SAFE");
+    return !(e && *e == '0');
+  }();
+  return on;
+}
 
 enum Op : u32 {
   NOP = 0x00, MOV, MUL, ADD, MAD, DP3, DP4, DST, MIN, MAX, SLT, SGE, SLE, SGT, SNE, SEQ, FRC, FLR, KIL, PK4, UP4, DDX,
@@ -277,10 +287,10 @@ class Emitter {
         if ((w[0] >> 21) & 1) e = "(" + e + " * 2 - 1)";  // _bx2 expansion
         break;
       }
-      case RCP: e = "(1.0 / (" + S(0) + ").x).xxxx"; break;
-      case RSQ: e = "rsqrt(abs((" + S(0) + ").x)).xxxx"; break;
+      case RCP: e = safe_math() ? "fp_rcp((" + S(0) + ").x).xxxx" : "(1.0 / (" + S(0) + ").x).xxxx"; break;
+      case RSQ: e = safe_math() ? "fp_rsq((" + S(0) + ").x).xxxx" : "rsqrt(abs((" + S(0) + ").x)).xxxx"; break;
       case EX2: e = "exp2((" + S(0) + ").x).xxxx"; break;
-      case LG2: e = "log2((" + S(0) + ").x).xxxx"; no_prec = true; break;
+      case LG2: e = safe_math() ? "fp_lg2((" + S(0) + ").x).xxxx" : "log2((" + S(0) + ").x).xxxx"; no_prec = true; break;
       case LIT: e = "fp_lit(" + S(0) + ")"; no_prec = true; break;
       case LIF: e = "fp_lif(" + S(0) + ")"; no_prec = true; break;
       case LRP: e = "lerp(" + S(2) + ", " + S(1) + ", " + S(0) + ")"; break;
@@ -298,9 +308,9 @@ class Emitter {
       case UPG: e = "fp_to_linear(fp_upb(" + S(0) + "))"; break;
       case BEM: e = "fp_bem(" + S(0) + ", " + S(1) + ", " + S(2) + ")"; break;
       case REFL: e = "fp_refl(" + S(0) + ", " + S(1) + ")"; no_prec = true; break;
-      case NRM: e = "normalize((" + S(0) + ").xyz).xyzz"; no_prec = true; break;
-      case DIV: e = "(" + S(0) + " / (" + S(1) + ").x)"; break;
-      case DIVSQ: e = "fp_divsq(" + S(0) + ", " + S(1) + ")"; break;
+      case NRM: e = safe_math() ? "fp_nrm((" + S(0) + ").xyz).xyzz" : "normalize((" + S(0) + ").xyz).xyzz"; no_prec = true; break;
+      case DIV: e = safe_math() ? "fp_div(" + S(0) + ", (" + S(1) + ").x)" : "(" + S(0) + " / (" + S(1) + ").x)"; break;
+      case DIVSQ: e = (safe_math() ? "fp_divsq_safe(" : "fp_divsq(") + S(0) + ", " + S(1) + ")"; break;
       default:
         fail("unsupported fragment opcode " + std::to_string(op));
         return "";
@@ -416,6 +426,15 @@ float4 fp_to_linear(float4 c) { float3 x = c.rgb; return float4(x <= 0.04045 ? x
 float4 fp_bem(float4 a, float4 b, float4 c) { return a.xyxy + b.xxxx * c.xzxz + b.yyyy * c.ywyw; }
 float4 fp_refl(float4 i, float4 n) { return i - 2 * dot(n, i) * n; }
 float4 fp_divsq(float4 a, float4 b) { float4 r = a / sqrt(b.x); return a == 0 ? 0 : r; }
+// The RSX gives a number where D3D gives NaN (normalize of a zero vector, 0 / 0, 0 * inf, the
+// root or logarithm of a negative): a NaN pixel stays black through every later blend. A division
+// by zero gives the largest float instead of infinity, so that times 0 is 0.
+float fp_rcp(float x) { return x == 0 ? 3.402823e38 : 1.0 / x; }
+float fp_rsq(float x) { return x == 0 ? 3.402823e38 : rsqrt(abs(x)); }
+float fp_lg2(float x) { return log2(max(abs(x), 1.175494e-38)); }
+float3 fp_nrm(float3 v) { float d = dot(v, v); return d > 0 ? v * rsqrt(d) : float3(0, 0, 0); }
+float4 fp_div(float4 a, float b) { float4 r = a * fp_rcp(b); return a == 0 ? 0 : r; }
+float4 fp_divsq_safe(float4 a, float4 b) { float4 r = a * fp_rsq(b.x); return a == 0 ? 0 : r; }
 bool fp_cmp(uint f, float a, float b) {
   switch (f) { case 1: return a < b; case 2: return a == b; case 3: return a <= b; case 4: return a > b;
                case 5: return a != b; case 6: return a >= b; case 7: return true; default: return false; }

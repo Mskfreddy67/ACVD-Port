@@ -27,6 +27,30 @@
 | USA | `BLUS31194` | the version this port is developed with |
 | Europe | `BLES01898` | not tested |
 
+## What is not in this repository
+
+Source code only. There is no game data, no game code, no keys, no PS3 system software and no
+file made from them: the generated C++ (`local\gen`), the recorded SPU code (`spu_cache`,
+`spu_collected`), the shader cache, the translated or prepared game files and screenshots of game
+scenes made for analysis are all made on your PC and stay there. The two manifests in `data\`
+(`spu_manifest.txt`, `ppu_hooks.txt`/`ppu_patches.txt`) hold only positions, hashes and patch rules.
+
+## What you need to play
+
+1. **Your own copy of the game** (disc dump of `BLUS31194`), as a folder: `PS3_GAME` with
+   `EBOOT.BIN`, and its `EBOOT.elf` decrypted.
+2. **PS3 system software files** from your own console or RPCS3: the 11 system modules (version
+   4.93) and `dev_flash/sys/external/flashATRAC.pic` and `flashMP3.pic`. The launcher accepts the
+   files only if their SHA-256 matches, and can prepare them from an installed RPCS3 in one step.
+3. **Keys** for the game's script files in a `keys.txt` (see below); they are not provided.
+4. A 64-bit Windows 10/11 PC with a Direct3D 11 graphics card, free disk space for the build
+   (the launcher checks it before it starts and says how much it needs) and an internet connection
+   for the first setup: it downloads the build tools and checks each archive against a known
+   SHA-256.
+
+The launcher (`ACVD-Launcher.exe`) does the rest: it imports your files, generates and builds the
+game on your PC (this takes a while the first time) and starts it. Nothing is uploaded.
+
 ## Status (December 2026)
 
 ### What works
@@ -47,6 +71,7 @@
 | Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
 | The game can stop after 35-50 minutes of play | FMOD's memory runs out (the game's own error message); being investigated |
 | Sound can drop out in heavy fights | FMOD's SPU mixer is overloaded |
+| Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play and kept in a cache on your PC; each one stalls once, so the first missions hitch more than later ones |
 | No online play | network and PSN functions are offline stubs |
 
 The full list with technical details is in [`notes/findings.md`](notes/findings.md); the next
@@ -60,6 +85,14 @@ steps are in [`notes/plan.md`](notes/plan.md).
 - **SPU code.** `acvd-spurecomp` translates the game's SPU programs ahead of time. The code is
   collected from test runs (`--spu-collect`, then `tools\spu_aot.ps1`); anything not collected yet
   runs in an SPU interpreter.
+  - **For players:** the setup translates the SPU code whose place in your game files is listed in
+    `data/spu_manifest.txt` (positions only, no game code). A few hundred pieces of SPU code are made
+    while the game runs and cannot be listed that way. The launcher starts the game with
+    `--spu-collect`, which writes those pieces to `<install folder>\spu_collected` on your PC; they
+    run slowly (interpreted) in that first session. When you quit, the launcher offers to translate
+    them: it rebuilds the game once (a few minutes) and they run at full speed from then on. You can
+    say no and use More > Rebuild the game later. Nothing leaves your PC, and the recorded files hold
+    your game's code, so they are never part of the repository or a release.
 - **Graphics.** The RSX command stream is drawn with Direct3D 11. The game's vertex and fragment
   programs are converted to HLSL.
 - **System.** Files, saves, audio output, input, threads and synchronisation are reimplemented

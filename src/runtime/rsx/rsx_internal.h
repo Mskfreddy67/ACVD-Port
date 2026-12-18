@@ -54,6 +54,10 @@ void renderer_method(u32 reg_index, u32 arg, u32 count, u32 index);  // state/dr
 // `first` of the method range: the same effect as renderer_method per word, in one call.
 void renderer_transform_constants(const u8* words, u32 first, u32 count);
 void renderer_memory_written(u32 ea, u32 size);  // CPU-side transfer wrote guest memory
+// A transfer reads [ea, ea + bytes), rows `pitch` apart: rendered surfaces there are stored first.
+void renderer_surface_read(u32 ea, u32 pitch, u32 bytes);
+// Before a label or reference write: main-memory surfaces rendered since the last one are stored.
+void renderer_store_main_surfaces();
 // Guest-write collection for the renderer's caches: the FIFO put pointer read right before the
 // renderer's last collection of guest writes. Commands past it may read data written later, so
 // reaching it, like a completed semaphore acquire, calls renderer_guest_sync().

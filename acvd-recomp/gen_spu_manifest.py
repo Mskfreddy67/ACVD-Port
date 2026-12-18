@@ -2,49 +2,32 @@
 """
 acvd-recomp/gen_spu_manifest.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Generate data/acvd_spu_manifest.txt from SPU code traces collected by
-running the game with  --spu-interp --spu-collect.
+Write data/spu_manifest.txt (positions only, no code) from the SPU code records the runtime saved
+with --spu-collect (local/spu_cache/*.spurec).
 
-Usage:
-    python gen_spu_manifest.py --spu-cache <dir> --prepared <dir> --out <manifest.txt>
+    python -I acvd-recomp/gen_spu_manifest.py --spu-cache local/spu_cache \
+        --prepared local/game/BLUS31194 --out data/spu_manifest.txt
 
-Arguments:
-    --spu-cache   Directory that holds *.spurec files written by --spu-collect.
-    --prepared    ac4-prep output directory for ACVD (holds eboot.elf, lle/*.elf).
-    --out         Output manifest file (default: data/acvd_spu_manifest.txt).
+A record (*.spurec, "SPUREC1\\0") is: n_entries u32, n_ranges u32, the entry points (u32 each),
+the local-store ranges (start u32, end u32 each), then the code bytes of all ranges one after
+another. The manifest keeps, per record, its entry points and for every range where the same
+bytes lie in the prepared files (eboot.elf, lle/*.elf): "start:end:source:offset" (hex, source =
+index of a "source <idx> <path> <sha256>" line). acvd-prep spu-records reads the code back from
+the user's own files, so the repository holds no game code.
 
-The .spurec binary format (little-endian, host-side struct from the runtime):
-    struct SpuRecHeader {
-        uint8_t  magic[8];   // "SPUREC01"
-        uint64_t id;         // content hash used as the record name
-        uint32_t n_entries;  // number of local-store code entries
-        uint32_t n_ranges;   // number of source ranges
-    };
-    struct SpuEntry  { uint32_t ls_addr; };          // entry point in LS
-    struct SpuRange  {
-        uint32_t ls_start, ls_end;                   // LS byte range [start, end)
-        uint32_t source_idx;                         // index into the source list
-        uint32_t file_offset;                        // byte offset within that source file
-    };
-
-The manifest format mirrors data/spu_manifest.txt exactly so that
-ac4-prep spu-records can consume it unmodified.
+A record whose code is not found in any prepared file (code the game built at run time) is
+skipped and counted. With --verify the manifest is run through acvd-prep and every rebuilt record
+must equal the saved one byte for byte.
 """
-
 import argparse
 import hashlib
-import os
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-MAGIC = b"SPUREC01"
-HDR_FMT = "<8sQII"
-HDR_SIZE = struct.calcsize(HDR_FMT)
-ENTRY_FMT = "<I"
-ENTRY_SIZE = struct.calcsize(ENTRY_FMT)
-RANGE_FMT = "<IIII"
-RANGE_SIZE = struct.calcsize(RANGE_FMT)
+MAGIC = b"SPUREC1\0"
 
 
 def sha256_file(path: Path) -> str:
@@ -56,113 +39,110 @@ def sha256_file(path: Path) -> str:
 
 
 def parse_spurec(data: bytes):
-    """Return (record_id: int, entries: list[int], ranges: list[tuple])."""
-    if len(data) < HDR_SIZE:
-        raise ValueError("file too short for header")
-    magic, rec_id, n_entries, n_ranges = struct.unpack_from(HDR_FMT, data, 0)
-    if magic != MAGIC:
-        raise ValueError(f"bad magic {magic!r}")
-    off = HDR_SIZE
-    entries = []
-    for _ in range(n_entries):
-        (addr,) = struct.unpack_from(ENTRY_FMT, data, off)
-        entries.append(addr)
-        off += ENTRY_SIZE
+    """Return (entries, ranges [(start, end, code bytes)])."""
+    if data[:8] != MAGIC:
+        raise ValueError("bad magic")
+    n_entries, n_ranges = struct.unpack_from("<II", data, 8)
+    off = 16
+    entries = list(struct.unpack_from("<%dI" % n_entries, data, off))
+    off += 4 * n_entries
+    se = struct.unpack_from("<%dI" % (2 * n_ranges), data, off)
+    off += 8 * n_ranges
     ranges = []
-    for _ in range(n_ranges):
-        ls_start, ls_end, src_idx, file_off = struct.unpack_from(RANGE_FMT, data, off)
-        ranges.append((ls_start, ls_end, src_idx, file_off))
-        off += RANGE_SIZE
-    return rec_id, entries, ranges
-
-
-def collect_sources(prepared: Path) -> list[tuple[str, str]]:
-    """Return ordered [(rel_path, sha256)] for all source files."""
-    sources = []
-    eboot = prepared / "eboot.elf"
-    if not eboot.exists():
-        raise FileNotFoundError(f"eboot.elf not found in {prepared}")
-    sources.append(("eboot.elf", sha256_file(eboot)))
-    lle_dir = prepared / "lle"
-    if lle_dir.exists():
-        for elf in sorted(lle_dir.glob("*.elf")):
-            sources.append((f"lle/{elf.name}", sha256_file(elf)))
-    return sources
+    for i in range(n_ranges):
+        s, e = se[2 * i], se[2 * i + 1]
+        if e <= s or off + (e - s) > len(data):
+            raise ValueError("bad range")
+        ranges.append((s, e, data[off:off + (e - s)]))
+        off += e - s
+    if off != len(data):
+        raise ValueError("trailing bytes")
+    return entries, ranges
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--spu-cache", required=True, type=Path, metavar="DIR",
-                    help="directory containing *.spurec files")
-    ap.add_argument("--prepared", required=True, type=Path, metavar="DIR",
-                    help="ac4-prep output directory (eboot.elf, lle/)")
-    ap.add_argument("--out", type=Path, default=Path("data/acvd_spu_manifest.txt"), metavar="FILE",
-                    help="output manifest path (default: data/acvd_spu_manifest.txt)")
+    ap.add_argument("--spu-cache", required=True, type=Path)
+    ap.add_argument("--prepared", required=True, type=Path)
+    ap.add_argument("--out", type=Path, default=Path("data/spu_manifest.txt"))
+    ap.add_argument("--verify", type=Path, metavar="ACVD_PREP_EXE", help="rebuild with acvd-prep and compare")
     args = ap.parse_args()
 
-    spu_cache: Path = args.spu_cache
-    prepared: Path  = args.prepared
-    out_path: Path  = args.out
+    names = ["eboot.elf"] + ["lle/" + p.name for p in sorted((args.prepared / "lle").glob("*.elf"))]
+    sources = []
+    for rel in names:
+        p = args.prepared / rel
+        if p.is_file():
+            sources.append((rel, sha256_file(p), p.read_bytes()))
+    if not sources or sources[0][0] != "eboot.elf":
+        sys.exit("error: no eboot.elf in %s" % args.prepared)
 
-    if not spu_cache.is_dir():
-        sys.exit(f"error: --spu-cache {spu_cache} is not a directory")
-    if not prepared.is_dir():
-        sys.exit(f"error: --prepared {prepared} is not a directory")
+    cache = {}  # code bytes -> (source index, offset) or None
 
-    # Enumerate source files and build the sha-indexed lookup.
-    print(f"collecting sources from {prepared} ...", file=sys.stderr)
-    sources = collect_sources(prepared)  # [(rel_path, sha256)]
-    if not sources:
-        sys.exit("error: no source files found in prepared directory")
+    def locate(code: bytes):
+        if code in cache:
+            return cache[code]
+        hit = None
+        for si, (_, _, blob) in enumerate(sources):
+            o = blob.find(code)
+            if o >= 0:
+                hit = (si, o)
+                break
+        cache[code] = hit
+        return hit
 
-    # Parse every .spurec file.
-    spurec_files = sorted(spu_cache.glob("*.spurec"))
-    if not spurec_files:
-        sys.exit(f"error: no *.spurec files found in {spu_cache}")
-    print(f"found {len(spurec_files)} .spurec file(s)", file=sys.stderr)
-
-    records: dict[int, tuple[list[int], list[tuple]]] = {}
-    for sp in spurec_files:
+    files = sorted(args.spu_cache.glob("*.spurec"))
+    if not files:
+        sys.exit("error: no *.spurec in %s" % args.spu_cache)
+    lines, skipped, bad = [], 0, 0
+    for n, f in enumerate(files):
         try:
-            data = sp.read_bytes()
-            rec_id, entries, ranges = parse_spurec(data)
-        except Exception as exc:
-            print(f"warning: skipping {sp.name}: {exc}", file=sys.stderr)
+            entries, ranges = parse_spurec(f.read_bytes())
+        except ValueError as ex:
+            print("warning: %s: %s" % (f.name, ex), file=sys.stderr)
+            bad += 1
             continue
-        if rec_id in records:
-            # Merge entry points (keep unique, sorted).
-            old_entries, old_ranges = records[rec_id]
-            merged_entries = sorted(set(old_entries) | set(entries))
-            # Merge ranges (keep unique tuples).
-            merged_ranges = list(dict.fromkeys(old_ranges + ranges))
-            records[rec_id] = (merged_entries, merged_ranges)
-        else:
-            records[rec_id] = (entries, ranges)
+        parts = []
+        for s, e, code in ranges:
+            hit = locate(code)
+            if hit is None:
+                parts = None
+                break
+            parts.append("%x:%x:%d:%x" % (s, e, hit[0], hit[1]))
+        if parts is None:
+            skipped += 1
+            continue
+        lines.append("record %s %s %s" % (f.stem, ",".join("%x" % x for x in entries), " ".join(parts)))
+        if n % 500 == 0:
+            print("%d/%d" % (n, len(files)), file=sys.stderr)
 
-    print(f"parsed {len(records)} unique SPU record(s)", file=sys.stderr)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.out, "w", newline="\n") as out:
+        out.write("# ACVD native port: SPU code manifest v1 (acvd-recomp/gen_spu_manifest.py).\n")
+        out.write("# Positions only, no code: each record lists SPU entry points and, per local-store range,\n")
+        out.write("# 'start:end:source:offset' (hex): where the same bytes lie in the user's prepared files.\n")
+        out.write("# acvd-prep spu-records rebuilds the code records from those files.\n")
+        for i, (rel, sha, _) in enumerate(sources):
+            out.write("source %d %s %s\n" % (i, rel, sha))
+        for line in lines:
+            out.write(line + "\n")
+    print("wrote %d records (%d not found in the prepared files, %d unreadable) to %s" % (len(lines), skipped, bad, args.out))
 
-    # Write the manifest.
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", newline="\n") as f:
-        f.write("# ACVD native port: SPU code manifest v1 (generated by acvd-recomp/gen_spu_manifest.py).\n")
-        f.write("# Positions only, no code: each record lists SPU entry points and, per local-store range\n")
-        f.write("# 'start:end:source:offset' (hex), where the same bytes lie in the user's prepared files.\n")
-        f.write("# ac4-prep spu-records rebuilds the code records from those files.\n")
-
-        for idx, (rel_path, sha) in enumerate(sources):
-            f.write(f"source {idx} {rel_path} {sha}\n")
-
-        for rec_id, (entries, ranges) in sorted(records.items()):
-            # Record id as 16-hex-char string.
-            rid = f"{rec_id:016x}"
-            # Entry points (hex, comma-separated, no 0x prefix — matches AC4 manifest style).
-            ep_str = ",".join(f"{e:x}" for e in sorted(entries))
-            # Ranges: start:end:src_idx:offset (all hex, no 0x).
-            range_str = " ".join(f"{ls_s:x}:{ls_e:x}:{si}:{fo:x}" for ls_s, ls_e, si, fo in ranges)
-            f.write(f"record {rid} {ep_str} {range_str}\n")
-
-    print(f"wrote {len(records)} record(s) to {out_path}", file=sys.stderr)
-    print(f"manifest: {out_path}")
+    if args.verify:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([str(args.verify), "spu-records", "--manifest", str(args.out), "--out", tmp, str(args.prepared)], check=True)
+            same = diff = missing = 0
+            for f in files:
+                g = Path(tmp) / f.name
+                if not g.exists():
+                    missing += 1
+                elif g.read_bytes() == f.read_bytes():
+                    same += 1
+                else:
+                    diff += 1
+            print("verify: %d equal, %d differ, %d not rebuilt (skipped records: %d)" % (same, diff, missing, skipped))
+            if diff:
+                sys.exit(1)
 
 
 if __name__ == "__main__":

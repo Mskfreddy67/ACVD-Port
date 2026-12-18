@@ -129,6 +129,30 @@ struct Thread {
     u32 cmd, lsa, ea, size;
   } mfc_ring[16] = {};
   u32 mfc_ring_pos = 0;
+  // Job self-check (jq_native, ACVD_JQ_VERIFY): vmode 1 = a normal run that also records its DMA
+  // writes and atomic commands; 2 = the reference run (native Edge hooks off) that writes nothing:
+  // it replays the recorded atomic results and records its own writes for the comparison.
+  struct VPut {
+    u32 ea = 0;
+    std::vector<u8> data;
+  };
+  struct VAtom {
+    char kind = 0;  // 'G' GETLLAR, 'P' PUTLLC, 'U' PUTLLUC
+    bool ok = true;
+    u8 line[128] = {};  // G: the data returned; P, U: the data written
+  };
+  struct VGet {
+    u32 ea = 0, lsa = 0;
+    std::vector<u8> data;
+  };
+  std::vector<VGet> vgets;  // the data the DMA reads returned (shared state like the output ring changes between the runs)
+  size_t vgnext = 0;
+  u8 vmode = 0;
+  bool no_native = false;  // step() skips the native Edge hooks
+  std::vector<VPut> vputs;
+  std::vector<VAtom> vatoms;
+  size_t vnext = 0;
+  u32 vmismatch = 0;  // replay found a different atomic command than the real run
   u64 mfc_count = 0, ch_reads = 0, ch_writes = 0, intr_events = 0, stops = 0;
   bool traced = false;  // --trace-spu matches this thread
   u64 op_hist[256] = {};  // executed instructions by decoded opcode (diagnostics)
@@ -219,6 +243,9 @@ struct Group {
 void run_thread(Thread& t);
 // Interpreter entry (spu_interp.cpp).
 void interpret(Thread& t);
+// One step of the interpreter loop (a native function, a compiled chunk or an interpreted block),
+// for a thread run by the host outside a thread group (jq_native.cpp). False: the program stopped.
+bool step(Thread& t);
 
 // Resets per-start state and deploys the image (§9.5). Called with the thread stopped.
 void prepare_start(Thread& t);

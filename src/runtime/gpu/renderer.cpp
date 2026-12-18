@@ -183,6 +183,8 @@ struct Surface {
   ID3D11RenderTargetView* as_color_rtv = nullptr;
   ID3D11ShaderResourceView* as_color_srv = nullptr;
   u64 as_color_serial = ~0ull;
+  u64 in_memory_serial = ~0ull;  // `written` when its pixels were last stored to guest memory
+  u32 pitch = 0;  // color surfaces: the surface pitch it was last rendered with (bytes per row)
   u64 as_color_frame = 0;  // the frame of the latest copies, and how many in it
   u32 as_color_count = 0;
 };
@@ -419,8 +421,12 @@ Targets bind_targets(bool want_depth, int clear_mask) {
       break;
     }
   }
-  for (u32 i = 0; i < n; ++i)
-    t.color[t.count++] = get_surface(dma_location(reg(kDmaReg[idx[i]])), reg(kOffsetReg[idx[i]]), t.color_format, gsw, gsh, false);
+  static const u32 kPitchReg[4] = {m::SET_SURFACE_PITCH_A, m::SET_SURFACE_PITCH_B, m::SET_SURFACE_PITCH_C, m::SET_SURFACE_PITCH_D};
+  for (u32 i = 0; i < n; ++i) {
+    t.color[t.count] = get_surface(dma_location(reg(kDmaReg[idx[i]])), reg(kOffsetReg[idx[i]]), t.color_format, gsw, gsh, false);
+    if (t.color[t.count]) t.color[t.count]->pitch = reg(kPitchReg[idx[i]]);
+    ++t.count;
+  }
   if (depth_on)
     t.depth = get_surface(dma_location(reg(m::SET_CONTEXT_DMA_ZETA)), reg(m::SET_SURFACE_ZETA_OFFSET), t.depth_format, gsw, gsh, true);
   const Surface* first = t.count ? t.color[0] : t.depth;
@@ -2415,8 +2421,14 @@ void flush_draw() {
   u32 tc2d = 0;
   for (u32 i = 0; i < 10; ++i) tc2d |= (reg(m::SET_TEX_COORD_CONTROL + 4 * i) & 1) << i;
   fst.flags[0] = tc2d;
-  bool float_rt = t.color_format >= 11 && t.color_format <= 13;
-  fst.flags[1] = reg(m::SET_ALPHA_TEST_ENABLE) && !float_rt ? (reg(m::SET_ALPHA_FUNC) & 7) + 1 : 0;
+  // The RSX tests alpha on 16-bit float targets too (formats 12 and 13, 32-bit floats, it does
+  // not): without it cut-out quads of the HDR scene are solid. ACVD_FP16_ALPHA=0: off, as before.
+  static const bool fp16_alpha = [] {
+    const char* e = std::getenv("ACVD_FP16_ALPHA");
+    return !(e && *e == '0');
+  }();
+  bool no_alpha_rt = t.color_format >= (fp16_alpha ? 12u : 11u) && t.color_format <= 13;
+  fst.flags[1] = reg(m::SET_ALPHA_TEST_ENABLE) && !no_alpha_rt ? (reg(m::SET_ALPHA_FUNC) & 7) + 1 : 0;
   fst.alpha[0] = (reg(m::SET_ALPHA_REF) & 0xff) / 255.0f;
   fst.alpha[2] = 1.0f / t.fx;  // window position: storage pixels -> the game's pixels
   fst.alpha[3] = 1.0f / t.fy;
@@ -3276,6 +3288,99 @@ void renderer_memory_written(u32 ea, u32 size) {
   for (u32 p = ea >> 12, e = u32(std::min<u64>((u64(ea) + size + 0xfff) >> 12, 1u << 20)); p < e; ++p) g_page_serial[p] = g_mem_serial;
 }
 void renderer_flush() {}
+
+// An RSX transfer (NV3089 / NV0039) is about to read guest memory at [ea, ea + bytes).
+// Rendered pixels stay on the host, so a transfer from a surface the game rendered read stale
+// memory: Verdict Day renders into scratch targets (0xc2ff0000: 256x256, 128x128 and 64x64 images
+// at load) and copies them into textures with NV3089, and those textures were all zero. The
+// surface there is stored to guest memory first, as the RSX would have left it: rows at the
+// surface's own pitch, only the part the transfer reads, A8R8G8B8 surfaces rendered in the last
+// two frames (an older one's memory may hold newer data by now), once per rendering.
+// OveredV fixed the same: patches/0032-rsx-gpu-nv3089-blit-and-pitch-aliased-rt.patch.
+// ACVD_SURFACE_STORE=0 turns it off. (It was off from b1d9094: entering a story mission removed the
+// D3D11 device, runs 20261214-202348 and -203033; notes/findings.md. Without it the emblems stay empty.)
+// Surfaces the game renders into main memory (io-mapped) are the CPU's to read: Verdict Day paints
+// the AC's textures on the RSX, waits for the label and DXT-compresses the pixels itself. At each
+// label or reference write the new renderings of such surfaces are stored to guest memory.
+static void store_surfaces(u32 ea, u32 bytes, bool main_only);
+static bool g_store_small_vram = true;
+
+void renderer_store_main_surfaces() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_MAIN_SURFACE");
+    return !e || *e != '0';
+  }();
+  static const bool small = [] {
+    const char* e = std::getenv("ACVD_VRAM_SURFACE");
+    return !e || *e != '0';
+  }();
+  g_store_small_vram = small;
+  if (on && g_have_device) store_surfaces(0, ~0u, true);
+}
+
+void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_SURFACE_STORE");
+    return !e || *e != '0';
+  }();
+  if (on && g_have_device && bytes) store_surfaces(ea, bytes, false);
+}
+
+static void store_surfaces(u32 ea, u32 bytes, bool main_only) {
+  const u64 rd_end = u64(ea) + bytes;
+  for (Surface* s : g_surfaces) {
+    if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
+    // main_only: main memory surfaces, plus the small video memory ones: the garage's environment capture
+    // (a 128x128 cube) which the game reads back with the CPU to light the AC. Without the pixels in guest
+    // memory it read the leftovers of the last mission and the AC glowed pink or white (notes/findings.md).
+    if (main_only && s->location != 1 && !(g_store_small_vram && s->location == 0 && s->gw <= 128 && s->gh <= 128)) continue;
+    if ((s->format != 4 && s->format != 5 && s->format != 8) || s->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
+    if (s->last_frame_written + 2 < g_frame) continue;
+    const u32 sea = offset_to_ea(s->offset, s->location), sp = s->pitch;
+    if (!sea || !s->gw || !s->gh || sp < s->gw * 4 || sp > 0x10000) continue;
+    const u64 send = u64(sea) + u64(sp) * (s->gh - 1) + s->gw * 4;
+    if (rd_end <= sea || ea >= send) continue;
+    s->in_memory_serial = s->written;
+    std::vector<u8> px;
+    u32 w = 0, h = 0;
+    bool ok = false;
+    // On the submission thread, in order with the other calls (the immediate context is its own).
+    ID3D11Texture2D* tex = s->tex;
+    tex->AddRef();
+    gpu::rec().call([&, tex](ID3D11DeviceContext*) {
+      ok = gpu::read_back_texture(tex, px, w, h);
+      tex->Release();
+    });
+    gpu::rec().finish();
+    if (!ok || !w || !h || px.size() < size_t(w) * h * 4) {
+      warn_once("surface-read", "a rendered surface could not be read back for an RSX transfer");
+      continue;
+    }
+    u64 lo = ~0ull, hi = 0;
+    for (u32 y = 0; y < s->gh; ++y) {  // storage is the game's size times the render scale: nearest pixel
+      const u64 row_ea = u64(sea) + u64(y) * sp;
+      // The row's pixels the transfer reads.
+      const u64 a = std::max<u64>(row_ea, ea), e = std::min<u64>(row_ea + s->gw * 4, rd_end);
+      if (a >= e) continue;
+      const u32 x0 = u32((a - row_ea) / 4), x1 = u32((e - row_ea + 3) / 4);
+      const u8* row = &px[size_t(std::min(h - 1, u32(u64(y) * h / s->gh))) * w * 4];
+      u8* d = ::ppu::mem() + row_ea + x0 * 4;
+      for (u32 x = x0; x < x1; ++x, d += 4) {
+        const u8* q = row + size_t(std::min(w - 1, u32(u64(x) * w / s->gw))) * 4;  // R, G, B, A
+        d[0] = q[3];
+        d[1] = q[0];
+        d[2] = q[1];
+        d[3] = q[2];
+      }
+      lo = std::min(lo, row_ea + x0 * 4);
+      hi = std::max(hi, row_ea + x1 * 4);
+    }
+    if (hi > lo) renderer_memory_written(u32(lo), u32(hi - lo));
+    static u32 stored = 0;
+    if (++stored <= 3 || stored % 100 == 0)
+      LOG_I("gpu", "rendered surface stored to guest memory (0x%08x, %ux%u, pitch %u), %u so far", sea, s->gw, s->gh, sp, stored);
+  }
+}
 
 bool renderer_hold_label(u32 ea, u32 value) {
   if (!g_have_device || !g_zp_on || !gpu::rec().async()) return false;

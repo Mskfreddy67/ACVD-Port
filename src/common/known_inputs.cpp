@@ -3,7 +3,8 @@
 namespace ac4::inputs {
 
 const char* const kModules[kModuleCount] = {"libsre",  "libsail", "libpamf",       "libdmux",   "libdmuxpamf",
-                                            "libadec", "libvpost", "libatrac3plus", "libatxdec", "libat3dec"};
+                                            "libadec", "libvpost", "libatrac3plus", "libatxdec", "libat3dec",
+                                            "libspurs_jq"};
 
 namespace {
 
@@ -20,6 +21,8 @@ const Known kModules493[kModuleCount] = {
     {"libatrac3plus.prx", "85b16a71db983ba298c881d4f439e0930969a1455d07fbebbe59ea4a3df04151", 20792},
     {"libatxdec.prx", "cad06f3a72111aca8f4d6a9c7397310a40a9ef98c703406a75935aaa422f1da1", 183600},
     {"libat3dec.prx", "67f51c3a556fef540ca5da15b1f7560d949640a7607fe4629c3c767264b6ad1b", 52200},
+    // Verdict Day: decrypted with RPCS3 0.0.44-20697 (2026-12-09), loaded at 0x0c800000.
+    {"libspurs_jq.prx", "dfe0a5b8fb7dec1cf15573db03a30b155948b39d61465feb384d4e64b613f641", 74864},
 };
 
 // Other versions' decryptions that differ from 4.93 (the other modules are identical there).
@@ -48,6 +51,11 @@ std::string module_other_version(const std::string& name, const std::string& sha
   return "";
 }
 
+// Verdict Day (BLUS31194, disc 01.00): the disc's EBOOT.BIN and RPCS3's decryption of it.
+const Known kEbootBin = {"EBOOT.BIN", "d832c502b4938e2396b676319b35c997721a8a73c27c354f03974fd5b5e7a884", 12350128};
+const Known kEbootElf = {"EBOOT.elf", "58242fdddb81afdc4ef5ad29cd29efbb4b2886a4dabeba4c456ce02ad3c57b3d", 31446192};
+
+const Known kFlashMp3 = {"flashMP3.pic", "adbd993483a41f53c994e080665fb5fbf36af783956d0e4ded30057b8b4e894a", 69695};
 const Known kFlashAtrac = {"flashATRAC.pic", "1edf54e1323dd736b71958ca56307d536dedc7c05ccb0dd3b2a3be1af5b50e30", 35131};
 
 }  // namespace ac4::inputs

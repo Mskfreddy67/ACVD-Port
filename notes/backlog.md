@@ -28,12 +28,17 @@ The steps follow the roadmap's order, one at a time, each measured with A/B pair
   - fallback: cap FMOD's simultaneous voices in heavy combat. Quiet and distant sounds would drop
     out, and voices would swap in and out.
 
-## 2. AC4 modal windows left in the runtime
+## 2. AC4 modal windows left in the runtime: done (2026-12-15)
 
-The system dialogs that the runtime draws itself (`src/runtime/sysdialog.cpp` over
-`runtime/ui/overlay`) came over from the Armored Core 4 port. Remove the ones Verdict Day does not
-need, and make the rest look like the game's own UI or skip them. To do first: list which windows
-the user still sees, and where (save, messages, OSK, others).
+24b7e1d removed the first-save question and progress window; 718e578 draws the text entry (the
+only runtime window the game reaches) and the unused save windows in the game's CAUTION / CONFIRM
+style. See findings 2026-12-15. Open: the Team Menu's team emblem does not stick offline.
+
+## 2a. Mouse
+
+Done: curve and dead-zone floor (d5f46d9). Still from OveredV (MIT): the chase
+reticle aim mode; mouse in the game's menus (needs VD's menu widget layout in guest memory).
+Our `[mouse] mode = camera` does nothing yet.
 
 ## 3. Black AC
 
@@ -76,6 +81,26 @@ menus.
 - Same suspicion as for the black AC: the game reading back a surface it rendered (the emblem
   baked into a render target, then copied or compressed by the CPU or SPU) gets nothing, because
   we never write surfaces back to guest memory. Check this before anything else.
+
+## 5. Visuals: black smoke, AC effects seen through objects (user, 2026-12-15)
+
+Two bugs in combat, both there before the native render ring (user's screenshots 2026-12-15):
+
+- **Black smoke.** After explosions, large black shapes with blocky, stair-stepped edges (a smoke
+  or shock-wave effect drawn black, apparently at a reduced resolution).
+- **AC effects through objects.** The AC's effects (booster glow, lights) are visible through
+  objects that should hide them.
+
+Checked so far (notes/findings.md, 2026-12-15):
+
+- Not a stale depth buffer read by an RSX transfer. Transfers read only four small colour
+  surfaces (256/128/64 at 0xc2ff0000, 512x256 at 0xc389de00), never a depth buffer.
+- Next suspect for the effects: the pixel-count reports (~90 per combat frame) that games use to
+  hide glows behind objects. Log what our counts return.
+- For the black smoke: the depth-as-colour copies (kDepthCopiesPerFrame = 8), and the low-
+  resolution effect target and its composite.
+
+Parked by the user: FPS first.
 
 ## Other ports to learn from
 
