@@ -839,11 +839,13 @@ bool cull(Thread& t) {
   const CullGroup second = load_group(1), none{_mm_setzero_si128(), _mm_setzero_si128()};
   store_group(none, 15);  // the two pipeline-fill iterations
   store_group(none, 15);
+  u32 m = cull_mask(cur) | (1 == groups ? tail : 0);
   for (u32 k = 0; k < groups; ++k) {
-    const u32 m = cull_mask(cur) | (k + 1 == groups ? tail : 0);
     const CullGroup after = k == 0 ? second : k + 1 < groups ? load_group(k + 1) : none;
+    const u32 mn = k + 1 < groups ? cull_mask(after) | (k + 2 == groups ? tail : 0) : 0;
     store_group(cur, m);
     cur = after;
+    m = mn;
   }
 
   // +0x4FB0..+0x4FE0: count to ctx+0x190, call +0x190 (ctx, aligned end).
@@ -1435,7 +1437,7 @@ int test_cull(Rig& g, u32 slot, std::mt19937& rng) {
     for (u32 i = 0; i < idx_bytes; i += 2) {
       u32 x = rng() % nverts;
       if (i >= 2 && rng() % 8 == 0) x = (u32(ref.ls[kIdx + i - 2]) << 8) | ref.ls[kIdx + i - 1];
-      if (rng() % 512 == 0) x = rng() & 0xffff;
+      { const bool wild = rng() % 512 == 0; const u32 w = rng() & 0xffff; if (wild && !std::getenv("ACVD_SELFTEST_NOWILD")) x = w; }
       ref.ls[kIdx + i] = u8(x >> 8), ref.ls[kIdx + i + 1] = u8(x);
     }
     for (int r = 0; r < 128; ++r)
@@ -1481,6 +1483,28 @@ int test_cull(Rig& g, u32 slot, std::mt19937& rng) {
       std::printf("cull: case %llu: %u triangles, mode %u, fmt %u, kind %d: pc %05x/%05x, r80 %08x/%08x, regs %s\n",
                   (unsigned long long)cases, tris, mode, c[0x140], kind, ref.pc, nat.pc, ref.gpr[80].u32x[3], nat.gpr[80].u32x[3],
                   same ? "same" : "differ");
+      {  // the first output index that differs: the triangle the native loop dropped (or kept)
+        const u32 kept = ref.gpr[80].u32x[3];
+        for (u32 p = 0; p < std::max<u32>(kept, nat.gpr[80].u32x[3]) + 3; p += 3) {
+          const u8* x = ref.ls + kIdx + 2 * p;
+          const u8* y = nat.ls + kIdx + 2 * p;
+          if (!std::memcmp(x, y, 6)) continue;
+          std::printf("  output triangle %u: SPU %02x%02x %02x%02x %02x%02x, native %02x%02x %02x%02x %02x%02x\n", p / 3, x[0], x[1], x[2], x[3], x[4], x[5], y[0], y[1], y[2], y[3], y[4], y[5]);
+          for (int e = 0; e < 3; ++e) {
+            const u32 vi = (u32(x[2 * e]) << 8 | x[2 * e + 1]) + 0;
+            if (kVtx + 16 * vi + 16 > kLsSize) continue;
+            const u8* v = ref.ls + kVtx + 16 * vi;
+            auto be = [&](int o) { return __builtin_bswap32(*reinterpret_cast<const u32*>(v + o)); };
+            float fx, fy;
+            u32 bx = be(0), by = be(4);
+            std::memcpy(&fx, &bx, 4);
+            std::memcpy(&fy, &by, 4);
+            std::printf("    vertex %u: x %08x (%g) y %08x (%g) flags %08x w %08x\n", vi, bx, fx, by, fy, be(8), be(12));
+          }
+          std::printf("    v0 %u, ctx[0x140] %u, total ni %u\n", v0, c[0x140], ni);
+          break;
+        }
+      }
       for (u32 a = 0; a < kLsSize; a += 16)
         if (std::memcmp(nat.ls + a, ref.ls + a, 16)) {
           std::printf("  LS %05x: SPU", a);
@@ -1520,6 +1544,9 @@ int selftest(const std::string& eboot, u64 job_offset) {
     return 2;
   }
   int rc = 0;
+  const char* only = std::getenv("ACVD_SELFTEST_ONLY");  // "cull": just the cull test
+  const u32 seed_add = std::getenv("ACVD_SELFTEST_SEED") ? u32(std::atoi(std::getenv("ACVD_SELFTEST_SEED"))) : 0;
+  if (!only)
   {  // the vector slow path against ops::xf_slow
     std::mt19937 rng(777);
     u64 bad = 0, n = 0;
@@ -1548,16 +1575,18 @@ int selftest(const std::string& eboot, u64 job_offset) {
   for (u32 slot : {kSlotA, kSlotB}) {
     Rig g;
     for (Thread* t : {g.ref.get(), g.nat.get()}) std::memcpy(t->ls + slot, job.data(), std::min<size_t>(job.size(), kLsSize - slot));
-    std::mt19937 rng(12345 + slot);
+    std::mt19937 rng(12345 + slot + 1000003u * seed_add);
     if (code_hash(g.ref->ls + slot + kNormalizeOff, kNormalizeLen) != kNormalizeHash) {
       std::printf("the job image at 0x%llx is not the expected one\n", (unsigned long long)job_offset);
       return 2;
     }
-    rc |= test_normalize(g, slot, rng);
-    rc |= test_transform(g, slot, rng);
-    rc |= test_skin(g, slot, rng);
+    if (!only) {
+      rc |= test_normalize(g, slot, rng);
+      rc |= test_transform(g, slot, rng);
+      rc |= test_skin(g, slot, rng);
+    }
     rc |= test_cull(g, slot, rng);
-    rc |= test_fill(g, slot, rng);  // last: the other tests' random sequences stay as they were
+    if (!only) rc |= test_fill(g, slot, rng);  // last: the other tests' random sequences stay as they were
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
   return rc;
