@@ -67,7 +67,11 @@ game on your PC (this takes a while the first time) and starts it. Nothing is up
 | Problem | Details |
 | --- | --- |
 | Combat runs at about 25 fps (target 30); heavy fights drop to 15-20 | the game's SPU work is the bottleneck |
-| The AC is drawn too dark, almost black (Workshop and combat) | the material's base colour comes out near zero; being investigated |
+| The AC can turn pink or white in the Workshop after a while | a fix is in; not yet confirmed over long sessions |
+| The game can freeze for a few seconds (the log says `STALL`), rarely longer | the native geometry job queue sometimes waits for a job; recorded, cause not found. If the game then stops for good, restart it |
+| The Team Menu's team emblem may not stay set; emblem previews can stay empty | offline saves; recorded |
+| The game can end with "graphics device removed" (DEVICE_HUNG) in long sorties | seen three times in test runs; the game now shows a message box and quits cleanly |
+| The mouse works only in missions (it turns the camera); it does nothing in the menus | `[mouse] mode` is stored but not used yet |
 | Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
 | The game can stop after 35-50 minutes of play | FMOD's memory runs out (the game's own error message); being investigated |
 | Sound can drop out in heavy fights | FMOD's SPU mixer is overloaded |
