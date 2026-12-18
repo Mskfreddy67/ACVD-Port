@@ -3303,12 +3303,18 @@ void renderer_flush() {}
 // the AC's textures on the RSX, waits for the label and DXT-compresses the pixels itself. At each
 // label or reference write the new renderings of such surfaces are stored to guest memory.
 static void store_surfaces(u32 ea, u32 bytes, bool main_only);
+static bool g_store_small_vram = true;
 
 void renderer_store_main_surfaces() {
   static const bool on = [] {
     const char* e = std::getenv("ACVD_MAIN_SURFACE");
     return !e || *e != '0';
   }();
+  static const bool small = [] {
+    const char* e = std::getenv("ACVD_VRAM_SURFACE");
+    return !e || *e != '0';
+  }();
+  g_store_small_vram = small;
   if (on && g_have_device) store_surfaces(0, ~0u, true);
 }
 
@@ -3324,7 +3330,10 @@ static void store_surfaces(u32 ea, u32 bytes, bool main_only) {
   const u64 rd_end = u64(ea) + bytes;
   for (Surface* s : g_surfaces) {
     if (s->depth || !s->tex || s->written == s->in_memory_serial) continue;
-    if (main_only && s->location != 1) continue;
+    // main_only: main memory surfaces, plus the small video memory ones: the garage's environment capture
+    // (a 128x128 cube) which the game reads back with the CPU to light the AC. Without the pixels in guest
+    // memory it read the leftovers of the last mission and the AC glowed pink or white (notes/findings.md).
+    if (main_only && s->location != 1 && !(g_store_small_vram && s->location == 0 && s->gw <= 128 && s->gh <= 128)) continue;
     if ((s->format != 4 && s->format != 5 && s->format != 8) || s->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
     if (s->last_frame_written + 2 < g_frame) continue;
     const u32 sea = offset_to_ea(s->offset, s->location), sp = s->pitch;
