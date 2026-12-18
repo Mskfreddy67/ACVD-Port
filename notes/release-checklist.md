@@ -23,6 +23,9 @@
 - Smoke: black blocky smoke after explosions; booster glow through objects. Not investigated.
 - FMOD memory: the game can stop after 35-50 minutes (FMOD's own out-of-memory message).
 - DEVICE_HUNG: three device removals in test runs (all with the native render ring on); the game now ends with a message box.
-- Mouse: turns the camera in missions and fires; no mouse in the menus; `[mouse] mode` not read.
+- Mouse: turns the camera in missions (`[mouse] mode = stick|camera`, both read) and fires; in menus it points and clicks (checked in settings_file.cpp and bindings.cpp 2026-12-18; the 2026-12-15 note saying otherwise was stale); no aim reticle. Little tested.
 - Shaders: 0.1-0.3 s stalls at the first use of each shader.
 - Native self-check (`ACVD_JQ_VERIFY`) reports ~2-4 differing jobs per million that come from the check itself or timing, not from the native hooks.
+
+## Game version check (2026-12-18)
+The launcher compares the game folder and EBOOT.elf with the tested USA BLUS31194 disc 01.00 (EBOOT.elf SHA-256 58242fdd...57b3d, in `src/common/known_inputs.cpp`). Another disc version, the EUR disc or another EBOOT.elf gives an amber warning and a question at Set up; the tools then warn instead of stopping (`ACVD_ALLOW_UNVERIFIED`). Another title, a missing file or a non-ELF file stays an error. NOT run through the GUI; the disc check was tested with a console harness (tested, different and non-ELF files).
