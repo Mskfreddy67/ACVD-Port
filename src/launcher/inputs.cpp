@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <deque>
 #include <vector>
 
@@ -115,19 +116,36 @@ Status check_disc(const fs::path& disc, const Found& f) {
   } catch (const std::exception& e) {
     return {Verdict::Bad, std::string("PARAM.SFO unreadable: ") + e.what(), ""};
   }
-  if (id == ki::kAcvdTitleIdEu)
-    return {Verdict::Bad, "The European disc (" + id + ") is not supported yet: the port is made with the USA disc " + ki::kTitleId + ".", ""};
-  if (id != ki::kTitleId)
+  // Versions of Verdict Day other than the tested one (USA BLUS31194, disc 01.00) are allowed with a
+  // warning: the patches and the SPU manifest are tied to the tested executable.
+  const std::string kUntested = " This version of the game has not been tested: crashes or slow running are possible.";
+  const bool eu = id == ki::kAcvdTitleIdEu;
+  if (!eu && id != ki::kTitleId)
     return {Verdict::Bad, "This is " + id + ", not " + ki::kTitleName + " (USA, " + ki::kTitleId + ").", ""};
-  if (version != ki::kDiscVersion)
-    return {Verdict::Bad, std::string(ki::kTitleId) + " disc " + version + ": the port supports disc " + ki::kDiscVersion + ".", ""};
+  std::string warn, warn_details;
+  if (eu) {
+    warn = "European disc (" + id + ").";
+    warn_details = "title id " + id;
+  } else if (version != ki::kDiscVersion) {
+    warn = std::string(ki::kTitleId) + " disc " + version + ".";
+    warn_details = "disc version " + version + ", tested " + ki::kDiscVersion;
+  }
   if (f.eboot_elf.empty())
     return {Verdict::Bad, "EBOOT.elf not found: decrypt PS3_GAME\\USRDIR\\EBOOT.BIN.",
             "EBOOT.elf found neither in " + narrow((disc / "PS3_GAME" / "USRDIR").wstring()) + " nor in the decrypted files' folder"};
+  {  // not an ELF at all (for example EBOOT.BIN, still encrypted): not a version question
+    std::ifstream in(f.eboot_elf, std::ios::binary);
+    char magic[4] = {};
+    in.read(magic, 4);
+    if (std::memcmp(magic, "\x7f" "ELF", 4) != 0)
+      return {Verdict::Bad, "EBOOT.elf is not a decrypted executable (decrypt EBOOT.BIN again).", narrow(f.eboot_elf.wstring())};
+  }
   std::string h = hash_of(f.eboot_elf);
-  if (h != ki::kEbootElf.sha256)
-    return {Verdict::Bad, std::string("EBOOT.elf is not the decrypted executable of disc ") + ki::kDiscVersion + " (decrypt EBOOT.BIN again).",
-            narrow(f.eboot_elf.wstring()) + ": sha256 " + h + ", expected " + ki::kEbootElf.sha256};
+  if (h != ki::kEbootElf.sha256) {
+    warn += std::string(warn.empty() ? "" : " ") + "EBOOT.elf differs from the tested one.";
+    warn_details += narrow(f.eboot_elf.wstring()) + ": sha256 " + h + ", tested " + ki::kEbootElf.sha256;
+  }
+  if (!warn.empty()) return {Verdict::Warn, warn + kUntested, warn_details};
   return {Verdict::Ok, std::string(ki::kTitleName) + " (" + ki::kTitleId + ", disc " + version + "), EBOOT.elf", ""};
 }
 

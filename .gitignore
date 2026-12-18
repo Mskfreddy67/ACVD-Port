@@ -27,3 +27,6 @@ tail_*
 *.suo
 Thumbs.db
 .DS_Store
+
+# Analysis output (frames captured from the game)
+acvd-recomp/diag-out/

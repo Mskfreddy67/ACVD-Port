@@ -116,6 +116,9 @@ int main(int argc, char** argv) {
       std::istringstream in(std::string(raw.begin(), raw.end()));
       std::string line;
       size_t rules = 0, words = 0;
+      // The launcher sets this when the player chose to go on with an untested game version: a rule that
+      // does not fit that executable is then skipped with a warning instead of stopping the build.
+      const bool lenient = std::getenv("ACVD_ALLOW_UNVERIFIED") != nullptr;
       while (std::getline(in, line)) {
         if (size_t c = line.find('#'); c != std::string::npos) line.resize(c);
         std::istringstream ls(line);
@@ -124,8 +127,12 @@ int main(int argc, char** argv) {
         if (kind == "word") {
           if (!(ls >> fn >> o >> v)) throw std::runtime_error("bad patch line: " + line);
           u32 at = parse_u32(fn.c_str());
-          if (!img.mapped(at, 4) || img.r32(at) != parse_u32(o.c_str()))
-            throw std::runtime_error(ac4::strprintf("patch: word at 0x%08x is not 0x%s (another game version?)", at, o.c_str() + (o.rfind("0x", 0) == 0 ? 2 : 0)));
+          if (!img.mapped(at, 4) || img.r32(at) != parse_u32(o.c_str())) {
+            std::string why = ac4::strprintf("patch: word at 0x%08x is not 0x%s (another game version?)", at, o.c_str() + (o.rfind("0x", 0) == 0 ? 2 : 0));
+            if (!lenient) throw std::runtime_error(why);
+            std::fprintf(stderr, "warning: %s: rule skipped\n", why.c_str());
+            continue;
+          }
           img.patch32(at, parse_u32(o.c_str()), parse_u32(v.c_str()));
           ++rules;
           ++words;
@@ -136,20 +143,29 @@ int main(int argc, char** argv) {
         u32 entry = parse_u32(fn.c_str()), old_imm = parse_u32(o.c_str()), new_imm = parse_u32(v.c_str());
         u32 want = parse_u32(cnt.c_str());
         auto it = an.functions().find(entry);
-        if (it == an.functions().end()) throw std::runtime_error(ac4::strprintf("patch: no function at 0x%08x", entry));
-        u32 found = 0;
+        if (it == an.functions().end()) {
+          std::string why = ac4::strprintf("patch: no function at 0x%08x", entry);
+          if (!lenient) throw std::runtime_error(why);
+          std::fprintf(stderr, "warning: %s: rule skipped\n", why.c_str());
+          continue;
+        }
+        std::vector<std::pair<u32, u32>> hits;  // checked first, patched only when the count is right
         for (u32 x : it->second.insns) {
           u32 w = img.r32(x);
           bool lis = ((w >> 16) & 31) == 0;
           if ((w >> 26) != 15 || (w & 0xffff) != old_imm || lis != (mn == "lis")) continue;
-          img.patch32(x, w, (w & 0xffff0000u) | (new_imm & 0xffff));
-          ++found;
+          hits.push_back({x, w});
         }
-        if (found != want)
-          throw std::runtime_error(ac4::strprintf("patch: %u %s 0x%x in 0x%08x, expected %u (another game version?)", found, mn.c_str(),
-                                             old_imm, entry, want));
+        if (hits.size() != want) {
+          std::string why = ac4::strprintf("patch: %zu %s 0x%x in 0x%08x, expected %u (another game version?)", hits.size(), mn.c_str(),
+                                           old_imm, entry, want);
+          if (!lenient) throw std::runtime_error(why);
+          std::fprintf(stderr, "warning: %s: rule skipped\n", why.c_str());
+          continue;
+        }
+        for (auto [x, w] : hits) img.patch32(x, w, (w & 0xffff0000u) | (new_imm & 0xffff));
         ++rules;
-        words += found;
+        words += hits.size();
       }
       std::printf("%zu patch rule(s), %zu instruction(s) rewritten (%s)\n", rules, words, argv[i + 1]);
     }

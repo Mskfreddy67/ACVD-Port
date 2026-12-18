@@ -4,6 +4,7 @@
 // runtime: eboot.elf, lle/<module>.elf (relocated to their fixed slots) and the dev_flash files
 // the game reads. Nothing is decrypted here.
 #include <cstdio>
+#include <cstdlib>
 
 #include "common/known_inputs.h"
 #include "prep/formats.h"
@@ -20,6 +21,11 @@ std::string verify(const fs::path& p, const ki::Known& k, const std::string& wha
   std::error_code ec;
   if (!fs::is_regular_file(p, ec)) throw std::runtime_error(what + " not found: " + p.string());
   std::string h = crypto::sha256_file_hex(p.string());
+  if (h != k.sha256 && std::getenv("ACVD_ALLOW_UNVERIFIED")) {  // the launcher's player chose to go on with an untested version
+    std::fprintf(stderr, "warning: %s is not the tested file (sha256 %s, tested %s): going on, crashes or slow running are possible\n",
+                 what.c_str(), h.c_str(), k.sha256);
+    return h;
+  }
   if (h != k.sha256)
     throw std::runtime_error(strprintf("%s is not the expected file (%llu bytes, sha256 %s; expected %llu bytes, sha256 %s): %s",
                                        what.c_str(), (unsigned long long)fs::file_size(p, ec), h.c_str(),
@@ -50,12 +56,17 @@ std::string import_inputs(const ImportInputs& in, const fs::path& out, const fs:
     return it != sfo.end() && std::holds_alternative<std::string>(it->second) ? std::get<std::string>(it->second) : std::string();
   };
   std::string title_id = str("TITLE_ID"), version = str("VERSION");
-  if (title_id == ki::kAcvdTitleIdEu)
+  const bool lenient = std::getenv("ACVD_ALLOW_UNVERIFIED") != nullptr;
+  if (title_id == ki::kAcvdTitleIdEu && lenient)
+    std::fprintf(stderr, "warning: the European disc (%s) has not been tested: going on\n", title_id.c_str());
+  else if (title_id == ki::kAcvdTitleIdEu)
     throw std::runtime_error("the disc folder holds the European disc (" + title_id + "); the port supports the USA disc " +
                              ki::kTitleId + " so far");
-  if (title_id != ki::kTitleId)
+  if (title_id != ki::kTitleId && title_id != ki::kAcvdTitleIdEu)
     throw std::runtime_error("the disc folder holds " + title_id + ", not " + ki::kTitleName + " (" + ki::kTitleId + ")");
-  if (version != ki::kDiscVersion)
+  if (version != ki::kDiscVersion && lenient)
+    std::fprintf(stderr, "warning: disc version %s has not been tested: going on\n", version.c_str());
+  else if (version != ki::kDiscVersion)
     throw std::runtime_error("the disc folder is disc version " + version + "; the port supports disc version " + ki::kDiscVersion);
   m += "[disc PARAM.SFO]\n" + sfo_to_text(sfo);
 
@@ -63,7 +74,7 @@ std::string import_inputs(const ImportInputs& in, const fs::path& out, const fs:
   std::string eh = verify(in.eboot_elf, ki::kEbootElf, "the decrypted executable (EBOOT.elf)");
   copy_verified(in.eboot_elf, out / "eboot.elf");
   m += strprintf("[inputs]\nEBOOT.elf sha256=%s\n", eh.c_str());
-  m += strprintf("[outputs]\neboot.elf size=%llu sha256=%s\n", (unsigned long long)ki::kEbootElf.size, eh.c_str());
+  m += strprintf("[outputs]\neboot.elf size=%llu sha256=%s\n", (unsigned long long)fs::file_size(in.eboot_elf, ec), eh.c_str());
 
   // The system modules: relocated to their slots, as the recompiler and runtime expect them.
   std::string lle;

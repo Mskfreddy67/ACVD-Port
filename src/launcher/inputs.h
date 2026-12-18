@@ -12,7 +12,8 @@ namespace launcher {
 
 namespace fs = std::filesystem;
 
-enum class Verdict { Empty, Ok, Optional, Bad };
+// Warn: a game version the port has not been tested with; setup may continue (the window says so).
+enum class Verdict { Empty, Ok, Optional, Warn, Bad };
 struct Status {
   Verdict verdict = Verdict::Empty;
   std::string text;     // one line for the window
