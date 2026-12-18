@@ -276,6 +276,7 @@ int main(int argc, char** argv) {
     else if (a == "--dump-shaders") c.dump_shaders = true;
     else if (a == "--shader-collect") c.shader_collect = true;
     else if (a == "--spu-collect") c.spu_collect = true;
+    else if (a == "--spu-cache") c.spu_cache = next();  // where --spu-collect writes (the launcher: <data>\spu_collected)
     else if (a == "--spu-interp") c.spu_interp = true;
     else if (a == "--skip-fp") {
       std::string v = next();
@@ -302,6 +303,7 @@ int main(int argc, char** argv) {
                   "  --trace-hle          Log every HLE call with args/return: hle: name(args) -> ret [thread]\n"
                   "  --trace-rsx [level]  Trace RSX methods\n"
                   "  --spu-collect        Record SPU code traces to local/spu_cache\n"
+                  "  --spu-cache <dir>    Folder for --spu-collect records (default <data>/spu_cache)\n"
                   "  --spu-interp         Run SPU via interpreter instead of compiled code\n"
                   "  --lenient            Unimplemented HLE calls return 0 instead of asserting\n"
                   "  --help, -h           Show this help message\n",

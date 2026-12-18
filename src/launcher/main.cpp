@@ -1032,10 +1032,13 @@ void on_prep_update() {
 }
 
 // ---- the game ----
+size_t g_spu_declined = 0;  // the record count the player declined to translate in this session
+
 void play(bool safe_mode) {
   fs::path exe = Setup::game_exe(g_cfg);
   std::wstring cmd = quote_arg(exe.wstring()) + L" --data " + quote_arg(g_cfg.data.wstring()) + L" --user " + quote_arg(user_dir().wstring()) +
-                     L" --disc " + quote_arg(g_cfg.disc.wstring()) + L" --flash " + quote_arg(Setup::flash_dir(g_cfg).wstring()) + L" --keep-runs 10";
+                     L" --disc " + quote_arg(g_cfg.disc.wstring()) + L" --flash " + quote_arg(Setup::flash_dir(g_cfg).wstring()) + L" --keep-runs 10" +
+                     L" --spu-collect --spu-cache " + quote_arg((g_cfg.data / "spu_collected").wstring());  // records of SPU code no translation covers
   if (safe_mode) cmd += L" --safe-mode";
   STARTUPINFOW si{};
   si.cb = sizeof si;
@@ -1459,6 +1462,16 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_note = L"The game stopped with an error" + (error.empty() ? std::wstring(L".") : L": " + widen(error)) + L" Log: " + log.wstring();
       }
       update_buttons();
+      if (size_t n = Setup::new_spu_records(g_cfg); n && n != g_spu_declined && !g_setup.running()) {
+        if (message(widen(ac4::strprintf("The game met %zu pieces of SPU code that were not translated ahead of time, so they ran slowly.\n\n"
+                                         "Translate them now? The game is built again (a few minutes). Everything else stays as it is, and you can "
+                                         "also do it later with More > Rebuild the game.",
+                                         n)),
+                    MB_YESNO | MB_ICONQUESTION) == IDYES)
+          start_setup();
+        else
+          g_spu_declined = n;
+      }
       return 0;
     }
     case WM_CTLCOLORSTATIC: {

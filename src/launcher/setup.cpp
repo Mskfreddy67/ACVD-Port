@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -82,6 +83,26 @@ fs::path tools_dir(const SetupConfig& c) { return c.data / "tools"; }
 // (sources elsewhere would repeat the whole install path in every object path).
 fs::path gen_dir(const SetupConfig& c) { return build_dir(c) / "gen"; }
 
+// SPU code records the game wrote while played (--spu-collect --spu-cache): code with no translated
+// version. They are translated with the manifest's records by the next SPU step.
+fs::path collected_dir(const SetupConfig& c) { return c.data / "spu_collected"; }
+std::vector<std::string> collected_names(const SetupConfig& c) {
+  std::vector<std::string> v;
+  std::error_code ec;
+  for (const auto& e : fs::directory_iterator(collected_dir(c), ec))
+    if (e.path().extension() == ".spurec") v.push_back(e.path().filename().string());
+  std::sort(v.begin(), v.end());
+  return v;
+}
+std::string collected_stamp(const SetupConfig& c) {
+  std::string s;
+  for (const std::string& n : collected_names(c)) s += n + "\n";
+  const auto h = ac4::crypto::sha256(s.data(), s.size());
+  std::string hex;
+  for (unsigned char b : h) hex += ac4::strprintf("%02x", b);
+  return hex;
+}
+
 // Each step's record: what it was made from. A step is redone when its record differs.
 std::string stamp(const SetupConfig& c, size_t step) {
   switch (step) {
@@ -97,7 +118,7 @@ std::string stamp(const SetupConfig& c, size_t step) {
     case kSpu:
       return "prepared " + content_hash(prepared(c) / "manifest.txt") + "\nlle " + content_hash(prepared(c) / "lle" / "manifest.txt") +
              "\nmanifest " + content_hash(c.src / "data" / "spu_manifest.txt") + "\nspurecomp " +
-             file_stamp(build_dir(c) / "acvd-spurecomp.exe");
+             file_stamp(build_dir(c) / "acvd-spurecomp.exe") + "\ncollected " + collected_stamp(c);
     default:
       return "";
   }
@@ -191,6 +212,13 @@ Setup::~Setup() {
 
 fs::path Setup::game_exe(const SetupConfig& c) { return build_dir(c) / "acvd.exe"; }
 fs::path Setup::flash_dir(const SetupConfig& c) { return flash(c); }
+
+size_t Setup::new_spu_records(const SetupConfig& c) {
+  // The records the last SPU step used: its stamp holds a hash of their names; count what is there
+  // now when the stamp differs.
+  if (read_state(c, kSpu).find("collected " + collected_stamp(c)) != std::string::npos) return 0;
+  return collected_names(c).size();
+}
 
 bool Setup::ready(const SetupConfig& c) {
   if (!is_file(game_exe(c))) return false;
@@ -456,12 +484,22 @@ void Setup::run(SetupConfig c) {
          [&] {
            fs::create_directories(gen_dir(c) / "spu", ec);  // acvd-spurecomp, too, writes only what changed
            fs::remove_all(c.data / "spu_cache", ec);  // records of another system software version go too
-           // No SPU code manifest in these sources yet: nothing to translate ahead of time, the game
-           // runs its SPU code in the interpreter (slow).
-           if (!is_file(c.src / "data" / "spu_manifest.txt")) return true;
-           return exec(prep, {L"spu-records", L"--manifest", w(c.src / "data" / "spu_manifest.txt"), L"--out", w(c.data / "spu_cache"), w(prepared(c))},
-                       c.data) &&
-                  exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache")}, c.data);
+           // The manifest's records (from the player's own game files), plus what the game recorded
+           // while played (code that no record covered, e.g. made at run time).
+           if (is_file(c.src / "data" / "spu_manifest.txt") &&
+               !exec(prep, {L"spu-records", L"--manifest", w(c.src / "data" / "spu_manifest.txt"), L"--out", w(c.data / "spu_cache"), w(prepared(c))},
+                     c.data))
+             return false;
+           fs::create_directories(c.data / "spu_cache", ec);
+           size_t extra = 0;
+           for (const std::string& n : collected_names(c)) {
+             fs::copy_file(collected_dir(c) / n, c.data / "spu_cache" / n, fs::copy_options::skip_existing, ec);
+             ++extra;
+           }
+           if (extra) log("SPU code the game recorded while played: " + std::to_string(extra) + " records");
+           // Nothing to translate (no manifest, nothing recorded): the game runs its SPU code in the interpreter (slow).
+           if (!is_file(c.src / "data" / "spu_manifest.txt") && !extra) return true;
+           return exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache")}, c.data);
          },
          "Translating the SPU code failed"},
     };

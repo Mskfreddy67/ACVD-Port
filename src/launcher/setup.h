@@ -54,6 +54,9 @@ class Setup {
   static fs::path game_exe(const SetupConfig& c);
   // The dev_flash folder the game reads (the one file it needs, flashATRAC.pic, imported).
   static fs::path flash_dir(const SetupConfig& c);
+  // SPU code the game met while played and had no translated version of (<data>\spu_collected),
+  // not yet translated: how many records. A setup run (step 'SPU') translates them too.
+  static size_t new_spu_records(const SetupConfig& c);
   // Disk space the setup still needs in the install folder (bytes, estimate).
   static unsigned long long space_needed(const SetupConfig& c);
 

@@ -60,6 +60,14 @@ steps are in [`notes/plan.md`](notes/plan.md).
 - **SPU code.** `acvd-spurecomp` translates the game's SPU programs ahead of time. The code is
   collected from test runs (`--spu-collect`, then `tools\spu_aot.ps1`); anything not collected yet
   runs in an SPU interpreter.
+  - **For players:** the setup translates the SPU code whose place in your game files is listed in
+    `data/spu_manifest.txt` (positions only, no game code). A few hundred pieces of SPU code are made
+    while the game runs and cannot be listed that way. The launcher starts the game with
+    `--spu-collect`, which writes those pieces to `<install folder>\spu_collected` on your PC; they
+    run slowly (interpreted) in that first session. When you quit, the launcher offers to translate
+    them: it rebuilds the game once (a few minutes) and they run at full speed from then on. You can
+    say no and use More > Rebuild the game later. Nothing leaves your PC, and the recorded files hold
+    your game's code, so they are never part of the repository or a release.
 - **Graphics.** The RSX command stream is drawn with Direct3D 11. The game's vertex and fragment
   programs are converted to HLSL.
 - **System.** Files, saves, audio output, input, threads and synchronisation are reimplemented
