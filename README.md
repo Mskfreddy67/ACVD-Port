@@ -29,18 +29,21 @@ In this document, **confirmed** means: checked in the game by the author. Anythi
 ### What works (confirmed)
 
 - The menus.
-- Missions.
+- Missions: they have been played (this does not mean the game has been played through).
 - Sound.
 - The Workshop.
 - The Mission Report.
+- Keyboard and mouse controls in missions: W / A / S / D, Space, Q, Shift, E, F, V, Tab / Escape,
+  Enter, I / J / K / L, the mouse buttons for the arm units, and the mouse turning the camera.
+- Keyboard control of the menus (Enter / Space, Escape / Backspace) and choosing a mission with
+  the keys.
 
 **Expected to work, awaiting author confirmation:**
 
 - Saving (Setup and after a restart).
 - Entering the pilot name.
 - Window modes: windowed, borderless fullscreen, fullscreen; F11 / Alt+Enter.
-- Keyboard control of the menus: Enter / Space (confirm), Escape / Backspace (back).
-- Mission keys: Q, Shift, F, V, E and the mouse buttons for the arm units.
+- Window resolution.
 
 **Not working (confirmed):** the mouse in the menus.
 
@@ -110,26 +113,27 @@ Settings in the launcher (stored in `settings.ini`):
 | Setting | Values | Recommended |
 | --- | --- | --- |
 | Window mode | Windowed, Borderless fullscreen, Fullscreen (F11 / Alt+Enter switch) | expected to work, awaiting author confirmation |
-| Resolution (windowed) | 1280x720 up to 3840x2160 | not confirmed |
+| Resolution (windowed) | 1280x720 up to 3840x2160 | expected to work, awaiting author confirmation |
 | Frame rate | 30, 60, 120, 144, display refresh rate, uncapped | 30 |
 
 ## Controls
 
-Default bindings from `settings.ini` (all can be changed there). Confirmed: the mouse turns the
-camera in missions. The mouse does not work in the menus (confirmed). The gamepad is **not
-tested**. Other inputs are marked in the table.
+Default bindings from `settings.ini` (all can be changed there). All keyboard and mouse
+controls below are confirmed. The mouse does not work in the menus (confirmed). The gamepad is
+**not tested**.
 
 | Action | Default input | State |
 | --- | --- | --- |
-| Move; menu cursor in the mission-selection menu | W / A / S / D | not confirmed |
-| Turn and look | mouse; or I / J / K / L | mouse confirmed; keys not confirmed |
-| Left arm unit / right arm unit | left / right mouse button | expected to work, awaiting author confirmation |
-| Shoulder unit | E | expected to work, awaiting author confirmation |
-| Jump / boost drive | Space | not confirmed |
-| Boost on/off, high boost | Q, Shift | expected to work, awaiting author confirmation |
-| Recon unit, scan mode | F, V | expected to work, awaiting author confirmation |
-| Pause, select | Tab or Escape, Enter | not confirmed |
-| Menus: confirm, back | Enter / Space, Escape / Backspace | expected to work, awaiting author confirmation |
+| Move; menu cursor in the mission-selection menu | W / A / S / D | confirmed |
+| Turn and look | mouse; or I / J / K / L | confirmed |
+| Left arm unit / right arm unit | left / right mouse button | confirmed |
+| Shoulder unit | E | confirmed |
+| Jump / boost drive | Space | confirmed |
+| Boost on/off, high boost | Q, Shift | confirmed |
+| Recon unit, scan mode | F, V | confirmed |
+| Pause, select | Tab or Escape, Enter | confirmed |
+| Menus: confirm, back; choose a mission | Enter / Space, Escape / Backspace; keys | confirmed |
+| Gamepad | | not tested |
 
 ## Known problems
 
