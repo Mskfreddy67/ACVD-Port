@@ -34,6 +34,7 @@
 #include <cstring>
 #include <memory>
 
+#include "runtime/ab_switch.h"
 #include "runtime/log.h"
 
 namespace rt::spu {
@@ -55,7 +56,7 @@ int env_int(const char* name, int def) {
 }
 bool enabled() {
   static const bool on = env_int("ACVD_RING_NATIVE", 1) != 0;
-  return on;
+  return on && rt::ab::other_on();
 }
 bool checking() {
   static const bool on = env_int("ACVD_RING_CHECK", 0) != 0;

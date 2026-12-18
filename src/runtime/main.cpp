@@ -29,6 +29,7 @@
 #include "runtime/gpu/window.h"
 #include "runtime/rsx/rsx.h"
 #include "runtime/settings.h"
+#include "runtime/ab_switch.h"
 #include "runtime/spu/edge_native.h"
 #include "runtime/spu/fmod_native.h"
 #include "runtime/sysutil.h"
@@ -456,6 +457,7 @@ int main(int argc, char** argv) {
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
       double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (rt::ab::tick(now)) LOG_I("perf", "ab: the native SPU hooks are now %s", rt::ab::edge_on() ? "ON" : "OFF");
       static double last_spu_sec_log = 0;
       if (now - last_spu_sec_log >= 1.0) {
         last_spu_sec_log = now;
@@ -493,10 +495,10 @@ int main(int argc, char** argv) {
         double our_share = total > last_total ? 100.0 * double(ours - last_ours) / double(total - last_total) : 0;
         if (last_fps_at > 0)
           LOG_I("perf", "%.1f frames/s; CPU: machine %.0f%%, this process %.0f%%; %.0f page faults/s, working set %llu MiB; "
-                "busiest threads: %s",
+                "busiest threads: %s%s",
                 double(f - last_flips) / (now - last_fps_at), sys_busy, our_share,
                 double(pmc.PageFaultCount - last_faults) / (now - last_fps_at), (unsigned long long)(pmc.WorkingSetSize >> 20),
-                busy.c_str());
+                busy.c_str(), rt::ab::window_label(last_fps_at, now));
         if (last_fps_at > 0) LOG_I("perf", "%s", audio_report().c_str());
         if (last_fps_at > 0 && !c.headless) LOG_I("perf", "%s", gpu::display::report().c_str());
         last_faults = pmc.PageFaultCount;

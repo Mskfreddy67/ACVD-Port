@@ -28,6 +28,7 @@
 
 #include <immintrin.h>
 
+#include "runtime/ab_switch.h"
 #include "runtime/log.h"
 #include "spu/spu_ops.h"
 
@@ -930,7 +931,7 @@ bool enabled() {
     const char* e = std::getenv("ACVD_EDGE_NATIVE");
     return !e || std::strcmp(e, "0") != 0;
   }();
-  return on;
+  return on && rt::ab::edge_on();  // ACVD_AB: on and off in turns for paired measurements
 }
 
 bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
