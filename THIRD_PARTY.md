@@ -8,6 +8,12 @@ the Verdict Day changes are under it too. The license covers the source code in 
 only. It grants nothing for ARMORED CORE: VERDICT DAY or any other game data, keys or system
 software, which users must supply themselves.
 
+## Origin of the runtime
+
+| Project | What is used | License |
+| --- | --- | --- |
+| AC4-Port (github.com/SulphurS16/AC4-Port, the ARMORED CORE 4 native port) and ACFA-Port (the ARMORED CORE: For Answer port), by SulphurS16 and contributors | The static recompilation runtime this port grew from: the PPU/SPU recompilers, the PS3 kernel and HLE layer, the RSX to Direct3D 11 renderer, the launcher. Included as source, adapted for Verdict Day (`LICENSE` carries their copyright line) | MIT |
+
 ## In this repository
 
 | Component | Use | License |

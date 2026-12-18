@@ -27,6 +27,30 @@
 | USA | `BLUS31194` | the version this port is developed with |
 | Europe | `BLES01898` | not tested |
 
+## What is not in this repository
+
+Source code only. There is no game data, no game code, no keys, no PS3 system software and no
+file made from them: the generated C++ (`local\gen`), the recorded SPU code (`spu_cache`,
+`spu_collected`), the shader cache, the translated or prepared game files and screenshots of game
+scenes made for analysis are all made on your PC and stay there. The two manifests in `data\`
+(`spu_manifest.txt`, `ppu_hooks.txt`/`ppu_patches.txt`) hold only positions, hashes and patch rules.
+
+## What you need to play
+
+1. **Your own copy of the game** (disc dump of `BLUS31194`), as a folder: `PS3_GAME` with
+   `EBOOT.BIN`, and its `EBOOT.elf` decrypted.
+2. **PS3 system software files** from your own console or RPCS3: the 11 system modules (version
+   4.93) and `dev_flash/sys/external/flashATRAC.pic` and `flashMP3.pic`. The launcher accepts the
+   files only if their SHA-256 matches, and can prepare them from an installed RPCS3 in one step.
+3. **Keys** for the game's script files in a `keys.txt` (see below); they are not provided.
+4. A 64-bit Windows 10/11 PC with a Direct3D 11 graphics card, free disk space for the build
+   (the launcher checks it before it starts and says how much it needs) and an internet connection
+   for the first setup: it downloads the build tools and checks each archive against a known
+   SHA-256.
+
+The launcher (`ACVD-Launcher.exe`) does the rest: it imports your files, generates and builds the
+game on your PC (this takes a while the first time) and starts it. Nothing is uploaded.
+
 ## Status (December 2026)
 
 ### What works
