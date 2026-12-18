@@ -12,7 +12,7 @@ software, which users must supply themselves.
 
 | Project | What is used | License |
 | --- | --- | --- |
-| AC4-Port (github.com/SulphurS16/AC4-Port, the ARMORED CORE 4 native port) and ACFA-Port (the ARMORED CORE: For Answer port), by SulphurS16 and contributors | The static recompilation runtime this port grew from: the PPU/SPU recompilers, the PS3 kernel and HLE layer, the RSX to Direct3D 11 renderer, the launcher. Included as source, adapted for Verdict Day (`LICENSE` carries their copyright line) | MIT |
+| AC4-Port (github.com/SulphurS16/AC4-Port, the ARMORED CORE 4 native port) and ACFA-Port (github.com/SulphurS16/ACFA-Port, the ARMORED CORE: For Answer native port), by SulphurS16 and contributors | The static recompilation runtime this port grew from: the PPU/SPU recompilers, the PS3 kernel and HLE layer, the RSX to Direct3D 11 renderer, the launcher. Included as source, adapted for Verdict Day (`LICENSE` carries their copyright line) | MIT: "Copyright (c) 2026 SulphurS16 and the Armored Core 4 native port contributors" (this repository's `LICENSE`); ACFA-Port: "Copyright (c) 2026 SulphurS16 and the ACFA native port contributors" (`licenses/ACFA-Port-LICENSE.txt`, checked against the repository's LICENSE file on 2026-12-18) |
 
 ## In this repository
 
@@ -24,7 +24,7 @@ software, which users must supply themselves.
 
 | Project | What is used | License |
 | --- | --- | --- |
-| OveredV, the ARMORED CORE V native port (github.com/shameless-vibecoder/OveredV), by shameless-vibecoder and contributors | Approaches and findings on the shared engine, re-implemented here (no code copied): native Edge geometry functions and their offsets (`src/runtime/spu/edge_native.cpp`), the read-only wait before the job queue's TrySync (`src/runtime/spu/spu_interp.cpp`), RSX label timing (`src/runtime/gpu/renderer.cpp`), the BGM playback status of `cellSysutilGetBgmPlaybackStatus`, compiling FMOD's SPU code ahead of time against combat audio gaps, skipping FMOD's bus-throttle spin on the decrementer (`acv_hook_fmod_throttle`; `src/runtime/spu/spu_channels.cpp`), a native 8x8 output mix loop for FMOD's SPU mixer (`acv_hook_fmod_mix8`; `src/runtime/spu/fmod_native.cpp`), running the Edge geometry JobQueue jobs on host threads (`port/acv_jq_native.c`; `src/runtime/spu/jq_native.cpp`) | MIT |
+| OveredV, the ARMORED CORE V native port (github.com/shameless-vibecoder/OveredV), by shameless-vibecoder and contributors | Approaches and findings on the shared engine, re-implemented here (no code copied): native Edge geometry functions and their offsets (`src/runtime/spu/edge_native.cpp`), the read-only wait before the job queue's TrySync (`src/runtime/spu/spu_interp.cpp`), RSX label timing (`src/runtime/gpu/renderer.cpp`), the BGM playback status of `cellSysutilGetBgmPlaybackStatus`, compiling FMOD's SPU code ahead of time against combat audio gaps, skipping FMOD's bus-throttle spin on the decrementer (`acv_hook_fmod_throttle`; `src/runtime/spu/spu_channels.cpp`), a native 8x8 output mix loop for FMOD's SPU mixer (`acv_hook_fmod_mix8`; `src/runtime/spu/fmod_native.cpp`), running the Edge geometry JobQueue jobs on host threads (`port/acv_jq_native.c`; `src/runtime/spu/jq_native.cpp`) | MIT: "Copyright (c) 2026 OveredV Contributors"; the full notice is in `licenses/OveredV-LICENSE.txt` and stays with any copy or derived part of that work |
 
 ## Build tools (downloaded by `tools\bootstrap.ps1`, not included)
 
