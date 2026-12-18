@@ -29,6 +29,13 @@ A player's PC regenerates everything through the launcher; these break that path
 4. The launcher's window and a full import were never run end to end.
 5. test/unconfirmed (keys.txt reading, cull loop) is not in main yet.
 
+## After the beta (improvements, not blockers)
+- Shader manifest (`data/shader_manifest.txt`): a tool that finds the recorded shader programs
+  (`--shader-collect`, `.shrec`) inside the game's archives (they are compressed there, not among
+  the plain disc files) and writes positions only, so the launcher can warm the shader cache
+  (`--warm-shaders`) before the first run. Until then shaders compile while playing (README: micro-stalls of
+  0.1-0.3 s at the first use of a shader). `acvd-recomp/gen_shader_manifest.py` is only a placeholder.
+
 ## 1. FPS (goal: a steady 30 fps in combat; now ~26 mean, 15-20 in heavy fights)
 The frame is the SPU job pipeline: kernels 1-3 (the workers) are the bottleneck, kernel 0 waits
 for them 63% of the time (findings 2026-12-15).

@@ -47,6 +47,7 @@
 | Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
 | The game can stop after 35-50 minutes of play | FMOD's memory runs out (the game's own error message); being investigated |
 | Sound can drop out in heavy fights | FMOD's SPU mixer is overloaded |
+| Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play and kept in a cache on your PC; each one stalls once, so the first missions hitch more than later ones |
 | No online play | network and PSN functions are offline stubs |
 
 The full list with technical details is in [`notes/findings.md`](notes/findings.md); the next
