@@ -155,6 +155,7 @@ add_executable(acvd-launcher WIN32
   src/launcher/inputs.cpp
   src/launcher/process.cpp
   src/launcher/rpcs3.cpp
+  src/launcher/finder.cpp
   src/launcher/download.cpp
   src/launcher/source.cpp
   src/launcher/install.cpp

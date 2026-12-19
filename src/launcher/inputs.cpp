@@ -196,6 +196,46 @@ Status check_modules(const fs::path& files, const Found& f) {
   return {Verdict::Ok, "The " + std::to_string(ki::kModuleCount) + " system modules of system software " + std::string(ki::kSystemSoftware) + ", flashATRAC.pic and flashMP3.pic", ""};
 }
 
+Status check_keys(const fs::path& file) {
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec)) return {Verdict::Empty, "no keys.txt yet", ""};
+  std::ifstream f(file);
+  if (!f) return {Verdict::Bad, "keys.txt cannot be read", ""};
+  static const char* const kNames[3] = {"SDAT_KEY", "EDAT_KEY_0", "EDAT_KEY_1"};
+  bool have[3] = {}, bad[3] = {};
+  for (std::string line; std::getline(f, line);) {
+    if (size_t c = line.find('#'); c != std::string::npos) line.resize(c);
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string name = line.substr(0, eq);
+    name.erase(0, name.find_first_not_of(" \t"));
+    name.erase(name.find_last_not_of(" \t\r") + 1);
+    for (int i = 0; i < 3; ++i) {
+      if (name != kNames[i]) continue;
+      size_t digits = 0;
+      bool ok = true;
+      for (char ch : line.substr(eq + 1)) {  // as the game reads it: 32 hex digits, blanks allowed between
+        if (std::isxdigit(static_cast<unsigned char>(ch))) ++digits;
+        else if (ch != ' ' && ch != '\t' && ch != '\r') ok = false;
+      }
+      if (ok && digits == 32) have[i] = true, bad[i] = false;
+      else if (!have[i]) bad[i] = true;
+    }
+  }
+  std::string missing, malformed;
+  for (int i = 0; i < 3; ++i) {
+    if (have[i]) continue;
+    std::string& list = bad[i] ? malformed : missing;
+    if (!list.empty()) list += ", ";
+    list += kNames[i];
+  }
+  if (missing.empty() && malformed.empty()) return {Verdict::Ok, "keys.txt is in place", ""};
+  std::string t = "keys.txt:";
+  if (!missing.empty()) t += " no line for " + missing + ".";
+  if (!malformed.empty()) t += " " + malformed + " is not 32 hex digits.";
+  return {Verdict::Bad, t, ""};
+}
+
 std::wstring files_help() {
   std::wstring mods;
   for (int i = 0; i < ki::kModuleCount; ++i) mods += (i ? L", " : L"") + widen(ki::kModules[i]);

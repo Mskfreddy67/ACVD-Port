@@ -34,6 +34,7 @@
 #include "launcher/install.h"
 #include "launcher/process.h"
 #include "launcher/resource.h"
+#include "launcher/finder.h"
 #include "launcher/rpcs3.h"
 #include "launcher/setup.h"
 #include "launcher/source.h"
@@ -66,7 +67,7 @@ enum Id {
   kMenuPreset = 340,   // + index into kPresets
   kMenuSavesOpen = 360, kMenuSavesBackup, kMenuSavesRestore,
   kMenuSafePlay = 370, kMenuResetSettings,
-  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove,
+  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys,
 };
 // The buttons of the launcher's questions (task dialogs; tools/test/launcher_drive.py presses them by these ids).
 enum Answer {
@@ -941,6 +942,42 @@ void on_removed(RemoveResult* r) {
   DestroyWindow(g_wnd);
 }
 
+// ---- keys.txt: the keys of the game's script files (the port has none; the player supplies them) ----
+fs::path keys_file() { return g_cfg.data / "config" / "keys.txt"; }
+
+// The scripts are decrypted once and kept: with the decrypted copies in place the keys are not needed.
+bool scripts_cached() {
+  std::error_code ec;
+  for (fs::directory_iterator it(g_cfg.data / "game" / "BLUS31194" / "sdata", ec), stop; !ec && it != stop; it.increment(ec))
+    if (it->path().extension() == ".dec") return true;
+  return false;
+}
+
+// The player chooses a keys.txt; its format is checked (never its values) and it is copied to
+// <data>\config. True when the file is in place.
+bool choose_keys() {
+  fs::path f = pick(false, L"Your keys.txt (the keys of the game's script files, from your own copy of the game)", known_folder(UserFolder::Downloads),
+                    L"keys.txt", L"*.txt");
+  if (f.empty()) return false;
+  const Status st = check_keys(f);
+  if (st.verdict != Verdict::Ok) {
+    message((st.verdict == Verdict::Empty ? L"That file cannot be read." : widen(st.text)) +
+                L"\n\nEach of the three lines is NAME = 32 hex digits (SDAT_KEY, EDAT_KEY_0, EDAT_KEY_1); the README describes the file "
+                L"(Keys for the game's script files).",
+            MB_ICONWARNING);
+    return false;
+  }
+  std::error_code ec;
+  fs::create_directories(keys_file().parent_path(), ec);
+  fs::copy_file(f, keys_file(), fs::copy_options::overwrite_existing, ec);
+  if (ec) {
+    message(L"keys.txt could not be copied to " + keys_file().wstring() + L".", MB_ICONERROR);
+    return false;
+  }
+  message(L"keys.txt is in place:\n" + keys_file().wstring(), MB_ICONINFORMATION);
+  return true;
+}
+
 // ---- Prepare files: the player's RPCS3 makes the decrypted files (rpcs3.h) ----
 void prepare_files() {
   std::error_code ec;
@@ -962,6 +999,19 @@ void prepare_files() {
   if (!confirm_place()) return;  // the files go into the game data folder
   fs::path exe = g_rpcs3;
   if (!fs::is_regular_file(exe, ec)) {
+    // The usual places first (Downloads, Desktop, Documents, Program Files, the local drives' first levels).
+    HCURSOR cur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    exe = find_rpcs3();
+    SetCursor(cur);
+    if (!exe.empty()) {
+      if (message(L"Found RPCS3:\n" + exe.wstring() + L"\n\nUse it to prepare the files?", MB_YESNO | MB_ICONQUESTION) != IDYES) exe.clear();
+    } else {
+      message(L"RPCS3 was not found in the usual places. Choose your rpcs3.exe next (RPCS3 is free from rpcs3.net; it is only used to "
+              L"decrypt your own files, once).",
+              MB_ICONINFORMATION);
+    }
+  }
+  if (!fs::is_regular_file(exe, ec)) {
     exe = pick(false, L"Your RPCS3 (rpcs3.exe; get it from rpcs3.net): it prepares the files once", known_folder(UserFolder::Downloads), L"RPCS3",
                L"rpcs3.exe");
     if (exe.empty()) return;
@@ -970,6 +1020,31 @@ void prepare_files() {
   if (rpcs3_system_software(exe) != "4.93") {  // else RPCS3 has the system modules already
     pup = g_pup;
     if (pup_version(pup) != "4.93") {
+      pup.clear();
+      HCURSOR cur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+      std::vector<fs::path> found = find_pups();
+      SetCursor(cur);
+      std::string other;  // the version of a PS3UPDAT.PUP that was found but is not 4.93
+      for (const fs::path& f : found) {
+        const std::string v = pup_version(f);
+        if (v == "4.93") {
+          pup = f;
+          break;
+        }
+        if (!v.empty()) other = v;
+      }
+      if (!pup.empty()) {
+        if (message(L"Found the PS3 system software 4.93 update file:\n" + pup.wstring() + L"\n\nUse it?", MB_YESNO | MB_ICONQUESTION) != IDYES)
+          pup.clear();
+      } else {
+        message(other.empty() ? L"The PS3 system software update file PS3UPDAT.PUP was not found in the usual places. Choose it next (version "
+                                L"4.93, free from playstation.com)."
+                              : L"A PS3UPDAT.PUP was found, but it is system software " + widen(other) +
+                                    L"; the port needs 4.93 (playstation.com). Choose the right file next.",
+                MB_ICONINFORMATION);
+      }
+    }
+    if (pup.empty()) {
       pup = pick(false, L"PS3 system software 4.93 update file (PS3UPDAT.PUP, from playstation.com)", known_folder(UserFolder::Downloads),
                  L"PS3 system software update", L"*.PUP");
       if (pup.empty()) return;
@@ -1035,6 +1110,14 @@ void on_prep_update() {
 size_t g_spu_declined = 0;  // the record count the player declined to translate in this session
 
 void play(bool safe_mode) {
+  if (check_keys(keys_file()).verdict != Verdict::Ok && !scripts_cached()) {
+    const int a = message(L"The game's script files need your keys.txt, and it is not in place (the port has no keys; the README says what the "
+                          L"file holds).\n\nYes: choose keys.txt now\nNo: start anyway (the game stops when it reads its scripts; the run log "
+                          L"says why)\nCancel: do not start",
+                          MB_YESNOCANCEL | MB_ICONWARNING);
+    if (a == IDCANCEL) return;
+    if (a == IDYES && !choose_keys()) return;
+  }
   fs::path exe = Setup::game_exe(g_cfg);
   std::wstring cmd = quote_arg(exe.wstring()) + L" --data " + quote_arg(g_cfg.data.wstring()) + L" --user " + quote_arg(user_dir().wstring()) +
                      L" --disc " + quote_arg(g_cfg.disc.wstring()) + L" --flash " + quote_arg(Setup::flash_dir(g_cfg).wstring()) + L" --keep-runs 10" +
@@ -1197,6 +1280,7 @@ void more_menu() {
   AppendMenuW(m, MF_STRING | (!busy && !playing && g_ready && inputs_ok() ? 0 : MF_GRAYED), kMenuRebuild, L"Rebuild the game");
   AppendMenuW(m, MF_STRING | (data ? 0 : MF_GRAYED), kMenuOpenLog, L"Open the setup log");
   AppendMenuW(m, MF_STRING, kMenuWhichFiles, L"Which files does the port need?");
+  AppendMenuW(m, MF_STRING | (data ? 0 : MF_GRAYED), kMenuKeys, L"Choose keys.txt...");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | (g_embedded && !busy ? 0 : MF_GRAYED), kMenuShortcuts,
               read_shortcuts().made() ? L"Remove the desktop shortcut and Start menu entry" : L"Add a desktop shortcut and Start menu entry");
@@ -1363,6 +1447,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         case kMenuSafePlay:
           play(true);
+          break;
+        case kMenuKeys:
+          choose_keys();
           break;
         case kMenuRebuild:
           start_setup();

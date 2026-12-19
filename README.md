@@ -86,8 +86,9 @@ warns you if it differs, but lets you continue.
   for sound: without it the game stops before the tutorial question, and the log names the
   missing file. The launcher accepts these files only if their SHA-256 matches known values.
 - A `keys.txt` with the keys for the game's script files, from your own copy of the game (the
-  format is described under [Keys](#keys-for-the-games-script-files)). The launcher does not ask
-  for it yet: you have to put it in place yourself. The project does not provide keys.
+  format is described under [Keys](#keys-for-the-games-script-files)). The launcher checks its
+  format and copies it into place (More > Choose keys.txt..., also offered when you press Play
+  without it). The project does not provide keys.
 
 ## What is not in this repository
 
@@ -148,7 +149,6 @@ controls below are confirmed. The mouse does not work in the menus (confirmed). 
 | "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits |
 | Mouse | the mouse does not work in the menus (confirmed); turning the camera in missions works (confirmed); there is no mouse aiming reticle |
 | Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play |
-| The launcher does not ask for `keys.txt` | put the file into the `config` folder of the data folder yourself (see Keys) |
 | Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |
 | Not tested | other game versions, the gamepad, a clean launcher installation |
 

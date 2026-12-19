@@ -33,6 +33,11 @@ Found find_files(const fs::path& disc, const fs::path& files);
 Status check_disc(const fs::path& disc, const Found& f);    // the disc and its decrypted EBOOT.elf
 Status check_modules(const fs::path& files, const Found& f);  // the 11 modules and the two .pic files
 
+// The player's keys.txt (the keys of the game's script files, which the port does not provide):
+// three lines "NAME = 32 hex digits" for SDAT_KEY, EDAT_KEY_0 and EDAT_KEY_1, "#" starts a comment.
+// Only the format is checked; the values are never logged or shown. Empty: no such file.
+Status check_keys(const fs::path& file);
+
 // The files the port needs and where they come from (shown when some are missing).
 std::wstring files_help();
 
