@@ -24,15 +24,15 @@
 namespace ppu {
 namespace {
 
-// ACVD_VSYNC_FORCE=0/1 overrides the setting (tests); otherwise fps 30 keeps the game's interval 2.
+// Off by default here: the game keeps its own flip interval 2 (30 steps/s). ACVD_VSYNC_FORCE=1 asks for
+// 60 steps/s (local\run_60hz.bat); =0 is the same as the default. (The upstream PR turned it on for any
+// display fps setting above 45; the display fps setting is the presentation rate and stays separate.)
 bool want_60() {
-  static const int env = [] {
+  static const bool on = [] {
     const char* e = std::getenv("ACVD_VSYNC_FORCE");
-    return e && *e ? std::atoi(e) : -1;
+    return e && *e && std::atoi(e) != 0;
   }();
-  if (env >= 0) return env != 0;
-  double fps = rt::settings::display().fps;
-  return fps < 0 || fps == 0 || fps > 45;
+  return on;
 }
 
 float f32_at(u32 a) {

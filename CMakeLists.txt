@@ -105,6 +105,7 @@ if(ACVD_GEN_SRC)
     ${CMAKE_SOURCE_DIR}/src/runtime/lv2/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/rsx/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/gpu/*.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/game/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/audio/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/media/*.cpp
     ${CMAKE_SOURCE_DIR}/src/runtime/spu/*.cpp
