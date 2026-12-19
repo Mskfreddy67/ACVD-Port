@@ -67,7 +67,7 @@ enum Id {
   kMenuPreset = 340,   // + index into kPresets
   kMenuSavesOpen = 360, kMenuSavesBackup, kMenuSavesRestore,
   kMenuSafePlay = 370, kMenuResetSettings,
-  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys,
+  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys, kMenuSim60,
 };
 // The buttons of the launcher's questions (task dialogs; tools/test/launcher_drive.py presses them by these ids).
 enum Answer {
@@ -93,6 +93,7 @@ Rpcs3Prep g_prep;
 fs::path g_rpcs3, g_pup;  // the player's rpcs3.exe and PS3UPDAT.PUP (Prepare files)
 HANDLE g_game = nullptr;
 bool g_ready = false;
+bool g_sim60 = false;  // launcher.ini [options] sim60: the game's steps at 60 per second (experimental; ACVD_VSYNC_FORCE=1 for the game)
 bool g_removing = false;
 bool g_setup_reported = false;  // the finished setup was handled (its last notifications arrive more than once)
 std::wstring g_note;  // a message for the status line (a setup or game error) until the next action
@@ -192,6 +193,7 @@ void load_paths() {
   g_pup = p("pup");
   g_place_ok = p("place_ok");
   g_user_override = p("user");  // optional: settings and saves somewhere else than Saved Games
+  g_sim60 = ini.get_or("options", "sim60", "0") == "1";
 }
 
 void save_paths() {
@@ -205,6 +207,7 @@ void save_paths() {
     ini.set("paths", "rpcs3", narrow(g_rpcs3.wstring()));
     ini.set("paths", "pup", narrow(g_pup.wstring()));
     ini.set("paths", "place_ok", narrow(g_place_ok.wstring()));
+    ini.set("options", "sim60", g_sim60 ? "1" : "0");
     std::error_code ec;
     fs::create_directories(g_ini_path.parent_path(), ec);
     ini.save(g_ini_path);
@@ -1123,6 +1126,7 @@ void play(bool safe_mode) {
                      L" --disc " + quote_arg(g_cfg.disc.wstring()) + L" --flash " + quote_arg(Setup::flash_dir(g_cfg).wstring()) + L" --keep-runs 10" +
                      L" --spu-collect --spu-cache " + quote_arg((g_cfg.data / "spu_collected").wstring());  // records of SPU code no translation covers
   if (safe_mode) cmd += L" --safe-mode";
+  if (g_sim60) SetEnvironmentVariableW(L"ACVD_VSYNC_FORCE", L"1");  // the game's own switch (frame_hooks.cpp)
   STARTUPINFOW si{};
   si.cb = sizeof si;
   PROCESS_INFORMATION pi{};
@@ -1275,6 +1279,7 @@ void more_menu() {
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | (!busy && !playing && g_ready && inputs_ok() ? 0 : MF_GRAYED), kMenuSafePlay,
               L"Play in safe mode (default display settings, this start only)");
+  AppendMenuW(m, MF_STRING | (g_sim60 ? MF_CHECKED : 0) | idle, kMenuSim60, L"Game steps at 60 per second (experimental)...");
   AppendMenuW(m, MF_STRING | idle, kMenuResetSettings, L"Reset all settings...");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | (!busy && !playing && g_ready && inputs_ok() ? 0 : MF_GRAYED), kMenuRebuild, L"Rebuild the game");
@@ -1450,6 +1455,16 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         case kMenuKeys:
           choose_keys();
+          break;
+        case kMenuSim60:
+          if (!g_sim60 && message(L"Experimental.\n\nThe game's simulation then steps 60 times a second instead of 30: the menus, the Workshop and "
+                                  L"calm scenes run at up to 60 fps. Missions are as heavy as before: combat stays at about 22-28 fps and "
+                                  L"the game's speed does not change, so this is no gain in a fight. The first start after turning it on "
+                                  L"may need Rebuild the game (the setting uses a hook added in this version).\n\nTurn it on?",
+                                  MB_YESNO | MB_ICONINFORMATION) != IDYES)
+            break;
+          g_sim60 = !g_sim60;
+          save_paths();
           break;
         case kMenuRebuild:
           start_setup();

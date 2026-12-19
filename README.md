@@ -57,6 +57,10 @@ Everything not listed here is **not confirmed**.
   to 26.2 fps with the v0.2 optimizations; the minimum from 19 to 22).
 - The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher does not
   make combat faster. **30 is the recommended setting.**
+- Experimental: More > Game steps at 60 per second makes the game's simulation step 60 times a second. The
+  menus, the Workshop and calm scenes then run at up to 60 fps; combat is as heavy as before (about 22-28
+  fps) and the game's speed does not change. Off by default (after turning it on, Rebuild the game once:
+  it adds a hook).
 
 ## Supported game versions
 
