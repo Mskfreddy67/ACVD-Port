@@ -465,7 +465,10 @@ int main(int argc, char** argv) {
         last_spu_sec_log = now;
         lv2::spu_log_second(now);
       }
-      if (g_draw_dropped_to_one.load(std::memory_order_acquire)) {
+      // The dump of every thread's state every 5 s while the draw count stays at one is a diagnostic
+      // for the black-screen hunt, and noise otherwise: ACVD_DIAG_BLACK=1 turns it on.
+      static const bool black_dump = [] { const char* e = std::getenv("ACVD_DIAG_BLACK"); return e && *e && std::atoi(e) != 0; }();
+      if (black_dump && g_draw_dropped_to_one.load(std::memory_order_acquire)) {
         if (last_black_screen_dump_at == 0 || now - last_black_screen_dump_at >= 5.0) {
           last_black_screen_dump_at = now;
           LOG_I("watchdog", "=== WATCHDOG 5s BLACK SCREEN DUMP (t=%.2fs) ===", now);
