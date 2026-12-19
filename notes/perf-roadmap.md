@@ -65,6 +65,8 @@ Step 7 waits: it is taken only if the cheaper steps found by the profile before 
 | v0.2-5 | wider job start window (4 per thread vs 2) | dropped | 25.91 | 25.48 | -1.7% (4 pairs, -0.6 sigma) | local/diag/jqwin_window_setting.patch | combat |
 | v0.2-6 | job queue depth 256 vs 40 | dropped | - | - | full answers unchanged (~13/s both), arena 22.3 vs 23.1 (1 pair) | local/diag/depth_and_idle_sleep_switches.patch | depth does not bind; no mechanism |
 | v0.2-7 | idle SPURS kernels 1-3 sleep (line-write wake) | dropped | 28.03 | 28.48 | +0.4% paired (3 pairs, 0.1 sigma) | same patch | 54 combat windows |
+| v0.2-8 | 4 vs 6 native job threads (ACVD_JQ_NATIVE) + ring command histogram (arena, 2+2 clean runs) | dropped | 22.05 | 21.8 | 6 threads: no gain, minimum fps 12-21 (very noisy) | local/diag/ring_command_hist_diag.patch | K0 command 35 = 60% of K0 time, mostly waiting for jobs; 34 = 1.7%; the ring fetch loop = 16-18%; so no native handlers, K0-ring would give ~2-4% at best |
+| v0.2-9 | job-code chunk profile (arena, 59 combat windows): skin 35.5%, cull 13.4%, +0x69F0 11.8% (only large non-native), transform 10.9%, decompress 8.2%, normalize 5%; step time = 57% of runner thread time | decision: native +0x69F0 not written | - | - | ceiling test (skip the function) crashes the game (wrong output), so no measured ceiling; by analogy with DecompressVertexes (8.5% of job code: +3-4%, 1 sigma) expect <=3% | local/diag/jq_chunk_profile_and_ceiling_diag.patch | ~520 SPU instructions of pipelined bit-stream decoding: hours of work for a gain below the bar
 
 Baseline: arena ~8.7 fps (2026-12-11, before step 1).
 
