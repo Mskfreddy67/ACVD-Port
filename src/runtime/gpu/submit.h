@@ -79,6 +79,7 @@ class Recorder {
 Recorder& rec();
 // Starts the submission thread (after the device exists). Synchronous mode if `async` is false.
 void submit_init(bool async);
+void journal_dump();  // the last replayed draws and clears, to the log (device lost)
 // "gpu submit on|off" (applied at the next frame boundary by apply_submit_mode).
 void request_submit_mode(bool async);
 void apply_submit_mode();

@@ -89,6 +89,20 @@ u64 g_chunks_sent = 0;         // FIFO thread
 u64 g_frames_sent = 0;         // FIFO thread
 std::atomic<u64> g_chunks_done{0}, g_frames_done{0};
 std::atomic<bool> g_idle{true};
+// The last draws and clears the submission thread replayed (for the log when the device is lost).
+struct JournalRec {
+  u64 frame;
+  u32 kind, count, start;  // kind: 1 Draw, 2 DrawIndexed, 3 ClearRenderTargetView, 4 ClearDepthStencilView, 5 CopyResource
+  s32 base;
+};
+constexpr u32 kJournal = 64;
+JournalRec g_journal[kJournal];
+std::atomic<u32> g_journal_n{0};
+inline void journal(u32 kind, u32 count, u32 start, s32 base) {
+  const u32 i = g_journal_n.load(std::memory_order_relaxed);
+  g_journal[i % kJournal] = {g_frames_done.load(std::memory_order_relaxed), kind, count, start, base};
+  g_journal_n.store(i + 1, std::memory_order_release);
+}
 std::atomic<u64> g_busy_ticks{0};
 size_t g_queued_bytes = 0;  // recorded bytes waiting for the submission thread (under g_mu)
 // Backpressure: the recording thread waits while more than this is queued (between frame ends it
@@ -278,21 +292,25 @@ void execute(Chunk& c, ID3D11DeviceContext* x) {
       }
       case Op::Draw: {
         auto* r = static_cast<DrawArgs*>(a);
+        journal(1, r->count, r->start, 0);
         x->Draw(r->count, r->start);
         break;
       }
       case Op::DrawIndexed: {
         auto* r = static_cast<DrawArgs*>(a);
+        journal(2, r->count, r->start, r->base);
         x->DrawIndexed(r->count, r->start, r->base);
         break;
       }
       case Op::ClearRenderTargetView: {
         auto* r = static_cast<ClearRtArgs*>(a);
+        journal(3, 0, 0, 0);
         x->ClearRenderTargetView(r->v, r->c);
         break;
       }
       case Op::ClearDepthStencilView: {
         auto* r = static_cast<ClearDsArgs*>(a);
+        journal(4, 0, 0, 0);
         x->ClearDepthStencilView(r->v, r->flags, r->d, r->s);
         break;
       }
@@ -708,6 +726,21 @@ void submit_stats(double* busy_ms, u64* cpu_cycles) {
   ULONG64 cycles = 0;
   if (HANDLE t = g_thread.load()) QueryThreadCycleTime(t, &cycles);
   *cpu_cycles = cycles;
+}
+
+// Logs the last draws and clears the submission thread replayed (oldest first), when the device is
+// lost: the draw that hung the GPU is among the last few (the driver reports the loss later).
+void journal_dump() {
+  const u32 n = g_journal_n.load(std::memory_order_acquire);
+  const u32 first = n > kJournal ? n - kJournal : 0;
+  LOG_I("gpu", "last %u of %u replayed draws/clears (frame %llu done, %llu chunks done):", n - first, n,
+        (unsigned long long)g_frames_done.load(), (unsigned long long)g_chunks_done.load());
+  static const char* const kNames[] = {"?", "Draw", "DrawIndexed", "ClearRenderTarget", "ClearDepthStencil", "CopyResource"};
+  for (u32 k = first; k < n; ++k) {
+    const JournalRec& r = g_journal[k % kJournal];
+    LOG_I("gpu", "  #%u frame %llu %s count %u start %u base %d", k, (unsigned long long)r.frame, kNames[r.kind < 6 ? r.kind : 0], r.count,
+          r.start, r.base);
+  }
 }
 
 }  // namespace rt::gpu

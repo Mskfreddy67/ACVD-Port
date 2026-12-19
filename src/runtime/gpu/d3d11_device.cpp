@@ -16,6 +16,7 @@
 #include "runtime/config.h"
 #include "runtime/gpu/display.h"
 #include "runtime/gpu/png.h"
+#include "runtime/gpu/submit.h"
 #include "runtime/log.h"
 #include "runtime/ui/overlay.h"
 
@@ -238,6 +239,8 @@ bool device_init(void* hwnd) {
         "The graphics driver stopped the game's GPU device (0x%08lx: %s).\n\nThe game cannot draw any more and will close. "
         "Your saves are not affected; the mission in progress is lost.\n\nThe log is in %s.",
         (unsigned long)reason, why, rt::cfg().run_dir.c_str());
+    LOG_E("gpu", "device lost: reason 0x%08lx (%s)", (unsigned long)reason, why);
+    journal_dump();
     rt::log_flush();
     MessageBoxA(nullptr, text.c_str(), "ARMORED CORE: VERDICT DAY", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
   }
