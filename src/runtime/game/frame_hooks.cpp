@@ -7,7 +7,7 @@
 // timer (timebase since the previous step), converts it to 60 Hz frames, clamps it and returns the
 // step (f1, game seconds) that the loop hands to the update (0x00278994). So running the loop at
 // 60 steps/s needs nothing but the flip interval 1; the step halves by itself and the game keeps its
-// speed. The [display] fps setting decides: 30 keeps the game's own interval.
+// speed. Opt-in here: ACVD_VSYNC_FORCE=1 (the default keeps the game's own interval).
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -19,7 +19,6 @@
 #include "runtime/log.h"
 #include "runtime/memory.h"
 #include "runtime/ppu_runtime.h"
-#include "runtime/settings.h"
 
 namespace ppu {
 namespace {
