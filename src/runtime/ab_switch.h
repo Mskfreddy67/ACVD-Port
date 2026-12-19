@@ -4,7 +4,8 @@
 // window). ACVD_AB_SCOPE: "edge" (default: the Edge hooks: normalize, transform, skin, cull, fill),
 // "all" (also the render ring and the FMOD hooks), or one of the newer optimizations while the rest
 // stays on: "fifo" (rsx-fifo/renderer, fifo_on()), "decomp" (native DecompressVertexes), "combined"
-// (both). Off unless ACVD_AB is set. ACVD_FIFO_OPT=0 keeps the fifo optimizations off for the whole run.
+// (both). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
+// only the fifo ones; ACVD_EDGE_DECOMP=0: only DecompressVertexes).
 #pragma once
 #include <atomic>
 #include <cstdlib>
@@ -13,7 +14,7 @@
 namespace rt::ab {
 
 struct State {
-  bool active = false, all = false, fifo = false, fifo_env = true, only_new = false, new_decomp = false;
+  bool active = false, all = false, fifo = false, fifo_env = true, decomp_env = true, only_new = false, new_decomp = false;
   double half = 30;
   std::atomic<int> on{1};
   std::atomic<double> last_switch{0};  // seconds since start
@@ -28,6 +29,7 @@ struct State {
       only_new = fifo || new_decomp;
     }
     if (const char* f = std::getenv("ACVD_FIFO_OPT")) fifo_env = !*f || std::atoi(f) != 0;
+    if (const char* v = std::getenv("ACVD_V02_OPT"); v && *v && std::atoi(v) == 0) fifo_env = decomp_env = false;
   }
 };
 inline State& state() {
@@ -42,7 +44,7 @@ inline bool edge_on() {
 // The newer optimizations: toggled in their own scopes only.
 inline bool decomp_on() {
   State& s = state();
-  return !s.active || !s.new_decomp || s.on.load(std::memory_order_relaxed) != 0;
+  return s.decomp_env && (!s.active || !s.new_decomp || s.on.load(std::memory_order_relaxed) != 0);
 }
 inline bool fifo_on() {  // the rsx-fifo optimizations (renderer.cpp)
   State& s = state();
