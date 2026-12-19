@@ -13,6 +13,9 @@ void log_set_level(Level l);
 Level log_level();
 void log_write(Level l, const char* chan, const std::string& msg);
 void log_flush();
+// The verbose channels (dump, ...) are logged while at least one caller holds this on, for a snapshot
+// taken when something went wrong (STALL), without the verbose_diag setting.
+void log_force_verbose(bool on);
 // Seconds since the log's time origin (the time stamps of log lines).
 double log_time();
 

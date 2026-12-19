@@ -18,6 +18,7 @@ namespace {
 std::mutex g_mu;
 FILE* g_file = nullptr;
 std::atomic<Level> g_level{Level::Info};
+std::atomic<int> g_force_verbose{0};
 const auto g_t0 = std::chrono::steady_clock::now();
 
 bool is_verbose_chan(const char* chan) {
@@ -44,6 +45,8 @@ const char* name(Level l) {
 }
 }  // namespace
 
+void log_force_verbose(bool on) { g_force_verbose.fetch_add(on ? 1 : -1, std::memory_order_relaxed); }
+
 void log_open(const std::string& path) {
   ac4::guard_write(path);  // throws inside a protected root
   std::lock_guard lk(g_mu);
@@ -56,7 +59,7 @@ Level log_level() { return g_level; }
 double log_time() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count(); }
 
 void log_write(Level l, const char* chan, const std::string& text) {
-  if (l < Level::Warn && is_verbose_chan(chan) && !cfg().verbose_diag) return;
+  if (l < Level::Warn && is_verbose_chan(chan) && !cfg().verbose_diag && !g_force_verbose.load(std::memory_order_relaxed)) return;
   const std::string msg = ac4::redact_personal(text);  // logs are shared as they are
   double t = log_time();
   char head[96];

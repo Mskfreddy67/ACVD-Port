@@ -12,6 +12,10 @@
 #include "runtime/log.h"
 #include "runtime/ppu_runtime.h"
 
+namespace rt::lv2 {
+void spu_dump();  // lv2/spu.cpp
+}
+
 namespace rt::spu::jq {
 namespace {
 
@@ -39,6 +43,10 @@ struct Runner {
   u32 head = 0, tail = 0, base = 0;  // under mu: next to push, next to start, oldest unfinished
   int sleepers = 0;                  // under mu
   std::atomic<int> outstanding{0};
+  // For the STALL snapshot: what each runner thread is doing (0 asleep or idle, 1 running a job, 2 waiting
+  // for its ring turn), its job's sequence number and its thread (the pc is read without a lock).
+  std::atomic<u32> w_state[8] = {}, w_seq[8] = {};
+  std::atomic<const Thread*> w_thread[8] = {};
   // The ring transactions are made one at a time and in push order.
   SRWLOCK alloc_mu = SRWLOCK_INIT;
   u8 alloc_done[kRing] = {};  // under alloc_mu
@@ -96,6 +104,8 @@ void alloc_pass(u32 seq) {
   ReleaseSRWLockExclusive(&g->alloc_mu);
 }
 
+thread_local int t_widx = -1;  // this runner thread's index (for the snapshot's states)
+
 void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
   u32 top = 0;
   if (!desc_ok(d, &top)) return;
@@ -136,7 +146,9 @@ void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
         break;
       }
     } else if (t.pc == kAllocPc && !alloc_return) {
+      if (t_widx >= 0) g->w_state[t_widx].store(2, std::memory_order_relaxed);
       alloc_enter(seq);
+      if (t_widx >= 0) g->w_state[t_widx].store(1, std::memory_order_relaxed);
       alloc_return = t.gpr[0].u32x[3] & 0x3fffc;
     } else if (alloc_return && t.pc == alloc_return) {
       alloc_return = 0;
@@ -206,7 +218,9 @@ void verify_job(Thread& real, Thread& ref, const u8* saved_ls, const u8* d, u32 
 
 DWORD WINAPI worker(LPVOID arg) {
   _mm_setcsr(_mm_getcsr() | 0xE040);  // SPU float mode (spu_interp.cpp)
+  t_widx = int(reinterpret_cast<uintptr_t>(arg) & 7);
   auto t = std::make_unique<Thread>();
+  g->w_thread[t_widx].store(t.get(), std::memory_order_relaxed);
   t->name = ac4::strprintf("acvd_jq%u", u32(reinterpret_cast<uintptr_t>(arg)));
   std::memset(t->ls, 0, sizeof t->ls);
   std::memcpy(t->ls + kBinLs, ppu::mem() + kBinEa, kBinSize);
@@ -226,6 +240,7 @@ DWORD WINAPI worker(LPVOID arg) {
     // A job starts only within `window` of the oldest unfinished one: the RSX draws in push
     // order, so jobs that run far ahead of a preempted one could fill the ring with output it
     // cannot reach yet.
+    g->w_state[t_widx].store(0, std::memory_order_relaxed);
     while (g->head == g->tail || g->tail - g->base >= u32(g->window)) {
       ++g->sleepers;
       SleepConditionVariableSRW(&g->cv, &g->mu, INFINITE, 0);
@@ -234,6 +249,8 @@ DWORD WINAPI worker(LPVOID arg) {
     const u32 seq = g->tail++;
     std::memcpy(d, g->ring[seq % kRing], 256);
     ReleaseSRWLockExclusive(&g->mu);
+    g->w_seq[t_widx].store(seq, std::memory_order_relaxed);
+    g->w_state[t_widx].store(1, std::memory_order_relaxed);
     if (g->verify && seq % g->verify_every == 0) {
       std::memcpy(saved.get(), t->ls, sizeof t->ls);
       t->vmode = 1;
@@ -256,6 +273,25 @@ DWORD WINAPI worker(LPVOID arg) {
   }
 }
 
+// The state of the queue, the runner threads and the SPU threads, logged when jobs stop finishing
+// (passive: reads only; the reads are racy on purpose).
+void stall_snapshot(int quiet_ticks) {
+  LOG_I("jq", "STALL snapshot (%.1f s without a finished job): pushed %u, started %u, oldest unfinished %u, next ring turn %u, ring transaction %s, "
+              "outstanding %d, start window %d, threads asleep %d, done %llu, failed %llu, full answers %llu",
+        quiet_ticks * 0.5, g->head, g->tail, g->base, g->alloc_next.load(), g->alloc_busy.load() ? "in progress" : "free", g->outstanding.load(),
+        g->window, g->sleepers, (unsigned long long)g->done.load(), (unsigned long long)g->failed.load(), (unsigned long long)g->full);
+  static const char* const kState[] = {"asleep or idle", "running a job", "waiting for its ring turn"};
+  for (int i = 0; i < g->threads && i < 8; ++i) {
+    const Thread* w = g->w_thread[i].load(std::memory_order_relaxed);
+    const u32 st = g->w_state[i].load(std::memory_order_relaxed);
+    LOG_I("jq", "  runner %d: %s, job %u, pc 0x%05x, %llu steps", i, kState[st > 2 ? 0 : st], g->w_seq[i].load(std::memory_order_relaxed),
+          w ? w->pc : 0u, (unsigned long long)(w ? w->steps : 0ull));
+  }
+  rt::log_force_verbose(true);
+  rt::lv2::spu_dump();  // every SPU thread: pc, blocked channel, rates; the SPURS kernels' state
+  rt::log_force_verbose(false);
+}
+
 // Logs the job rate every 5 s, and jobs that stop finishing.
 DWORD WINAPI watch(LPVOID) {
   u64 last = 0, logged = 0;
@@ -265,9 +301,12 @@ DWORD WINAPI watch(LPVOID) {
     const int out = g->outstanding.load();
     quiet = (done == last && out) ? quiet + 1 : 0;
     last = done;
-    if (quiet == 6)
+    if (quiet == 6) {
       LOG_E("jq", "STALL: %d jobs outstanding, none finished for 3 s (next ring turn %u, oldest %u, started %u, pushed %u)", out,
             g->alloc_next.load(), g->base, g->tail, g->head);
+      stall_snapshot(quiet);
+    }
+    if (quiet == 40) stall_snapshot(quiet);  // 20 s: has anything moved since
     if (tick % 10 == 0 && done != logged) {
       LOG_I("jq", "native jobs: %.0f/s, failed %llu, declined %llu, full answers %llu", double(done - logged) / 5.0,
             (unsigned long long)g->failed.load(), (unsigned long long)g->declined, (unsigned long long)g->full);

@@ -459,6 +459,17 @@ void spu_dump() {
             (unsigned long long)t->stops,
             ch == ~0u ? "" : ac4::strprintf(", blocked on channel %u", ch).c_str());
 
+      // The render ring (SPURS kernel 0): the consumer's next command EA (LS 0x16980 word 0) and the
+      // producer's (the line copy at 0x16a00 word 0), as of the last fetch.
+      if (t->name == "DLSpursManagerCellSpursKernel0") {
+        auto w0 = [&](u32 a) {
+          u32 v;
+          std::memcpy(&v, t->ls + a, 4);
+          return __builtin_bswap32(v);
+        };
+        LOG_I("dump", "    render ring: consumer 0x%08x, producer (last read) 0x%08x, command in hand 0x%08x", w0(0x16980), w0(0x16a00), w0(0x16af0));
+      }
+
       // SPU Channel & Sync Diagnostics
       const char* last_op_name = t->last_ch_op == ~0u ? "none" : (t->last_ch_is_write ? "wrch" : "rdch");
       LOG_I("dump", "    sync/channel: last_op %s ch %u, blocked_ch %u, in_mbox %zu, out_mbox_full %d, snr0 0x%x, snr1 0x%x, ev_mask 0x%x, ev_stat 0x%x, atomic_stat 0x%x (v=%d), res_valid %d (0x%08x)",
