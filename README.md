@@ -7,8 +7,8 @@ system. The aim is to make the game playable on PCs where an emulator such as RP
 for example weak laptops.
 
 > [!WARNING]
-> **Beta. Unstable version: freezes and errors are possible. The launcher has not been tested on a
-> clean installation yet.**
+> **Early version: playable, but not stable yet. Freezes and crashes are still possible. The first
+> setup has not been tested on other PCs yet; please report problems in Issues.**
 
 ## Important
 
@@ -103,7 +103,7 @@ positions, hashes and patch rules.
 
 ## How to run it (launcher not tested on a clean installation)
 
-1. Download the launcher (`ACVD-Launcher.exe`) from the [Releases page](https://github.com/Mskfreddy67/ACVD-Port/releases) (the current pre-release is [v0.1.0-beta](https://github.com/Mskfreddy67/ACVD-Port/releases/tag/v0.1.0-beta); its SHA-256 is in the release notes) and run it.
+1. Download the launcher (`ACVD-Launcher.exe`) from the [Releases page](https://github.com/Mskfreddy67/ACVD-Port/releases) (its SHA-256 is in the release notes) and run it.
 2. Choose the game's folder (the one with `PS3_GAME`) and the folder with the decrypted files. If
    you have RPCS3 and the 4.93 system software update file, **Prepare files** can make the
    decrypted files in one step.
