@@ -33,6 +33,7 @@
 #include "runtime/gpu/vp_hlsl.h"
 #include "runtime/gpu/window.h"
 #include "runtime/log.h"
+#include "runtime/ab_switch.h"
 #include "runtime/memory.h"
 #include "runtime/rsx/methods.h"
 #include "runtime/rsx/rsx.h"
@@ -597,17 +598,29 @@ void clear_surface(u32 mask) {
 
 // ---------------------------------------------------------------------------------------------
 // State object caches
+// The rsx-fifo optimizations below (memos, SIMD index conversion) switch off with ACVD_FIFO_OPT=0 or
+// in the off phase of ACVD_AB=1 ACVD_AB_SCOPE=fifo (paired measurements in one run).
+inline bool fifo_opt() { return rt::ab::fifo_on(); }
+
 template <typename Desc, typename Obj>
 struct StateCache {
   std::unordered_map<u64, Obj*> map;
+  Desc last{};        // the description looked up last: identical descriptions are common between
+  Obj* last_obj = nullptr;  // consecutive draws (states are re-created only when a register changes)
+  bool has_last = false;
   template <typename F>
   Obj* get(const Desc& d, F create) {
+    if (has_last && fifo_opt() && !std::memcmp(&d, &last, sizeof d)) return last_obj;
     u64 h = hash_bytes(reinterpret_cast<const u8*>(&d), sizeof d);
     auto it = map.find(h);
-    if (it != map.end()) return it->second;
-    Obj* o = nullptr;
-    create(&d, &o);
-    map[h] = o;
+    Obj* o = it != map.end() ? it->second : nullptr;
+    if (!o) {
+      create(&d, &o);
+      map[h] = o;
+    }
+    last = d;
+    last_obj = o;
+    has_last = true;
     return o;
   }
 };
@@ -809,9 +822,23 @@ const VsEntry* vertex_shader() {
 }
 
 const PsEntry* pixel_shader(const gpu::FpEnv& env, const u8* ucode, u32 max_bytes, u64 code_hash, u32 sp) {
+  // Consecutive draws usually use the same fragment program in the same environment: one
+  // comparison instead of the hash and the map lookup (ACVD_FIFO_OPT=0 / the A/B switch: off).
+  static gpu::FpEnv last_env{};
+  static u64 last_hash = 0;
+  static const PsEntry* last_ps = nullptr;
+  static bool have_last = false;
+  if (have_last && fifo_opt() && code_hash == last_hash && !std::memcmp(&env, &last_env, sizeof env)) return last_ps;
+  const bool memo = true;
   u64 h = fnv(&env, sizeof env, code_hash);
   auto it = g_ps.find(h);
-  if (it != g_ps.end()) return &it->second;
+  if (it != g_ps.end()) {
+    last_env = env;
+    last_hash = code_hash;
+    last_ps = &it->second;
+    have_last = true;
+    return &it->second;
+  }
   PsEntry e;
   std::string src = gpu::fp_to_hlsl(ucode, max_bytes, env, &e.info);
   dump_shader("fp", h, ac4::strprintf("// SET_SHADER_PROGRAM 0x%08x\n", sp) + src);
@@ -834,7 +861,14 @@ const PsEntry* pixel_shader(const gpu::FpEnv& env, const u8* ucode, u32 max_byte
     }
   }
   if (!e.info.error.empty()) LOG_W("gpu", "fragment program not usable: %s", e.info.error.c_str());
-  return &(g_ps[h] = e);
+  PsEntry* out = &(g_ps[h] = e);
+  if (memo) {
+    last_env = env;
+    last_hash = code_hash;
+    last_ps = out;
+    have_last = true;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1332,7 +1366,14 @@ ID3D11ShaderResourceView* cube_from_surfaces(const gpu::TexDesc& t) {
   return e.srv;
 }
 
-ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale) {
+// Texture cache key of a descriptor (the fields that identify its content and layout).
+u64 texture_key(const gpu::TexDesc& t) {
+  return fnv(&t.offset, 4, fnv(&t.location, 4, fnv(&t.format, 4, fnv(&t.width, 4, fnv(&t.height, 4, fnv(&t.depth, 4, fnv(&t.mips, 4,
+             fnv(&t.remap, 4, fnv(&t.pitch, 4, u64(t.cubemap) * 31 + u64(t.linear) * 7 + t.dim + u64(t.border_color) * 131)))))))));
+}
+
+// `key` and `size` are texture_key(t) and gpu::texture_size(t), computed once per descriptor change.
+ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale, u64 key, u32 size) {
   scale[0] = t.width ? 1.0f / float(t.width) : 1;
   scale[1] = t.height ? 1.0f / float(t.height) : 1;
   scale[2] = t.depth ? 1.0f / float(t.depth) : 1;
@@ -1345,14 +1386,11 @@ ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale) {
     if (s->depth && (t.format == 0x85 || t.format == 0x9e)) return depth_as_color(s);
     return s->srv;
   }
-  u32 size = gpu::texture_size(t);
   u32 ea = offset_to_ea(t.offset, t.location);
   if (!size || !ea) {
     warn_once("tex-fmt-" + std::to_string(t.format), "texture format 0x" + ac4::strprintf("%02x", t.format) + " not supported");
     return nullptr;
   }
-  u64 key = fnv(&t.offset, 4, fnv(&t.location, 4, fnv(&t.format, 4, fnv(&t.width, 4, fnv(&t.height, 4, fnv(&t.depth, 4, fnv(&t.mips, 4,
-            fnv(&t.remap, 4, fnv(&t.pitch, 4, u64(t.cubemap) * 31 + u64(t.linear) * 7 + t.dim + u64(t.border_color) * 131)))))))));
   TexEntry& e = g_tex[key];
   e.last_used = g_frame;
   collect_writes();
@@ -1733,15 +1771,19 @@ void set_pipeline_state(const Targets& t) {
   bd.IndependentBlendEnable = TRUE;
   u32 sf = reg(m::SET_BLEND_FUNC_SFACTOR), df = reg(m::SET_BLEND_FUNC_DFACTOR), eq = reg(m::SET_BLEND_EQUATION);
   u32 mrt_en = reg(m::SET_BLEND_ENABLE_MRT), cm = reg(m::SET_COLOR_MASK), cm_mrt = reg(m::SET_COLOR_MASK_MRT);
+  // The four render targets share the blend factors and ops; convert them once.
+  const D3D11_BLEND sbf = blend_factor(sf & 0xffff, false), dbf = blend_factor(df & 0xffff, false);
+  const D3D11_BLEND sba = blend_factor(sf >> 16, true), dba = blend_factor(df >> 16, true);
+  const D3D11_BLEND_OP bop = blend_op(eq & 0xffff), bopa = blend_op(eq >> 16);
   for (u32 i = 0; i < 4; ++i) {
     auto& rt = bd.RenderTarget[i];
     rt.BlendEnable = i == 0 ? reg(m::SET_BLEND_ENABLE) != 0 : ((mrt_en >> i) & 1) != 0;
-    rt.SrcBlend = blend_factor(sf & 0xffff, false);
-    rt.DestBlend = blend_factor(df & 0xffff, false);
-    rt.BlendOp = blend_op(eq & 0xffff);
-    rt.SrcBlendAlpha = blend_factor(sf >> 16, true);
-    rt.DestBlendAlpha = blend_factor(df >> 16, true);
-    rt.BlendOpAlpha = blend_op(eq >> 16);
+    rt.SrcBlend = sbf;
+    rt.DestBlend = dbf;
+    rt.BlendOp = bop;
+    rt.SrcBlendAlpha = sba;
+    rt.DestBlendAlpha = dba;
+    rt.BlendOpAlpha = bopa;
     u8 mask;
     if (i == 0)
       mask = UINT8(((cm >> 16) & 1) | (((cm >> 8) & 1) << 1) | ((cm & 1) << 2) | (((cm >> 24) & 1) << 3));
@@ -1941,8 +1983,14 @@ struct DrawGeom {
 void draw_sequence(Clause clause, std::vector<u32>& seq) {
   seq.clear();
   if (clause == Clause::Arrays) {
-    for (auto [first, count] : g_ranges)
-      for (u32 i = 0; i < count; ++i) seq.push_back(first + i);
+    u32 total = 0;
+    for (auto [first, count] : g_ranges) total += count;
+    seq.resize(total);
+    u32 o = 0;
+    for (auto [first, count] : g_ranges) {
+      for (u32 i = 0; i < count; ++i) seq[o + i] = first + i;
+      o += count;
+    }
   } else if (clause == Clause::Indexed) {
     bool restart = reg(m::SET_RESTART_INDEX_ENABLE) != 0;
     u32 restart_value = reg(m::SET_RESTART_INDEX);
@@ -1951,25 +1999,55 @@ void draw_sequence(Clause clause, std::vector<u32>& seq) {
     u32 isz = u16i ? 2 : 4;
     u32 base_index = reg(m::SET_VERTEX_DATA_BASE_INDEX);
     u32 iaddr = reg(m::SET_INDEX_ARRAY_ADDRESS) & ~(isz - 1);
+    // 4 indices at a time: byte-swap (guest is big-endian), add the base index, mask to 20 bits.
+    const __m128i mask = _mm_set1_epi32(0xfffff), base = _mm_set1_epi32(int(base_index));
+    const __m128i swap16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m128i swap32 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i zero = _mm_setzero_si128();
     for (auto [first, count] : g_ranges) {
       u32 ea = offset_to_ea(iaddr + first * isz, dma & 15);
       if (!ea) continue;
       const u8* p = ::ppu::mem() + ea;
-      for (u32 i = 0; i < count; ++i) {
-        u32 v;
-        if (u16i) {
+      u32 o = u32(seq.size());
+      seq.resize(o + count);
+      if (restart || !fifo_opt()) {
+        for (u32 i = 0; i < count; ++i) {
+          u32 v;
+          if (u16i) {
+            u16 h;
+            std::memcpy(&h, p + 2 * i, 2);
+            v = __builtin_bswap16(h);
+          } else {
+            std::memcpy(&v, p + 4 * i, 4);
+            v = __builtin_bswap32(v);
+          }
+          seq[o + i] = restart && v == restart_value ? ~0u : ((v + base_index) & 0xfffff);
+        }
+      } else if (u16i) {
+        u32 i = 0;
+        for (; i + 8 <= count; i += 8) {
+          __m128i v = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2 * i)), swap16);
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(&seq[o + i]),
+                           _mm_and_si128(_mm_add_epi32(_mm_unpacklo_epi16(v, zero), base), mask));
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(&seq[o + i + 4]),
+                           _mm_and_si128(_mm_add_epi32(_mm_unpackhi_epi16(v, zero), base), mask));
+        }
+        for (; i < count; ++i) {
           u16 h;
           std::memcpy(&h, p + 2 * i, 2);
-          v = __builtin_bswap16(h);
-        } else {
+          seq[o + i] = (u32(__builtin_bswap16(h)) + base_index) & 0xfffff;
+        }
+      } else {
+        u32 i = 0;
+        for (; i + 4 <= count; i += 4) {
+          __m128i v = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 4 * i)), swap32);
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(&seq[o + i]), _mm_and_si128(_mm_add_epi32(v, base), mask));
+        }
+        for (; i < count; ++i) {
+          u32 v;
           std::memcpy(&v, p + 4 * i, 4);
-          v = __builtin_bswap32(v);
+          seq[o + i] = (__builtin_bswap32(v) + base_index) & 0xfffff;
         }
-        if (restart && v == restart_value) {
-          seq.push_back(~0u);
-          continue;
-        }
-        seq.push_back((v + base_index) & 0xfffff);
       }
     }
   } else if (clause == Clause::Elements) {
@@ -2319,6 +2397,11 @@ void flush_draw() {
   static gpu::TexDesc tex[16];
   static u32 tex_regs[16][9];
   static bool tex_memo = false;
+  // Per-unit derived state of the last decode: cache key, size and sampler state depend only on
+  // the unit's registers, so they are recomputed with the descriptor, not on every draw.
+  static u64 tex_key[16];
+  static u32 tex_size[16];
+  static ID3D11SamplerState* tex_smp[16];
   for (u32 u = 0; u < 16; ++u) {
     u32 now[9];
     std::memcpy(now, &g.regs[(0x1A00 + 0x20 * u) >> 2], 32);
@@ -2326,6 +2409,14 @@ void flush_draw() {
     if (!tex_memo || std::memcmp(now, tex_regs[u], sizeof now)) {
       tex[u] = gpu::decode_texture(g.regs, u);
       std::memcpy(tex_regs[u], now, sizeof now);
+      if (tex[u].enabled) {
+        tex_key[u] = texture_key(tex[u]);
+        tex_size[u] = gpu::texture_size(tex[u]);
+        tex_smp[u] = sampler_state(sampler_desc(tex[u]));
+      } else {
+        tex_size[u] = 0;
+        tex_smp[u] = nullptr;
+      }
     }
     if (!tex[u].enabled) continue;
     env.tex_dim[u] = u8(depth_compare(tex[u]) ? 5 : tex[u].cubemap ? 4 : tex[u].dim == 3 ? 3 : tex[u].dim == 1 ? 1 : 2);
@@ -2444,8 +2535,10 @@ void flush_draw() {
   g_draw_reads_depth = nullptr;  // depth_as_color notes this draw's depth read
   for (u32 u = 0; u < 16; ++u) {
     if (!((ps->info.tex_mask >> u) & 1) || !tex[u].enabled) continue;
-    srvs[u] = texture_view(tex[u], fst.tex_scale[u]);
-    smps[u] = sampler_state(sampler_desc(tex[u]));
+    const bool memo_tex = fifo_opt();  // off: derived per draw, as before the memo
+    srvs[u] = memo_tex ? texture_view(tex[u], fst.tex_scale[u], tex_key[u], tex_size[u])
+                       : texture_view(tex[u], fst.tex_scale[u], texture_key(tex[u]), gpu::texture_size(tex[u]));
+    smps[u] = memo_tex && tex_smp[u] ? tex_smp[u] : sampler_state(sampler_desc(tex[u]));
     for (u32 i = 0; i < t.count; ++i)
       if (t.color[i]->srv == srvs[u]) srvs[u] = feedback_copy(t.color[i]);  // reads see the target before this draw
     if (t.depth && srvs[u] && t.depth->srv == srvs[u]) srvs[u] = feedback_copy(t.depth);
@@ -3130,20 +3223,84 @@ void renderer_mark_special(void (*mark)(u32 method, u32 bytes)) {
     mark(method, 4);
 }
 
+// A burst of SET_TRANSFORM_PROGRAM words (big-endian) starting at word `first` of the method
+// range: the same effect as renderer_method per word (write the program words from g_vp_load*4 +
+// first%4, bump the program generation when any changed), plus the register file.
+void renderer_transform_program(const u8* words, u32 first, u32 count) {
+  u32 base = g_vp_load * 4 + (first & 3);
+  u32 ri = (m::SET_TRANSFORM_PROGRAM >> 2) + first;
+  const __m128i shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+  constexpr u32 kVpWords = gpu::kVpSlots * 4;
+  u32 i = 0;
+  for (; i + 4 <= count; i += 4) {
+    __m128i w = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(words + 4 * i)), shuf);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&g.regs[ri + i]), w);
+    if (base + i + 4 <= kVpWords) {
+      __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&g_vp[base + i]));
+      if (_mm_movemask_epi8(_mm_cmpeq_epi32(old, w)) != 0xffff) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&g_vp[base + i]), w);
+        g_vp_gen += 4;
+      }
+    } else if (base + i < kVpWords) {
+      u32 tmp[4];
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(tmp), w);
+      for (u32 k = 0; k < 4 && base + i + k < kVpWords; ++k)
+        if (g_vp[base + i + k] != tmp[k]) {
+          g_vp[base + i + k] = tmp[k];
+          ++g_vp_gen;
+        }
+    }
+  }
+  for (; i < count; ++i) {
+    u32 v;
+    std::memcpy(&v, words + 4 * i, 4);
+    v = __builtin_bswap32(v);
+    g.regs[ri + i] = v;
+    if (base + i < kVpWords && g_vp[base + i] != v) {
+      g_vp[base + i] = v;
+      ++g_vp_gen;
+    }
+  }
+  g_vp_load += count / 4;
+}
+
+// SET_TRANSFORM_CONSTANT words (big-endian) from word `first` of the method range: the constants
+// that fit the buffer, 4 words at a time, and the register file for all of them.
 void renderer_transform_constants(const u8* words, u32 first, u32 count) {
   u32 base = g_vc_load * 4 + first;
-  if (base >= 468 * 4) return;
-  count = std::min(count, 468 * 4 - base);
-  for (u32 i = 0; i < count; ++i) {
+  u32 ri = (m::SET_TRANSFORM_CONSTANT >> 2) + first;  // the registered method words (g.regs)
+  u32 total = count;
+  count = base < 468 * 4 ? std::min(count, 468 * 4 - base) : 0;
+  const __m128i shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+  u32 i = 0;
+  for (; i + 4 <= count; i += 4) {
+    __m128i w = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(words + 4 * i)), shuf);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&g.regs[ri + i]), w);
+    u8* dst = reinterpret_cast<u8*>(&g_vc[base + i]);
+    __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(old, w)) != 0xffff) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), w);
+      g_vc_dirty = true;
+      g_vc_lo = std::min(g_vc_lo, (base + i) >> 2);
+      g_vc_hi = std::max(g_vc_hi, (base + i + 3) >> 2);
+    }
+  }
+  for (; i < count; ++i) {
     u32 w, old;
     std::memcpy(&w, words + 4 * i, 4);
     w = __builtin_bswap32(w);
+    g.regs[ri + i] = w;
     std::memcpy(&old, &g_vc[base + i], 4);
     if (old == w) continue;
     std::memcpy(&g_vc[base + i], &w, 4);
     g_vc_dirty = true;
     g_vc_lo = std::min(g_vc_lo, (base + i) >> 2);
     g_vc_hi = std::max(g_vc_hi, (base + i) >> 2);
+  }
+  for (u32 k = count; k < total; ++k) {  // words past the constant buffer are still register writes
+    u32 w;
+    std::memcpy(&w, words + 4 * k, 4);
+    g.regs[ri + k] = __builtin_bswap32(w);
   }
 }
 

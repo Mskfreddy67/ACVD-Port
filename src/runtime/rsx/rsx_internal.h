@@ -53,6 +53,9 @@ void renderer_method(u32 reg_index, u32 arg, u32 count, u32 index);  // state/dr
 // A burst of SET_TRANSFORM_CONSTANT words (big-endian, as in the command buffer) starting at word
 // `first` of the method range: the same effect as renderer_method per word, in one call.
 void renderer_transform_constants(const u8* words, u32 first, u32 count);
+// A burst of SET_TRANSFORM_PROGRAM words (big-endian) from word `first` of the method range: the
+// same effect as renderer_method per word, in one call (also writes g.regs).
+void renderer_transform_program(const u8* words, u32 first, u32 count);
 void renderer_memory_written(u32 ea, u32 size);  // CPU-side transfer wrote guest memory
 // A transfer reads [ea, ea + bytes), rows `pitch` apart: rendered surfaces there are stored first.
 void renderer_surface_read(u32 ea, u32 pitch, u32 bytes);
