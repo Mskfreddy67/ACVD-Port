@@ -11,6 +11,7 @@ namespace rt::spu::edge {
 constexpr u32 kSlotA = 0x7c00, kSlotB = 0x34300;
 constexpr u32 kNormalizeOff = 0xb60;    // edgeGeomNormalizeUniformTable
 constexpr u32 kTransformOff = 0x45e0;  // edgeGeomTransformVertexesForCull
+constexpr u32 kDecompOff = 0x7388;     // edgeGeomDecompressVertexes
 constexpr u32 kSkinOff = 0x8060;       // edgeGeomSkinVertexes
 constexpr u32 kFillOff = 0x6768;       // zero fill of a quadword buffer (DecompressVertexes calls it)
 constexpr u32 kCullResumeOff = 0x540c;  // edgeGeomCullTriangles after its transform call
@@ -20,7 +21,7 @@ constexpr u32 kCullResume2Off = 0x4ae0; // ... after its callback
 // the dispatcher).
 inline bool candidate(u32 pc) {
   const u32 off = pc - (pc >= kSlotB ? kSlotB : kSlotA);
-  return off == kNormalizeOff || off == kTransformOff || off == kSkinOff || off == kFillOff || off == kCullResumeOff || off == kCullResume2Off;
+  return off == kNormalizeOff || off == kTransformOff || off == kDecompOff || off == kSkinOff || off == kFillOff || off == kCullResumeOff || off == kCullResume2Off;
 }
 
 // Runs the native version of the function at t.pc if the code there is the expected one (checked
