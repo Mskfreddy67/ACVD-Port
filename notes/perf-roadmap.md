@@ -95,3 +95,27 @@ programs used 6-34% CPU (the rule says under 5%), so single runs vary by ~+-20%:
   base 8.75 / 8.35 / 8.21, change 8.40 / 8.38 / 8.25, other programs 2-7%.
 - The measure script once copied the build while the previous game still held acvd.exe, so a
   whole round ran the base build twice; it now waits and checks the copy's hash.
+
+## Candidate for v0.2.0: the native SkinVertexes (analysis only, 2026-12-19, nothing run or changed)
+
+Skin is 35.5% of the Edge job-code time in combat (~20% of the runner threads' time; see v0.2-9).
+It is already AVX2/FMA: two vertexes per step in 256-bit lanes (`run2` in `edge_native.cpp`), a
+bone matrix table `d[256]` built once per call, then `normalize_table` on the tangent and normal
+tables (8 vertexes per step, exact `1/sqrt`, as the SPU code's arithmetic needs).
+
+Where the time goes on the host (from reading the code, not measured):
+- The exponent-255 check (`chk`) after every one of the nine FMAs per two vertexes: ~25 of ~70
+  micro-ops of the skin loop. Operand magnitude bounds checked once per call (matrices) and per
+  step (p, n, g) would exclude any overflow to exponent 255 and remove most of it, bit-exactly.
+  Estimated 20-25% of the skin loop.
+- The normal and tangent tables go through memory twice (skin: load, byte-swap, FMA, byte-swap,
+  store; then `normalize_table`: the same again). Normalizing the 8 skinned vertexes straight from
+  registers saves one load/swap/store round trip per vertex of two of the three tables. The
+  tables do not overlap (checked), so the order does not matter. Estimated 10-15% of the skin time.
+- `note_ls_write` over five ranges is a loop over 128-byte lines per call: ~1-2%.
+- Not changeable bit-exactly: the `vdivps`/`vsqrtps` in the normalization (the SPU result is
+  1/sqrt with its own rounding), the byte swaps of the big-endian local store.
+Reserve: about 30% of the skin time = ~10% of the step time = ~6% of the runner threads' time;
+an FPS gain of 1-3% in combat, probably below the 3% + 2 sigma bar alone. Low risk: the existing
+`--edge-selftest` (random cases and the real-call snapshots) and `ACVD_JQ_VERIFY` guard it.
+Do it only together with other small changes, or when a better FPS measurement is available.
