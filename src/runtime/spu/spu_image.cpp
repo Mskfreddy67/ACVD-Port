@@ -4,6 +4,7 @@
 //   KERNEL image (PROTECT import): {type 1, entry_point = kernel object id, segs 0, nsegs 0}
 #include "runtime/spu/spu_image.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "runtime/hle.h"
@@ -74,6 +75,20 @@ s32 elf_segments(u32 src, u32 base, bool with_info, u32* entry, std::vector<Segm
 
 }  // namespace
 
+namespace {
+// Counts of imports and closes (FMOD imports ~10k DSP images in a long session; whether the game
+// closes them was unknown): summary line every 1000th event.
+std::atomic<u64> g_n_direct{0}, g_n_protect{0}, g_n_close0{0}, g_n_close1{0}, g_n_events{0};
+void count_event(std::atomic<u64>& c) {
+  c.fetch_add(1, std::memory_order_relaxed);
+  const u64 n = g_n_events.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n % 1000 == 0)
+    LOG_I("spu", "images: imported %llu direct + %llu protected, closed %llu direct + %llu protected (%llu events)",
+          (unsigned long long)g_n_direct.load(), (unsigned long long)g_n_protect.load(), (unsigned long long)g_n_close0.load(),
+          (unsigned long long)g_n_close1.load(), (unsigned long long)n);
+}
+}  // namespace
+
 s32 image_import(u32 img, u32 src, u32 type) {
   if (type > 1) return CELL_EINVAL;
   if (!img || !src) return CELL_EFAULT;
@@ -97,6 +112,7 @@ s32 image_import(u32 img, u32 src, u32 type) {
       std::lock_guard lk(g_mu);
       g_user_arrays[arr] = 1;
     }
+    count_event(g_n_direct);
     im->type = 0;
     im->entry_point = entry;
     im->segs = arr;
@@ -122,6 +138,7 @@ s32 image_import(u32 img, u32 src, u32 type) {
     id = g_next_id++;
     g_kernel[id] = {entry, segs, copy};
   }
+  count_event(g_n_protect);
   im->type = 1;
   im->entry_point = id;
   im->segs = 0;
@@ -134,6 +151,7 @@ s32 image_close(u32 img) {
   if (!img) return CELL_EFAULT;
   ImageStruct* im = gp<ImageStruct>(img);
   std::lock_guard lk(g_mu);
+  count_event(im->type == 0 ? g_n_close0 : g_n_close1);
   if (im->type == 0) {
     auto it = g_user_arrays.find(im->segs);
     if (it != g_user_arrays.end()) {
