@@ -52,8 +52,9 @@ Everything not listed here is **not confirmed**.
 
 ### Performance
 
-- Combat runs at about **20-26 fps**, calm scenes at up to **30 fps** (measured on the
-  development PC). Heavy fights drop to **15-20 fps**.
+- Combat runs at about **22-28 fps**, calm scenes at up to **30 fps** (measured on the
+  development PC). Heavy fights drop to **17-22 fps** (in a heavy mission the mean went from 24.0
+  to 26.2 fps with the v0.2 optimizations; the minimum from 19 to 22).
 - The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher does not
   make combat faster. **30 is the recommended setting.**
 
@@ -148,7 +149,7 @@ controls below are confirmed. The mouse does not work in the menus (confirmed). 
 | Mouse | the mouse does not work in the menus (confirmed); turning the camera in missions works (confirmed); there is no mouse aiming reticle |
 | Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play |
 | The launcher does not ask for `keys.txt` | put the file into the `config` folder of the data folder yourself (see Keys) |
-| Heavy fights run at 15-20 fps | the game's SPU work is the bottleneck |
+| Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |
 | Not tested | other game versions, the gamepad, a clean launcher installation |
 
 More detail: [`notes/findings.md`](notes/findings.md) and
@@ -161,7 +162,7 @@ In order of priority, with no promised dates:
 1. **Stability:** find and fix the rare freezes (fps 0), DEVICE_HUNG, and FMOD running out of
    memory after 35-50 minutes.
 2. **Graphics bugs:** emblems, smoke after explosions, the white or pink AC in the Workshop.
-3. **Performance:** raise fps in heavy fights (now 15-20).
+3. **Performance:** raise fps in heavy fights (now 17-22).
 4. **Mouse and controls:** mouse aiming (reticle), mouse and keyboard control in menus, entering
    the pilot name from the keyboard, gamepad support.
 5. **Convenience:** a better launcher (clearer steps, game version check, `keys.txt` check) and a

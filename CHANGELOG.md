@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Performance (combat, measured in a heavy mission by switching each change on and off every 30 s;
+plan and results in `notes/perf-roadmap.md`)
+- rsx-fifo: texture-unit, render-state and pixel-shader memos, SIMD index conversion, bulk writes
+  of vertex programs and constants. Ideas from PR #2 by WhoseverPainter, rewritten for this tree.
+- SPU: native `edgeGeomDecompressVertexes` (format 0xFE), bit-exact, with a self-test
+  (`acvd.exe --edge-selftest`) and the `ACVD_JQ_VERIFY` check. Idea from PR #2 by WhoseverPainter.
+- Together: mean 24.0 -> 26.2 fps in combat (+9.8% in paired blocks, 3.3 sigma), minimum 19 -> 22.
+  `ACVD_V02_OPT=0` turns both off (`ACVD_FIFO_OPT=0`, `ACVD_EDGE_DECOMP=0` one at a time);
+  `ACVD_AB=1 ACVD_AB_SCOPE=combined` switches them on and off during a run.
+- Tried and dropped (patches kept locally, results in the roadmap): each of the two alone (below
+  the bar), a wider job start window, queue depth 256, idle SPURS kernels sleeping.
+
+Thanks to WhoseverPainter for PR #2, the source of the ideas above.
+
 ## 0.1.0-beta (2026-12-18, pre-release)
 
 Changes up to 2026-12-11 are listed here; later work (native job queue, game version check,
