@@ -24,7 +24,7 @@
 - FMOD memory: the game can stop after 35-50 minutes (FMOD's own out-of-memory message).
 - DEVICE_HUNG: three device removals in test runs (all with the native render ring on); the game now ends with a message box.
 - Mouse: turns the camera in missions (`[mouse] mode = stick|camera`, both read) and fires; in menus it points and clicks (checked in settings_file.cpp and bindings.cpp 2026-12-18; the 2026-12-15 note saying otherwise was stale); no aim reticle. Little tested.
-- keys.txt: the launcher does not ask for it or check it; the player must place it in `<data>\config` (README says so). The launcher check for it is a post-beta item.
+- keys.txt: the launcher checks its format and copies it (More > Choose keys.txt..., since v0.1.1).
 - Shaders: 0.1-0.3 s stalls at the first use of each shader.
 - Native self-check (`ACVD_JQ_VERIFY`) reports ~2-4 differing jobs per million that come from the check itself or timing, not from the native hooks.
 

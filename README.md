@@ -149,8 +149,8 @@ controls below are confirmed. The mouse does not work in the menus (confirmed). 
 | Team emblems | the team emblem may not stay set; previews can stay empty |
 | Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
 | The AC can turn white or pink in the Workshop after a while | a fix is in; not confirmed over long sessions |
-| The game can stop after 35-50 minutes of play | FMOD's memory runs out (the game's own error message); being investigated |
-| "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits |
+| The game could stop after 35-50 minutes of play (0.1.0-beta) | FMOD's memory ran out; v0.1.1 serves such allocations from outside the heap. A 45-minute play was clean; long sessions still to be confirmed |
+| "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits; v0.1.1 logs the last draws to find the cause |
 | Mouse | the mouse does not work in the menus (confirmed); turning the camera in missions works (confirmed); there is no mouse aiming reticle |
 | Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play |
 | Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |

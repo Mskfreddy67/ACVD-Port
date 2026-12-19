@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-19)
+
+Stability
+- FMOD memory: a sample-data release was swallowed by a sign bug (every free of a block that was not
+  served outside the heap counted as ours), so the sample heap never got blocks back; fixed.
+  When the pool heap (id 4133) or a stream heap cannot allocate, the block is served from the
+  runtime's own memory instead of ending the game with FMOD's out-of-memory panic
+  (`ACVD_FMOD_SPILL=0` turns it off). The panic was reproduced with an injected failure
+  (`ACVD_FMOD_FAIL_EVERY`) and is gone with the fallback. A 45-minute play with `ACVD_FMOD_LOG=1`
+  showed no growth of live blocks.
+- STALL: the log gets a passive snapshot (queue counters, each runner thread, all SPU threads, the
+  render ring) after 3 s and after 20 s without a finished job, to find the cause.
+- DEVICE_HUNG: the log lists the last 64 replayed draws and clears with the device-removed reason.
+- The "5s BLACK SCREEN DUMP" log noise is only written with `ACVD_DIAG_BLACK=1`.
+
+Launcher
+- Prepare files looks for `rpcs3.exe` and `PS3UPDAT.PUP` itself (and says when a PUP has the wrong version).
+- keys.txt: More > Choose keys.txt... checks the format and copies it to the data folder; Play offers
+  it when the keys are missing. The launcher never shows or logs the values.
+- Experimental option More > Game steps at 60 per second (off by default): menus, Workshop and calm
+  scenes up to 60 fps; combat stays at about 22-28 fps. From PR #2 by WhoseverPainter. Needs one
+  Rebuild the game after the update.
+
+Performance (combat, measured in a heavy mission by switching each change on and off every 30 s;
 
 Performance (combat, measured in a heavy mission by switching each change on and off every 30 s;
 plan and results in `notes/perf-roadmap.md`)
@@ -14,7 +37,7 @@ plan and results in `notes/perf-roadmap.md`)
 - Tried and dropped (patches kept locally, results in the roadmap): each of the two alone (below
   the bar), a wider job start window, queue depth 256, idle SPURS kernels sleeping.
 
-Thanks to WhoseverPainter for PR #2, the source of the ideas above.
+Thanks to WhoseverPainter for PR #2, the source of the ideas above and of the 60 steps option.
 
 ## 0.1.0-beta (2026-12-18, pre-release)
 
