@@ -270,6 +270,7 @@ void surface_trim() {
 }
 
 void stretch_copy(Surface* from, Surface* to);
+void color_to_depth(Surface* from, Surface* to);
 // gw, gh: the game's size of the surface; it is stored at that size times the render scale.
 Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool depth) {
   float f = std::min({g_scale, float(kMaxStorage) / float(gw), float(kMaxStorage) / float(gh)});
@@ -294,6 +295,8 @@ Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool 
       // preserve old content by treating it as an 'old' to copy from (CopySubresourceRegion
       // copies the min-overlap region, so the emblem thumbnail is not wiped).
       if (!depth && !s->depth && s->format == format) old = s;
+      // An A8R8G8B8 color surface bound as a Z24S8 depth buffer: the same bytes on the RSX.
+      if (depth && !s->depth && s->format == 8 && format == 2 && s->gw == gw && s->gh == gh && ab::color_depth_on()) old = s;
     }
     g_surfaces.erase(std::find(g_surfaces.begin(), g_surfaces.end(), s));
     g_surface_at.erase(surface_key(location, offset));
@@ -344,7 +347,11 @@ Surface* get_surface(u32 location, u32 offset, u32 format, u32 gw, u32 gh, bool 
   s->last_frame = g_frame;
   g_surfaces.push_back(s);
   g_surface_at[surface_key(location, offset)] = s;
-  if (old) {
+  if (old && depth) {
+    color_to_depth(old, s);
+    s->written = s->written_plain = ++g_write_serial;  // depth_as_color copies it again
+    destroy(old);
+  } else if (old) {
     stretch_copy(old, s);
     s->written = old->written;
     s->written_plain = old->written_plain;
@@ -1075,10 +1082,16 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target0 {
 // as one call that saves and restores every state it changes: passes run while a draw is being
 // prepared, in stream order (submit.h), where the state they save is current.
 void fullscreen_pass(ID3D11RenderTargetView* out, u32 w, u32 h, ID3D11VertexShader* vs, ID3D11PixelShader* ps,
-                     ID3D11ShaderResourceView* in0, ID3D11ShaderResourceView* in1, ID3D11SamplerState* smp) {
+                     ID3D11ShaderResourceView* in0, ID3D11ShaderResourceView* in1, ID3D11SamplerState* smp,
+                     ID3D11DepthStencilView* out_depth = nullptr) {  // out_depth: the pass writes depth, not `out`
   D3D11_BLEND_DESC bd{};
   bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
   D3D11_DEPTH_STENCIL_DESC dd{};
+  if (out_depth) {
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+  }
   D3D11_RASTERIZER_DESC rd{};
   rd.FillMode = D3D11_FILL_SOLID;
   rd.CullMode = D3D11_CULL_NONE;
@@ -1116,7 +1129,8 @@ void fullscreen_pass(ID3D11RenderTargetView* out, u32 w, u32 h, ID3D11VertexShad
     c->PSGetSamplers(0, 1, &old_smp);
     ID3D11ShaderResourceView* none[2] = {};
     c->PSSetShaderResources(0, 2, none);  // the output may be bound as an input of the pending draw
-    c->OMSetRenderTargets(1, &out, nullptr);
+    if (out_depth) c->OMSetRenderTargets(0, nullptr, out_depth);
+    else c->OMSetRenderTargets(1, &out, nullptr);
     D3D11_VIEWPORT v{0, 0, float(w), float(h), 0, 1};
     c->RSSetViewports(1, &v);
     c->OMSetBlendState(pass_bs, nullptr, 0xffffffff);
@@ -1210,6 +1224,42 @@ ID3D11ShaderResourceView* depth_as_color(Surface* s) {
   gpu::timing::mark(g_rt_label);
   s->as_color_serial = s->written;
   return s->as_color_srv;
+}
+
+// A color surface that the game then binds as a Z24S8 depth buffer: it writes the scene's depth,
+// reduced to 640x360 and 320x180, as A8R8G8B8 color and uses that memory as the depth buffer of the
+// half-size shadow mask and effect passes. On the RSX both are the same bytes; here the depth surface
+// was created anew, cleared to the far plane, so the effects drawn there (smoke, booster glow) showed
+// through walls. The texels become the depth: the inverse of kDepthToColorHlsl; the stencil byte
+// cannot be written by a pixel shader here and stays 0. From PR #2 by WhoseverPainter (MIT).
+const char* kColorToDepthHlsl = R"(
+Texture2D<float4> color_tex : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float ps_main(float4 pos : SV_Position) : SV_Depth {
+  uint4 c = (uint4)round(saturate(color_tex.Load(int3(pos.xy, 0))) * 255.0);
+  return float((c.a << 16) | (c.r << 8) | c.g) / 16777215.0;
+}
+)";
+ID3D11VertexShader* g_c2d_vs = nullptr;
+ID3D11PixelShader* g_c2d_ps = nullptr;
+void color_to_depth(Surface* from, Surface* to) {
+  if (!from->srv || !to->dsv || from->width != to->width || from->height != to->height) return;
+  auto* dev = device().dev;
+  if (!g_c2d_vs) {
+    ID3DBlob* vs = gpu::compile_hlsl(kColorToDepthHlsl, "vs_main", "vs_5_0");
+    ID3DBlob* ps = gpu::compile_hlsl(kColorToDepthHlsl, "ps_main", "ps_5_0");
+    if (vs) dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_c2d_vs);
+    if (ps) dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g_c2d_ps);
+    release(vs);
+    release(ps);
+    if (!g_c2d_vs || !g_c2d_ps) return;
+    LOG_I("gpu", "color surface at %s 0x%08x (%ux%u) bound as depth: its texels become the depth (ACVD_COLOR_DEPTH=0 turns it off)",
+          from->location ? "main" : "local", from->offset, from->gw, from->gh);
+  }
+  fullscreen_pass(nullptr, to->width, to->height, g_c2d_vs, g_c2d_ps, from->srv, nullptr, nullptr, to->dsv);
 }
 
 // A color surface re-created at another render scale gets its old content stretched into it, so

@@ -15,7 +15,7 @@ namespace rt::ab {
 
 struct State {
   bool active = false, all = false, fifo = false, fifo_env = true, decomp_env = true, only_new = false, new_decomp = false;
-  bool park = false, park_env = true, idle = false, idle_env = true;
+  bool park = false, park_env = true, idle = false, idle_env = true, cdepth = false, cdepth_env = true;
   double half = 30;
   std::atomic<int> on{1};
   std::atomic<double> last_switch{0};  // seconds since start
@@ -29,10 +29,12 @@ struct State {
       new_decomp = !std::strcmp(s, "decomp") || !std::strcmp(s, "combined");
       park = !std::strcmp(s, "park");
       idle = !std::strcmp(s, "idle");
-      only_new = fifo || new_decomp || park || idle;
+      cdepth = !std::strcmp(s, "cdepth");
+      only_new = fifo || new_decomp || park || idle || cdepth;
     }
     if (const char* f = std::getenv("ACVD_FIFO_OPT")) fifo_env = !*f || std::atoi(f) != 0;
     if (const char* p = std::getenv("ACVD_JQ_PARK"); p && *p) park_env = std::atoi(p) != 0;
+    if (const char* c = std::getenv("ACVD_COLOR_DEPTH"); c && *c) cdepth_env = std::atoi(c) != 0;
     if (const char* i = std::getenv("ACVD_IDLE_SLEEP"); i && *i) idle_env = std::atoi(i) != 0;
     if (const char* v = std::getenv("ACVD_V02_OPT"); v && *v && std::atoi(v) == 0) fifo_env = decomp_env = false;
   }
@@ -58,6 +60,10 @@ inline bool fifo_on() {  // the rsx-fifo optimizations (renderer.cpp)
 inline bool idle_on() {  // idle SPURS kernels 1-3 sleep (spu_channels.cpp)
   State& s = state();
   return s.active && s.idle ? s.on.load(std::memory_order_relaxed) != 0 : s.idle_env;
+}
+inline bool color_depth_on() {  // a color surface bound as depth keeps its bytes (renderer.cpp)
+  State& s = state();
+  return s.active && s.cdepth ? s.on.load(std::memory_order_relaxed) != 0 : s.cdepth_env;
 }
 inline bool park_on() {  // jobs set aside while they wait for their ring turn (jq_native.cpp)
   State& s = state();

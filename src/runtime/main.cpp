@@ -459,7 +459,7 @@ int main(int argc, char** argv) {
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
       double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      if (rt::ab::tick(now)) LOG_I("perf", "ab: the native SPU hooks are now %s", rt::ab::edge_on() ? "ON" : "OFF");
+      if (rt::ab::tick(now)) LOG_I("perf", "ab: the native SPU hooks are now %s", rt::ab::state().on.load() ? "ON" : "OFF");
       static double last_spu_sec_log = 0;
       if (now - last_spu_sec_log >= 1.0) {
         last_spu_sec_log = now;
