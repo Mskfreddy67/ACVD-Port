@@ -7,6 +7,9 @@ Performance
   aside, the thread starts another one, and the job is finished when its turn comes (the order of the
   output is unchanged). Heavy arena test: 21.3 -> 25.9 fps (+21.5% in 18 on/off pairs, every pair faster);
   less in calm scenes near the 30 fps limit. `ACVD_JQ_PARK=0` turns it off.
+- The idle SPURS kernels 1-3 sleep until the line they wait for is written instead of spinning (1.3
+  processor cores less): +8.6% more in the arena (24.9 -> 27.0 fps, 19 on/off pairs). Sleeping idle
+  kernels: idea from PR #2 by WhoseverPainter. `ACVD_IDLE_SLEEP=0` turns it off.
 
 ## 0.1.1 (2026-12-19)
 

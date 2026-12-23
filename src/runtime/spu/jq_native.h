@@ -20,5 +20,7 @@ bool push(Thread& t);
 // At Port2TrySync: waits a little for the native jobs. True: some are still running, the call has
 // been answered EAGAIN. False: none left, run the SPU code.
 bool trysync_busy(Thread& t);
+// True once the native runner is running (the SPURS job kernels 1-3 then get no Edge jobs).
+bool native_active();
 
 }  // namespace rt::spu::jq

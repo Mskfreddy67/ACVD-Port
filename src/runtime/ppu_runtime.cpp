@@ -34,9 +34,26 @@ namespace res {
 Stripe g_stripes[kStripes];
 std::atomic<u32> g_seq{0}, g_waiters{0};
 
-void notify_slow() {
+LineWait g_line_waits[kLineWaits];
+
+void notify_general() {
   g_seq.fetch_add(1, std::memory_order_seq_cst);
   WakeByAddressAll(&g_seq);
+}
+
+void wake_line(LineWait& w) {
+  w.seq.fetch_add(1, std::memory_order_seq_cst);
+  WakeByAddressAll(&w.seq);
+}
+
+void line_wait(LineWait& w, u32 seq, u32 timeout_ms) {
+  WaitOnAddress(&w.seq, &seq, sizeof seq, timeout_ms);  // returns at once if it has moved on
+}
+
+void notify_slow() {
+  notify_general();
+  for (LineWait& w : g_line_waits)
+    if (w.line.load(std::memory_order_seq_cst)) wake_line(w);
 }
 
 u32 host_processors() {
@@ -555,7 +572,7 @@ bool store_conditional(Ctx& ctx, u32 ea, T v) {
       rt::res::watch_record('C', t ? t->id : 0, ea, ok, ok ? before : ctx.res_line, mem() + line);
     }
   }
-  if (ok) rt::res::notify();
+  if (ok) rt::res::notify(line);
   return ok;
 }
 }  // namespace

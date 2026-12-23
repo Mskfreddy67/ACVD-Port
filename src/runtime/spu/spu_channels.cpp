@@ -13,6 +13,8 @@
 #include "runtime/hle.h"
 #include "runtime/log.h"
 #include "runtime/reservation.h"
+#include "runtime/ab_switch.h"
+#include "runtime/spu/jq_native.h"
 #include "runtime/spu/spu.h"
 
 namespace rt::spu {
@@ -338,7 +340,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
         std::memcpy(a.line, t.ls + lsb, 128);
         t.vatoms.push_back(a);
       }
-      if (ok) res::notify();
+      if (ok) res::notify(line);
       if (!ok && trace_on(t, 1)) LOG_I("spu-trace", "%s   PUTLLC failed", t.name.c_str());
       t.atomic_stat = ok ? ATOMIC_PUTLLC_SUCCESS : ATOMIC_PUTLLC_FAILURE;
       t.atomic_valid = true;
@@ -364,7 +366,7 @@ void mfc_atomic(Thread& t, u32 cmd) {
           std::memcpy(mem, t.ls + lsb, 128);
         }
       }
-      res::notify();
+      res::notify(line);
       if (cmd == MFC_PUTLLUC) {  // the queued form writes no atomic status
         t.atomic_stat = ATOMIC_PUTLLUC_SUCCESS;
         t.atomic_valid = true;
@@ -447,6 +449,47 @@ void mfc_command(Thread& t, u32 cmd) {
 
 // Waits for an event with the line-write sequence, bounded by the decrementer deadline and a
 // polling interval for reservation loss caused by plain PPU stores.
+// While the native runner takes the Edge jobs, the SPURS job kernels 1-3 have nothing to do but wait
+// here for a write to their reserved line. They sleep until that line is written (or 1 ms, for plain
+// PPU stores) instead of spinning and yielding through half a core each (ACVD_IDLE_SLEEP=0). The slot of such a kernel,
+// or nullptr. (Sleeping idle kernels: idea from PR #2 by WhoseverPainter.)
+res::LineWait* idle_kernel(const Thread& t) {
+  thread_local const Thread* seen = nullptr;
+  thread_local res::LineWait* slot = nullptr;
+  if (seen != &t) {
+    seen = &t;
+    slot = nullptr;
+    constexpr const char* kName = "DLSpursManagerCellSpursKernel";
+    if (t.name.rfind(kName, 0) == 0 && t.name.size() == std::strlen(kName) + 1 && t.name.back() >= '1' && t.name.back() <= '3')
+      slot = &res::g_line_waits[t.name.back() - '0'];
+  }
+  return slot && ab::idle_on() && jq::native_active() ? slot : nullptr;
+}
+
+// Sleeps as above; the caller then checks again. False: nothing was waited for (not such a kernel, too
+// early, or an event is there), the caller goes on as usual.
+bool idle_wait(Thread& t, u32 spins) {
+  if (spins < 8) return false;
+  res::LineWait* w = idle_kernel(t);
+  if (!w) return false;
+  u32 line;
+  {
+    std::lock_guard lk(t.m);
+    if (t.event_mask & EV_TM) return false;  // a decrementer deadline: the general wait keeps it
+    line = t.res_valid ? t.res_addr : 0;
+  }
+  const u32 seq = res::line_wait_begin(*w, line);
+  bool pending;
+  {
+    std::lock_guard lk(t.m);
+    poll_locked(t);
+    pending = t.event_count || t.stop_request;
+  }
+  if (!pending) res::line_wait(*w, seq, 1);
+  res::line_wait_end(*w);
+  return !pending;
+}
+
 void wait_event(Thread& t, u32 seq, u32 spins) {
   // Spin, then yield, then sleep until a line write (or 1 ms). With few logical processors (a
   // two-core laptop) every spinning or yielding SPU takes processor time from the threads it waits
@@ -540,6 +583,7 @@ void park_self_branch(Thread& t) {
 void idle_until_event(Thread& t) {
   t.wait_ch.store(SPU_RdEventStat, std::memory_order_relaxed);  // diagnostics: blocked as on that channel
   for (u32 spins = 0;; ++spins) {
+    if (idle_wait(t, spins)) continue;
     u32 seq = res::begin_wait();
     {
       std::lock_guard lk(t.m);
@@ -611,6 +655,7 @@ u32 read_channel_impl(Thread& t, u32 ch) {
   switch (ch) {
     case SPU_RdEventStat: {
       for (u32 spins = 0;; ++spins) {
+        if (idle_wait(t, spins)) continue;
         u32 seq = res::begin_wait();
         {
           std::lock_guard lk(t.m);

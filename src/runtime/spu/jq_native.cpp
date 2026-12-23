@@ -458,6 +458,8 @@ bool push(Thread& t) {
   return true;
 }
 
+bool native_active() { return g != nullptr; }
+
 bool trysync_busy(Thread& t) {
   if (!g || !g->outstanding.load(std::memory_order_acquire)) return false;
   u32 spin = 16;

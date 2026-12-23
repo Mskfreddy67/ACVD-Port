@@ -38,10 +38,32 @@ class LineLock {
   Stripe& s_;
 };
 
-// Wakes waiters after a line write (cheap when nobody waits).
+// Threads that sleep until one particular line is written (the idle SPURS job kernels): the writers of
+// other lines, SPURS kernel 0 above all, neither wake them nor make a system call for them.
+struct alignas(64) LineWait {
+  std::atomic<u32> line{0};  // the line waited for | 1; 0: nobody
+  std::atomic<u32> seq{0};   // bumped by every wake
+};
+constexpr u32 kLineWaits = 4;
+extern LineWait g_line_waits[kLineWaits];
+void wake_line(LineWait& w);
+// Protocol, one thread per slot: line_wait_begin(), re-check the condition, line_wait() unless
+// satisfied, then line_wait_end().
+inline u32 line_wait_begin(LineWait& w, u32 line) {
+  w.line.store(line | 1, std::memory_order_seq_cst);
+  return w.seq.load(std::memory_order_seq_cst);
+}
+void line_wait(LineWait& w, u32 seq, u32 timeout_ms);
+inline void line_wait_end(LineWait& w) { w.line.store(0, std::memory_order_release); }
+
+// Wakes every waiter, whatever it waits for.
 void notify_slow();
-inline void notify() {
-  if (g_waiters.load(std::memory_order_seq_cst)) notify_slow();
+void notify_general();
+// Wakes waiters after a write to `line` (cheap when nobody waits).
+inline void notify(u32 line) {
+  if (g_waiters.load(std::memory_order_seq_cst)) notify_general();
+  for (LineWait& w : g_line_waits)
+    if (w.line.load(std::memory_order_seq_cst) == (line | 1)) wake_line(w);
 }
 // Waiter protocol: begin_wait() (returns the current sequence), re-check the condition, then
 // wait(seq, timeout_us) unless satisfied, then end_wait().

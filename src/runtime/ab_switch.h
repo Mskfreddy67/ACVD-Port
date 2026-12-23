@@ -4,7 +4,7 @@
 // window). ACVD_AB_SCOPE: "edge" (default: the Edge hooks: normalize, transform, skin, cull, fill),
 // "all" (also the render ring and the FMOD hooks), or one of the newer optimizations while the rest
 // stays on: "fifo" (rsx-fifo/renderer, fifo_on()), "decomp" (native DecompressVertexes), "combined"
-// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
+// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). "idle" (idle SPURS kernels 1-3 sleep, spu_channels.cpp). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
 // only the fifo ones; ACVD_EDGE_DECOMP=0: only DecompressVertexes).
 #pragma once
 #include <atomic>
@@ -15,7 +15,7 @@ namespace rt::ab {
 
 struct State {
   bool active = false, all = false, fifo = false, fifo_env = true, decomp_env = true, only_new = false, new_decomp = false;
-  bool park = false, park_env = true;
+  bool park = false, park_env = true, idle = false, idle_env = true;
   double half = 30;
   std::atomic<int> on{1};
   std::atomic<double> last_switch{0};  // seconds since start
@@ -28,10 +28,12 @@ struct State {
       fifo = !std::strcmp(s, "fifo") || !std::strcmp(s, "combined");
       new_decomp = !std::strcmp(s, "decomp") || !std::strcmp(s, "combined");
       park = !std::strcmp(s, "park");
-      only_new = fifo || new_decomp || park;
+      idle = !std::strcmp(s, "idle");
+      only_new = fifo || new_decomp || park || idle;
     }
     if (const char* f = std::getenv("ACVD_FIFO_OPT")) fifo_env = !*f || std::atoi(f) != 0;
     if (const char* p = std::getenv("ACVD_JQ_PARK"); p && *p) park_env = std::atoi(p) != 0;
+    if (const char* i = std::getenv("ACVD_IDLE_SLEEP"); i && *i) idle_env = std::atoi(i) != 0;
     if (const char* v = std::getenv("ACVD_V02_OPT"); v && *v && std::atoi(v) == 0) fifo_env = decomp_env = false;
   }
 };
@@ -52,6 +54,10 @@ inline bool decomp_on() {
 inline bool fifo_on() {  // the rsx-fifo optimizations (renderer.cpp)
   State& s = state();
   return s.fifo_env && (!s.active || !s.fifo || s.on.load(std::memory_order_relaxed) != 0);
+}
+inline bool idle_on() {  // idle SPURS kernels 1-3 sleep (spu_channels.cpp)
+  State& s = state();
+  return s.active && s.idle ? s.on.load(std::memory_order_relaxed) != 0 : s.idle_env;
 }
 inline bool park_on() {  // jobs set aside while they wait for their ring turn (jq_native.cpp)
   State& s = state();

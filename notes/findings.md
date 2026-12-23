@@ -1707,3 +1707,13 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 - ACVD_JQ_VERIFY runs without it (the check needs the job to run in one piece).
 - Arena: ~28,000 of ~47,000 jobs/s are set aside; 0 errors, 0 missed audio blocks. The STALL snapshot
   now also shows how many jobs are set aside.
+
+## 2026-12-23: sound breaks in mission m3500: FMOD's SPU thread is full (known, not new)
+- The user's 18 min session with the sleeping idle kernels and the set-aside jobs (20261223-174406,
+  4 sorties, no errors, no STALL): m3100, m3230 and m3530 fine, in m3500 about half of the blocks missed from the
+  first seconds on, at 27-30 fps and only 42-51% machine CPU; FMOD's SPU thread at 92-99%.
+- The same mission lost 32% of its blocks on 2026-12-17 (20261217-161858), before both changes. The
+  other missions of ~50 older sorties are at 0-3% (m3130 once 8%). So the load is the mission's own
+  sound (its mix does not fit into one SPU thread), not the machine's load.
+- Next step for it: profile FMOD's SPU code in m3500 and move the hottest part to native code.
+  local/diag/perf_tools/audio_by_mission.py lists missed blocks per sortie.
