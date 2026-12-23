@@ -18,6 +18,11 @@ struct FpEnv {
   bool operator==(const FpEnv&) const = default;
 };
 
+// The kind of texture the game usually has in a unit: a cube map in unit 8, 2D in the others. Also
+// taken for a unit without a texture (it samples zeros either way: a null view in D3D11), so that
+// such a draw needs no shader of its own and shader_warm.cpp's shaders match.
+inline u8 usual_tex_kind(u32 unit) { return unit == 8 ? 4 : 2; }
+
 struct FpInfo {
   u32 size = 0;          // ucode bytes (instructions + inline constants)
   u32 tex_mask = 0;      // texture units sampled

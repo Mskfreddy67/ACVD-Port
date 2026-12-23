@@ -1766,3 +1766,21 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   (heap 4133, f_012d9928, the log has the panic text), covered by the fallback of v0.1.1.
 - Still unexplained, seen once each: 20261218-080532 (CollisionSystem, null + 0x87, 649 s) and
   20261215-091344 (DrawThread, f_01172f4c, null + 8, 1488 s).
+
+## 2026-12-23: shader stalls (branch perf/shader-stalls, NOT FINISHED: the final arena check is missing)
+- Baseline, arena with an empty shader cache (20261223-202613): 150 shaders compiled on the FIFO thread,
+  28.3 s in all, 104 of them over 100 ms; loading freezes of 8.0, 6.6 and 4.8 s.
+- Change: shader_warm.cpp reads the game's own archive (4 bundles of dvdbnd_layer0.bdt, 556 programs) and
+  compiles 571 variants into the cache; no manifest. acvd --warm-shaders (the launcher's shader step) does it
+  before the first run: 33.5 s on 11 threads, 0 failed. The game also starts it in the background
+  (lowest priority, a quarter of the threads; ACVD_SHADER_WARM=0 turns it off); 0.1 s when all is cached.
+- Texture kinds are not in the program: 2D, a cube map in unit 8, by file name CubeMap*/CubeTex a cube map in
+  units 0/1 and *Shadow* also a depth compare in unit 12. A unit without a texture now gets the usual kind
+  (null view, zeros) instead of a shader of its own (renderer.cpp).
+- First version, before that last point (20261223-203900): 24 compiles, 1.8 s in all.
+  The final version covers 126 of the 150 cache files of the baseline run; most of the rest should be the
+  unbound-unit shaders that no longer exist, and small programs at 0x00a28xxx (probably inside the EBOOT).
+- "methods" stalls of ~400 ms in these runs also occur with a warm cache: probably the script's screenshots.
+- To do: arena with a full cache (--shader-cache local/shader_cache_warm2) and with an empty one (background
+  only), effects_shots.ps1 -Extra '--shader-cache',...; compare stalls (hitches.py) and screenshots; smoke run
+  and self-tests; then CHANGELOG, README (lines on first-use stalls, roadmap item 5).

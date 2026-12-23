@@ -532,18 +532,14 @@ void Setup::run(SetupConfig c) {
       std::ofstream(c.data / "state" / "built.txt", std::ios::binary) << built_stamp(c);
     }
     finish_step(kBuild, false);
-    // 9. Shaders known from the manifest, compiled before the first run.
+    // 9. The game's shaders, compiled before the first run. Not fatal: the game compiles missing ones.
     set_step(kShaders, StepState::Running);
     notify();
-    // (No shader manifest in these sources yet: shaders compile while playing, the first time.)
-    if (is_file(c.src / "data" / "shader_manifest.txt") &&
-        !exec(game_exe(c),
-              {L"--data", w(c.data), L"--disc", w(c.disc), L"--flash", w(flash_dir(c)), L"--warm-shaders", L"--shader-manifest",
-               w(c.src / "data" / "shader_manifest.txt"), L"--keep-runs", L"10"},
-              c.data)) {
-      if (!cancel_) fail("Compiling the shaders failed: " + last_error);
+    if (!exec(game_exe(c),
+              {L"--data", w(c.data), L"--disc", w(c.disc), L"--flash", w(flash_dir(c)), L"--warm-shaders", L"--keep-runs", L"10"},
+              c.data) &&
+        cancel_)
       return false;
-    }
     finish_step(kShaders, false);
     return true;
   };

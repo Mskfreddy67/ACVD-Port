@@ -2468,7 +2468,10 @@ void flush_draw() {
         tex_smp[u] = nullptr;
       }
     }
-    if (!tex[u].enabled) continue;
+    if (!tex[u].enabled) {
+      env.tex_dim[u] = gpu::usual_tex_kind(u);
+      continue;
+    }
     env.tex_dim[u] = u8(depth_compare(tex[u]) ? 5 : tex[u].cubemap ? 4 : tex[u].dim == 3 ? 3 : tex[u].dim == 1 ? 1 : 2);
   }
   tex_memo = true;

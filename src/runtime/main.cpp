@@ -196,7 +196,6 @@ int main(int argc, char** argv) {
                     : !user.empty()            ? (user / "settings.ini").string()
                                                : ac4::settings::file_in(data).string();
   if (!user.empty()) c.saves = (user / "savedata").string();
-  std::string shader_manifest = (root / "data" / "shader_manifest.txt").string();
   // Run directory: <data>\runs\<UTC timestamp>
   std::time_t now = std::time(nullptr);
   std::tm tm{};
@@ -240,7 +239,7 @@ int main(int argc, char** argv) {
     else if (a == "--disc") c.disc_root = next();
     else if (a == "--log-level") level = next();
     else if (a == "--warm-shaders") c.warm_shaders = true;
-    else if (a == "--shader-manifest") shader_manifest = next();
+    else if (a == "--shader-cache") c.shader_cache = next();  // another cache folder (tests)
     else if (a == "--pacing") c.pacing = next();
     else if (a == "--fps") {
       std::string v = next();
@@ -325,18 +324,13 @@ int main(int argc, char** argv) {
     else
       LOG_W("main", "--affinity 0x%llx not applied (error %lu)", c.affinity, GetLastError());
   }
-  if (c.warm_shaders) {  // pipeline step: shader cache from the manifest, no game run
-    gpu::WarmResult w = gpu::warm_shaders(shader_manifest, c.disc_root, c.prepared);
-    if (!w.error.empty()) {
-      LOG_E("warm", "%s", w.error.c_str());
-      std::fprintf(stderr, "%s\n", w.error.c_str());
-      return 1;
-    }
-    std::string s = ac4::strprintf("shader warm-up: %u programs, %u compiled, %u already cached, %u skipped, %u failed; %.1f s on %u threads",
-                                    w.programs, w.compiled, w.cached, w.skipped, w.failed, w.seconds, w.threads);
+  if (c.warm_shaders) {  // the launcher's step: fill the shader cache, no game run
+    const u32 hw = std::thread::hardware_concurrency();
+    const gpu::WarmResult w = gpu::warm_shaders(c.disc_root, hw > 2 ? hw - 1 : 1, false);
+    const std::string s = gpu::describe(w);
     LOG_I("warm", "%s", s.c_str());
     std::printf("%s\n", s.c_str());
-    return w.failed ? 1 : 0;
+    return w.error.empty() ? 0 : 1;
   }
   for (const auto& n : settings_notes) LOG_I("main", "%s", n.c_str());
   // Optional process priority: with other programs keeping every core busy, each handoff between
@@ -413,6 +407,13 @@ int main(int argc, char** argv) {
     ppu::mem()[0x01e3ae0b] = 1;
     LOG_I("main", "applied ACVD compatibility: Trophy.Disable = true");
   }
+  // Shaders missing from the cache are compiled in the background from the start, while the logos and
+  // menus run (ACVD_SHADER_WARM=0: only at their first use, as before).
+  if (const char* e = std::getenv("ACVD_SHADER_WARM"); !(e && *e == '0'))
+    std::thread([disc = c.disc_root] {
+      const gpu::WarmResult w = gpu::warm_shaders(disc, std::max(1u, std::thread::hardware_concurrency() / 4), true);
+      LOG_I("warm", "%s", gpu::describe(w).c_str());
+    }).detach();
   start_main_thread(ex.entry_opd, ex.primary_stack, ex.primary_prio, ex.tls_vaddr, ex.tls_filesz, ex.tls_memsz,
                     ex.malloc_pagesize, "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN");
   auto t0 = std::chrono::steady_clock::now();

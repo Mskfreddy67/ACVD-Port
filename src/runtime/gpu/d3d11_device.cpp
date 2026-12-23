@@ -67,7 +67,8 @@ namespace {
 std::atomic<u64> g_compile_us{0};
 std::atomic<u32> g_compiles{0}, g_cache_hits{0};
 }  // namespace
-ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* target) {
+ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* target, bool ahead, bool* was_cached) {
+  if (was_cached) *was_cached = false;
   const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
   std::string key_src = std::string(target) + "|" + entry + "|" + std::to_string(flags) + "|" + src;
   auto h = ac4::crypto::sha256(key_src.data(), key_src.size());
@@ -83,7 +84,8 @@ ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* ta
         ID3DBlob* blob = nullptr;
         if (!bin.empty() && SUCCEEDED(D3DCreateBlob(bin.size(), &blob))) {
           std::memcpy(blob->GetBufferPointer(), bin.data(), bin.size());
-          g_cache_hits.fetch_add(1);
+          if (!ahead) g_cache_hits.fetch_add(1);
+          if (was_cached) *was_cached = true;
           return blob;
         }
       } catch (...) {
@@ -95,9 +97,13 @@ ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* ta
   auto t0 = std::chrono::steady_clock::now();
   HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, target, flags, 0, &code, &err);
   u64 us = u64(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-  u64 total = g_compile_us.fetch_add(us) + us;
-  u32 n = g_compiles.fetch_add(1) + 1;
-  if (us > 100000)
+  u64 total = 0;
+  u32 n = 0;
+  if (!ahead) {
+    total = g_compile_us.fetch_add(us) + us;
+    n = g_compiles.fetch_add(1) + 1;
+  }
+  if (!ahead && us > 100000)
     LOG_I("gpu", "slow shader compile: %.0f ms (%s); %u compiled this run, %.1f s in total", us / 1000.0, target, n, total / 1e6);
   if (FAILED(hr)) {
     LOG_E("gpu", "HLSL compile failed (%s/%s): %s", entry, target, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
@@ -107,7 +113,11 @@ ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* ta
   if (err) err->Release();
   if (!file.empty()) {
     try {
-      ac4::write_file(file, code->GetBufferPointer(), code->GetBufferSize());
+      // Written under another name first: the game may end while the warm-up writes, and two threads
+      // may compile the same shader.
+      const std::filesystem::path part = file.string() + ac4::strprintf(".%lu.part", GetCurrentThreadId());
+      ac4::write_file(part, code->GetBufferPointer(), code->GetBufferSize());
+      std::filesystem::rename(part, file);
     } catch (const std::exception& e) {
       LOG_W("gpu", "shader cache: %s", e.what());
     }

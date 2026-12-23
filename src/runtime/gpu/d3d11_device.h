@@ -22,10 +22,12 @@ struct Device {
 Device& device();
 
 bool device_init(void* hwnd);  // hwnd may be null (headless: no swap chain)
-// Compiles HLSL with the OS d3dcompiler; returns nullptr and logs on failure.
-// Shader compilation statistics of this run.
+// Shader compilation statistics of this run (without the warm-up's).
 void shader_stats(u32* compiled, u32* cached, double* seconds);
-ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* target);
+// Compiles HLSL with the OS d3dcompiler, through the shader cache; returns nullptr and logs on
+// failure. `ahead`: the
+// warm-up's call (shader_warm.cpp), left out of the statistics; `was_cached`: no compilation was needed.
+ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* target, bool ahead = false, bool* was_cached = nullptr);
 
 // Presents `srv` (any size) scaled to the window. `flip_y` for bottom-up sources.
 void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h);
