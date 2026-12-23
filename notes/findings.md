@@ -1624,7 +1624,7 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 
 ## Open: guest crash in a mission (2026-12-18, to solve later)
 - Run 20261218-080532, 649 s into a mission: host exception 0xc0000005 in the guest thread 0x10000b7 'CollisionSystem', in recompiled f_00b715e0 (+0x1c6): "guest read at 0x00000087 (outside all areas)" = a null pointer plus 0x87 read. Registers: r4 = r10 = 0x312883b0, r11 = 0x312ce690, r3 = 0xd0ed87dc (stack); guest backtrace 00c78518 00af9a60 00afa9e8 00b9c27c 00c73790 009f60b0 00c73b30 009f55ec 00c813c8 00c878a4. Not caused by the ConstWatch diagnostic (it watches two video-memory pages only).
-- Same family of crashes earlier: 20261215-091344 (DrawThread), 20261215-134440 and -152232 (MOMainThread), 20261217-194445 / -194650 (FileMan, 37-62 s). Unknown whether one cause: look at what f_00b715e0 reads at +0x87 (which structure, who should have filled it), and whether a job or a race (ACVD_JQ_NATIVE, FMOD core choice) is involved. Test the same mission with local\run_jq_off.bat.
+- Same family of crashes earlier: 20261215-091344 (DrawThread), 20261215-134440 and -152232 (MOMainThread), 20261217-194445 / -194650 (FileMan, 37-62 s; most likely not one of them, see 2026-12-23). Unknown whether one cause: look at what f_00b715e0 reads at +0x87 (which structure, who should have filled it), and whether a job or a race (ACVD_JQ_NATIVE, FMOD core choice) is involved. Test the same mission with local\run_jq_off.bat.
 - ConstWatch run 20261218-083824 (the AC went pink in it): at 289.9 s constants 63..65 of the program image at 0xc3b34d30 changed from zeros to (0.011,0.0101,0,0.3755 | -0.0894,0.00996,0,0.329 | 61.49,0.0101,0,20.855); the image at 0xc3b41a20 got (61.49,0.0101,0,20.855) in slot 63. The writer is the RSX FIFO thread, NV308A inline_color (rsx_methods.cpp:118) from execute_method: the game patches the program constants with inline transfers, so the junk is in the game's own command stream (its CPU/SPU-side source). DIAG: when the block appears, the guest memory is scanned for other copies of its last 16 bytes (the source buffer).
 - Run 20261218-085134 (pink again): constants 63..65 turned to (2.288,0,0,0.763 | 2.007,0,0,0.669 | 92.94,0,0,30.98) at 291.2 s (the earlier run: 61.49.. at 289.9 s; both ~290 s into the session, values differ per run, x = 3 w each: not constants but a computed value). The shader uses them as three dot products of a vector (R.h[8]) = a colour/ambient transform; normally zero. Scan: the last row's 16 bytes also exist at guest 0x3047fd10 (and 24+ copies in 0x36e1xxxx..0x36eaxxxx = a pool): the source is game memory computed by the game. DIAG next: watch the page of the first copy and print the surrounding floats and the writers.
 - Runs 20261218-090112 / -083824 / -085134: the junk always starts right after the garage is ENTERED again (emblem stat scan, threads Decoretion / AcModelResource / Garage/GarageSelectScene, then cellGcmSetFlipMode(2)), not at a time (289.9 s, 291.2 s, 1003.2 s). The first garage visit has zeros. Two runs gave identical junk (61.4901...), one a different one (92.94). Master copy of the matrix at guest 0x3047fd10 (stable address), layout: 0x3047fd00 = (0.5,0.5,0.5,1), then rows c65 (61.49,0.0101,0,20.86), c64, c63, then denormal-looking integers: a lighting/ambient object that is rebuilt on every garage entry (it looks like stale heap content). Page writes seen: object constructor f_0104ad80 (render thread). DIAG: spin-watch of page 0x3047f000 for writes to 0x3047fd00..d80 from the start, printed at the onset.
@@ -1749,3 +1749,17 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 - Checked headless with the new control lines (ctl.ps1 send mouse/click/wheel/hold/release) and
   screenshots: local/diag/perf_tools/menu_mouse_test.ps1. In a mission the mouse turns the view as before.
 - Not covered: the pause menu inside a mission (same scene), pointing at a line.
+
+## 2026-12-23: the three identical crashes of 2026-12-19 were an experiment, not the port
+- Runs 20261219-154457, -155303 and -161511 (folder names are UTC): "guest read at 0x1e1f0480" at
+  acvd.exe+0x11d3bf right after the first native DecompressVertexes. They are the three c1 runs of
+  measure_results_ceil.txt: acvd_ceil.exe with ACVD_CEIL=1, which skipped the job function +0x69F0 to
+  measure a speed ceiling (local/diag/jq_chunk_profile_and_ceiling_diag.patch). The offset resolves to
+  mfc_atomic in that exe. All three c1 runs crashed, all three c0 runs (same exe, without the skip) did not.
+  Never committed; DecompressVertexes only happened to be the last line before.
+- Other fatal errors since 2026-12-17: 20261219-083935 is PR #2's own build (0.8.0, data_pr);
+  20261219-164025 is an injected FMOD failure without the fallback (fmods0); 20261218-075132 is ConstWatch.
+  20261217-194224 / -194445 / -194650 touch 0xce0703e0-0xce070400, the page the uncommitted texture write
+  watch protected that evening: very likely the watch.
+- Since 2026-12-19 19:15 (local time): no fatal error in 32 sorties, 220 minutes of logs.
+- Still unexplained: 20261218-080532 (CollisionSystem) and three of 2026-12-15 (DrawThread, MOMainThread twice).
