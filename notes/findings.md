@@ -1762,4 +1762,7 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   20261217-194224 / -194445 / -194650 touch 0xce0703e0-0xce070400, the page the uncommitted texture write
   watch protected that evening: very likely the watch.
 - Since 2026-12-19 19:15 (local time): no fatal error in 32 sorties, 220 minutes of logs.
-- Still unexplained: 20261218-080532 (CollisionSystem) and three of 2026-12-15 (DrawThread, MOMainThread twice).
+- 20261215-134440 and -152232 (MOMainThread, listed above as the same family) are FMOD's out-of-memory panic
+  (heap 4133, f_012d9928, the log has the panic text), covered by the fallback of v0.1.1.
+- Still unexplained, seen once each: 20261218-080532 (CollisionSystem, null + 0x87, 649 s) and
+  20261215-091344 (DrawThread, f_01172f4c, null + 8, 1488 s).
