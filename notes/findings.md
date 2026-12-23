@@ -1708,12 +1708,25 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 - Arena: ~28,000 of ~47,000 jobs/s are set aside; 0 errors, 0 missed audio blocks. The STALL snapshot
   now also shows how many jobs are set aside.
 
-## 2026-12-23: sound breaks in mission m3500: FMOD's SPU thread is full (known, not new)
+## 2026-12-23: sound breaks in mission m3500: FMOD's SPU thread is full (known, not new; fixed below)
 - The user's 18 min session with the sleeping idle kernels and the set-aside jobs (20261223-174406,
   4 sorties, no errors, no STALL): m3100, m3230 and m3530 fine, in m3500 about half of the blocks missed from the
   first seconds on, at 27-30 fps and only 42-51% machine CPU; FMOD's SPU thread at 92-99%.
 - The same mission lost 32% of its blocks on 2026-12-17 (20261217-161858), before both changes. The
   other missions of ~50 older sorties are at 0-3% (m3130 once 8%). So the load is the mission's own
   sound (its mix does not fit into one SPU thread), not the machine's load.
-- Next step for it: profile FMOD's SPU code in m3500 and move the hottest part to native code.
+- (Wrong guess, see the next section: the code was interpreted.)
   local/diag/perf_tools/audio_by_mission.py lists missed blocks per sortie.
+
+## 2026-12-23: m3500's sound fixed: FMOD's SFX reverb had no compiled version
+- Profile of FMOD's SPU thread in m3500 (local/diag/fmod_prof_v4_diag.patch, run 20261223-184405): 56-60%
+  of the thread in the interpreter, 56% of the blocks missed. The only uncompiled code was the sfxreverb
+  DSP plugin (EBOOT EA 0x1c52b80, entry vaddr 0x2c40, LS base 0x1dd40, so LS 0x20980: the address in the
+  warning "runs code without a compiled version" of every m3500 session). It had never been collected.
+- Its record was built from the EBOOT without a collection run (local/diag/perf_tools/plugin_record.cpp:
+  the closure of the entry, then sweeps for functions reached only through pointers) and added to
+  data/spu_manifest.txt (+1 record, 5042 verified equal), so players get it with the next build.
+- After (20261223-190704, m3500, 85 s): 0 blocks missed, interpreter 0%, the reverb 5.4% of the thread,
+  the thread ~69% busy; no error. The user: sound fine.
+- Lesson: check the log for "without a compiled version" first. Still seen in some sessions, not FMOD:
+  the job threads from 0x0f744, SPURS kernels 1-3 from 0x00a00 / 0x07c00 (not collected yet).

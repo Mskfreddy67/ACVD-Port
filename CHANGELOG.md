@@ -11,6 +11,10 @@ Performance
   processor cores less): +8.6% more in the arena (24.9 -> 27.0 fps, 19 on/off pairs). Sleeping idle
   kernels: idea from PR #2 by WhoseverPainter. `ACVD_IDLE_SLEEP=0` turns it off.
 
+Sound
+- Mission m3500: the sound no longer breaks up. FMOD's SFX reverb effect had no compiled version and ran
+  in the SPU interpreter; it is now in data/spu_manifest.txt (56% of the sound blocks lost before, 0% after).
+
 ## 0.1.1 (2026-12-19)
 
 Stability
