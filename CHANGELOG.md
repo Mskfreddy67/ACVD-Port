@@ -15,6 +15,16 @@ Sound
 - Mission m3500: the sound no longer breaks up. FMOD's SFX reverb effect had no compiled version and ran
   in the SPU interpreter; it is now in data/spu_manifest.txt (56% of the sound blocks lost before, 0% after).
 
+Graphics
+- Effects drawn at half size (smoke, dust, booster glow) no longer show through walls and the AC, and the
+  sun shadows of mountains and buildings appear in missions (they were missing). No change in fps.
+  From PR #2 by WhoseverPainter. `ACVD_COLOR_DEPTH=0` turns it off.
+
+Controls
+- The mouse works in the menus: moving it or turning the wheel moves the cursor step by step, the left
+  button confirms, the right one goes back, the middle one held turns the view. It does not point at a
+  line, and the pause menu inside a mission still needs the keyboard. `ACVD_MENU_MOUSE=0` turns it off.
+
 ## 0.1.1 (2026-12-19)
 
 Stability

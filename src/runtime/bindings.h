@@ -61,6 +61,9 @@ bool bindable(u32 code);
 // Current keys / mouse buttons / wheel. `deliver`: this state goes to the game (cellPadGetData):
 // presses since the previous delivery count as down even if already released (input_taps_take).
 PadOut sample(bool deliver);
+// A guest thread started: the game loads each scene on a thread named after it, 'Ac4SortieScene' for
+// a mission; any other '...Scene' is a menu, where the mouse moves the menu cursor.
+void scene_started(const std::string& thread_name);
 // The pad button a control's keys press in missions under the game's current button assignment
 // ("R1", ...; "" when the control is not a button action or the assignment is not known yet).
 std::string mission_button(size_t c);

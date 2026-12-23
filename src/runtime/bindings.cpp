@@ -101,6 +101,38 @@ std::chrono::steady_clock::time_point g_wheel_up_until, g_wheel_down_until;
 // The mouse as the right stick: the deflection the game's last read got (-1..1 per axis), and when.
 double g_mouse_rx = 0, g_mouse_ry = 0;
 std::chrono::steady_clock::time_point g_mouse_read;
+// In the game's menus (scene_started) the mouse drives the cursor instead: every kMenuStep counts of
+// movement are one step, a short push of the left stick (the menus and the sortie map both take it),
+// the wheel steps up and down, the left button is CROSS and the right one CIRCLE. With the middle
+// button held the mouse is the right stick, as in missions (turns the AC in the Workshop).
+// ACVD_MENU_MOUSE=0: the mouse as in missions, as before.
+std::atomic<bool> g_menu_scene{true};
+constexpr double kMenuStep = 120.0;
+constexpr auto kMenuPush = std::chrono::milliseconds(50), kMenuGap = std::chrono::milliseconds(50);
+struct MenuMouse {
+  double x = 0, y = 0;   // movement not yet turned into steps
+  int sx = 0, sy = 0;    // the push in progress
+  std::chrono::steady_clock::time_point moved, push_end, gap_end;
+} g_menu_mouse;
+
+void menu_mouse(double dx, double dy, std::chrono::steady_clock::time_point now) {
+  MenuMouse& m = g_menu_mouse;
+  if (dx != 0 || dy != 0) m.moved = now;
+  else if (now - m.moved > std::chrono::milliseconds(200)) m.x = m.y = 0;  // a stray nudge is forgotten
+  m.x = std::clamp(m.x + dx, -3 * kMenuStep, 3 * kMenuStep);
+  m.y = std::clamp(m.y + dy, -3 * kMenuStep, 3 * kMenuStep);
+  if (now >= m.push_end) m.sx = m.sy = 0;
+  if (now < m.gap_end) return;
+  const bool horizontal = std::abs(m.x) > std::abs(m.y);
+  double& a = horizontal ? m.x : m.y;
+  if (std::abs(a) < kMenuStep) return;
+  (horizontal ? m.sx : m.sy) = a < 0 ? -1 : 1;
+  a -= a < 0 ? -kMenuStep : kMenuStep;
+  (horizontal ? m.y : m.x) = 0;
+  m.push_end = now + kMenuPush;
+  m.gap_end = m.push_end + kMenuGap;
+}
+
 // Counts per second (times the sensitivity) that deflect the stick fully.
 constexpr double kMouseFullSpeed = 1500.0;
 
@@ -313,6 +345,11 @@ PadOut sample(bool deliver) {
     if (code < kWheelUp) return input_mouse_button(int(code - kMouse)) || ((mouse_tap >> (code - kMouse)) & 1) != 0;
     return now < (code == kWheelUp ? g_wheel_up_until : g_wheel_down_until);
   };
+  static const bool menu_mouse_on = [] {
+    const char* e = std::getenv("ACVD_MENU_MOUSE");
+    return !(e && *e == '0');
+  }();
+  const bool in_menu = menu_mouse_on && g_menu_scene.load(std::memory_order_relaxed);
   bool neg[4] = {}, pos[4] = {};
   std::lock_guard lk(g_mu);
   auto apply = [&](const PadElem& e) {
@@ -345,6 +382,7 @@ PadOut sample(bool deliver) {
       return false;
     };
     for (u32 code : g_bind[c]) {
+      if (in_menu && code >= kMouse) continue;  // the mouse has its own meaning there (below)
       if (!menu_key(code) && down(code)) { on = true; break; }
     }
     if (!on) {
@@ -355,6 +393,14 @@ PadOut sample(bool deliver) {
     }
     if (!on) continue;
     apply(PadElem{true, k.kind, k.bit, k.axis, k.positive});
+  }
+
+  const bool menu_look = in_menu && down(kMouse + 2);
+  if (in_menu) {
+    if (down(kMouse)) o.d2 |= CROSS;
+    if (down(kMouse + 1)) o.d2 |= CIRCLE;
+    if (down(kWheelUp)) o.d1 |= UP;
+    if (down(kWheelDown)) o.d1 |= DOWN;
   }
 
   int* axes[4] = {&o.lx, &o.ly, &o.rx, &o.ry};
@@ -369,7 +415,12 @@ PadOut sample(bool deliver) {
     input_mouse_take(&dx, &dy);
     const double dt = std::clamp(std::chrono::duration<double>(now - g_mouse_read).count(), 0.004, 0.25);
     g_mouse_read = now;
-    if (input_mouse_captured()) {
+    if (in_menu && !menu_look) {
+      g_mouse_rx = g_mouse_ry = 0;
+      const bool c = input_mouse_captured();
+      menu_mouse(c ? double(dx) * g_sensitivity_x.load(std::memory_order_relaxed) : 0,
+                 c ? double(dy) * g_sensitivity_y.load(std::memory_order_relaxed) : 0, now);
+    } else if (input_mouse_captured()) {
       mouse_stick(double(dx) / dt * g_sensitivity_x.load(std::memory_order_relaxed),
                   double(dy) / dt * g_sensitivity_y.load(std::memory_order_relaxed), &g_mouse_rx, &g_mouse_ry);
       if (g_invert_x.load(std::memory_order_relaxed)) g_mouse_rx = -g_mouse_rx;
@@ -379,9 +430,20 @@ PadOut sample(bool deliver) {
     }
   }
   auto stick = [](double d) { return std::clamp(int(128.0 + d * 127.5), 0, 255); };
+  if (in_menu && !menu_look) {
+    if (o.lx < 0 && g_menu_mouse.sx) o.lx = stick(g_menu_mouse.sx);
+    if (o.ly < 0 && g_menu_mouse.sy) o.ly = stick(g_menu_mouse.sy);
+  }
   if (o.rx < 0 && g_mouse_rx != 0) o.rx = stick(g_mouse_rx);
   if (o.ry < 0 && g_mouse_ry != 0) o.ry = stick(g_mouse_ry);
   return o;
+}
+
+void scene_started(const std::string& thread_name) {
+  const size_t n = thread_name.size();
+  if (n < 5 || thread_name.compare(n - 5, 5, "Scene") != 0) return;
+  const bool menu = thread_name != "Ac4SortieScene";
+  if (g_menu_scene.exchange(menu) != menu) LOG_I("input", "mouse: %s (%s)", menu ? "menu cursor" : "mission controls", thread_name.c_str());
 }
 
 std::string mission_button(size_t c) {

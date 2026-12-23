@@ -27,6 +27,7 @@ s32 input_mouse_wheel_take();             // wheel notches (120 per detent) sinc
 bool input_mouse_captured();
 void input_mouse_inject(s64 dx, s64 dy);  // scripted movement (--input mx=/my=)
 void input_mouse_button_inject(int i, bool down);  // scripted button state (control "key Mouse1 down")
+void input_mouse_wheel_inject(s32 notches);
 void input_key_inject(u32 vk, bool down);           // scripted key state (control "key W down")
 // --isolate-input (automated tests on a PC in use): the window's keyboard, mouse and focus events
 // and XInput pads are ignored; only scripted and control-file input reaches the game.

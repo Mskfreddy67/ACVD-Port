@@ -45,7 +45,7 @@ In this document, **confirmed** means: checked in the game by the author. Anythi
 - Window modes: windowed, borderless fullscreen, fullscreen; F11 / Alt+Enter.
 - Window resolution.
 
-**Not working (confirmed):** the mouse in the menus.
+**Limited:** the mouse in the menus moves the cursor step by step (no pointer).
 
 **Not tested:** the gamepad; any game version other than the one in the table below.
 Everything not listed here is **not confirmed**.
@@ -125,7 +125,7 @@ Settings in the launcher (stored in `settings.ini`):
 ## Controls
 
 Default bindings from `settings.ini` (all can be changed there). All keyboard and mouse
-controls below are confirmed. The mouse does not work in the menus (confirmed). The gamepad is
+controls below are confirmed, except the mouse in the menus (checked in scripted runs only). The gamepad is
 **not tested**.
 
 | Action | Default input | State |
@@ -139,6 +139,7 @@ controls below are confirmed. The mouse does not work in the menus (confirmed). 
 | Recon unit, scan mode | F, V | confirmed |
 | Pause, select | Tab or Escape, Enter | confirmed |
 | Menus: confirm, back; choose a mission | Enter / Space, Escape / Backspace; keys | confirmed |
+| Menus with the mouse: move the cursor, confirm, back | move the mouse or turn the wheel; left button; right button. Middle button held: turn the view | scripted runs only |
 | Gamepad | | not tested |
 
 ## Known problems
@@ -147,11 +148,11 @@ controls below are confirmed. The mouse does not work in the menus (confirmed). 
 | --- | --- |
 | Rare freezes: fps drops to 0 for a few seconds or longer, sometimes in the Workshop and while parts are loading; seen 1-8 times per session | known, cause not found (the log says `STALL`). A guard against a crash while parts load was added. If the game does not recover, restart it |
 | Team emblems | the team emblem may not stay set; previews can stay empty |
-| Black blocky smoke after explosions; booster glow seen through objects | recorded, not investigated yet |
+| Black blocky smoke after explosions | recorded, not investigated yet |
 | The AC can turn white or pink in the Workshop after a while | a fix is in; not confirmed over long sessions |
 | The game could stop after 35-50 minutes of play (0.1.0-beta) | FMOD's memory ran out; v0.1.1 serves such allocations from outside the heap. A 45-minute play was clean; long sessions still to be confirmed |
 | "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits; v0.1.1 logs the last draws to find the cause |
-| Mouse | the mouse does not work in the menus (confirmed); turning the camera in missions works (confirmed); there is no mouse aiming reticle |
+| Mouse | in the menus it moves the cursor step by step and does not point at a line; the pause menu inside a mission needs the keyboard; turning the camera in missions works (confirmed); there is no mouse aiming reticle |
 | Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play |
 | Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |
 | Not tested | other game versions, the gamepad, a clean launcher installation |

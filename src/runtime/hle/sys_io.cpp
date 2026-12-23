@@ -71,6 +71,10 @@ u8 axis(SHORT v) { return u8(std::clamp((int(v) + 32768) >> 8, 0, 255)); }
 // DIAG control file (env ACVD_CTRL=<path>): a test driver writes commands there, the runtime
 // takes the file (deletes it) every 100 ms. Lines:
 //   press <button>[+<button>...] [ms]   queue a press (default 150 ms; 150 ms released after)
+//   mouse <dx> <dy>                     move the mouse (raw counts)
+//   click <1..5>                        press and release a mouse button
+//   hold <1..5>, release <1..5>         keep a mouse button down, let it go
+//   wheel <notches>                     turn the wheel (up: positive)
 //   shot <path>                         save the last frame as PNG (main loop)
 //   quit                                stop the run
 // Buttons: cross circle square triangle start select up down left right l1 r1 l2 r2.
@@ -129,6 +133,15 @@ void poll(double now) {
       }
       if (ok) queue.push_back(s);
       LOG_I("ctl", "press %s %.0f ms%s", names.c_str(), ms, ok ? "" : " (unknown button, ignored)");
+    } else if (cmd == "mouse" || cmd == "click" || cmd == "wheel" || cmd == "hold" || cmd == "release") {
+      int a = 0, b = 0;
+      ls >> a >> b;
+      if (!input_mouse_captured()) gpu::input_mouse_capture(true);
+      if (cmd == "mouse") input_mouse_inject(a, b);
+      else if (cmd == "wheel") input_mouse_wheel_inject(a);
+      else if (cmd != "click") input_mouse_button_inject(a - 1, cmd == "hold");
+      else input_mouse_button_inject(a - 1, true), input_mouse_button_inject(a - 1, false);  // a tap: delivered once
+      LOG_I("ctl", "%s", line.c_str());
     } else if (cmd == "shot") {
       std::getline(ls >> std::ws, arg);
       shot_req = arg;
@@ -512,7 +525,7 @@ bool input_take_shot_request(std::string* path) {
   ctl::shot_req.clear();
   return true;
 }
-void input_thread_started(const std::string&) {}
+void input_thread_started(const std::string& name) { bindings::scene_started(name); }
 
 static hle::Module s_module("sys_io", {
     HLE_FN(cellKbClearBuf),

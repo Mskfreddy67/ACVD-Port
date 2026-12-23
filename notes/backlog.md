@@ -37,7 +37,9 @@ style. See findings 2026-12-15. Open: the Team Menu's team emblem does not stick
 ## 2a. Mouse
 
 Done: curve and dead-zone floor (d5f46d9). Still from OveredV (MIT): the chase
-reticle aim mode; mouse in the game's menus (needs VD's menu widget layout in guest memory).
+reticle aim mode. In the menus the mouse now moves the cursor step by step (2026-12-23); pointing
+at a menu line would still need VD's menu widget layout in guest memory. The pause menu inside a
+mission keeps the mission controls (nothing tells the two apart yet).
 Our `[mouse] mode = camera` does nothing yet.
 
 ## 3. Black AC
@@ -88,15 +90,13 @@ Two bugs in combat, both there before the native render ring (user's screenshots
 
 - **Black smoke.** After explosions, large black shapes with blocky, stair-stepped edges (a smoke
   or shock-wave effect drawn black, apparently at a reduced resolution).
-- **AC effects through objects.** The AC's effects (booster glow, lights) are visible through
+- **AC effects through objects: fixed 2026-12-23** (notes/findings.md). The AC's effects (booster glow, lights) are visible through
   objects that should hide them.
 
 Checked so far (notes/findings.md, 2026-12-15):
 
 - Not a stale depth buffer read by an RSX transfer. Transfers read only four small colour
   surfaces (256/128/64 at 0xc2ff0000, 512x256 at 0xc389de00), never a depth buffer.
-- Next suspect for the effects: the pixel-count reports (~90 per combat frame) that games use to
-  hide glows behind objects. Log what our counts return.
 - For the black smoke: the depth-as-colour copies (kDepthCopiesPerFrame = 8), and the low-
   resolution effect target and its composite.
 

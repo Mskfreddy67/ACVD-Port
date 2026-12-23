@@ -1730,3 +1730,22 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   the thread ~69% busy; no error. The user: sound fine.
 - Lesson: check the log for "without a compiled version" first. Still seen in some sessions, not FMOD:
   the job threads from 0x0f744, SPURS kernels 1-3 from 0x00a00 / 0x07c00 (not collected yet).
+
+## 2026-12-23: effects through walls and missing sun shadows: color memory used as a depth buffer
+- The game draws the scene's depth, reduced to 640x360 and 320x180, as A8R8G8B8 color (0x30e0000 and
+  0x3210000 in the frame dumps), then binds the same memory as the Z24S8 depth buffer of the half-size
+  passes: the sun's shadow mask and the effects (smoke, dust, part of the booster glow). We created the
+  depth surface anew, cleared to the far plane: those effects were never hidden and the shadows never drawn.
+- Fix (from PR #2 by WhoseverPainter): the color texels become the depth when the surface is bound as
+  depth (color_to_depth, renderer.cpp). Stencil stays 0. ACVD_COLOR_DEPTH=0 / ACVD_AB_SCOPE=cdepth.
+- Arena, switch on/off inside one run (20261223-192913 and the next one): with it the AC's leg hides the
+  glow behind it and a wall hides the dust, the ground lies in the shade of mountains and buildings;
+  without it neither. 3 runs, 18 on/off pairs: -0.06 +- 0.34 fps (other programs 9-29% of the CPU).
+- The pixel-count reports suspected before were not the cause.
+
+## 2026-12-23: the mouse in the menus
+- The game starts a thread named after each scene; 'Ac4SortieScene' is a mission, any other '...Scene' a
+  menu (bindings::scene_started). In menus 120 mouse counts = one 50 ms push of the left stick.
+- Checked headless with the new control lines (ctl.ps1 send mouse/click/wheel/hold/release) and
+  screenshots: local/diag/perf_tools/menu_mouse_test.ps1. In a mission the mouse turns the view as before.
+- Not covered: the pause menu inside a mission (same scene), pointing at a line.

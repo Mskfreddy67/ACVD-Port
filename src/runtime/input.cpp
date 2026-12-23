@@ -103,6 +103,7 @@ void input_mouse_inject(s64 dx, s64 dy) {
   g_mouse_dx += dx;
   g_mouse_dy += dy;
 }
+void input_mouse_wheel_inject(s32 notches) { g_wheel += notches * 120; }
 void input_mouse_button_inject(int i, bool down) {
   if (i < 0 || i >= 5) return;
   if (down) {
