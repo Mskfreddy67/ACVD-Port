@@ -1692,3 +1692,18 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 **Результат рішального прогону (лог 20261218-161349):** `ACVD_JQ_VERIFY=1 ACVD_EDGE_NATIVE=0` (жодного рідного хука): 3,89 млн завдань, 8 розбіжностей, ті самі ~2 на мільйон. Отже розбіжності НЕ від рідних Edge-хуків (відсікання теж: прогін з `ACVD_EDGE_CULL=0` дав те саме). Причина в самій перевірці (еталонний прогін не відтворює стан кільця виводу точно) або в справжній залежності завдання від часу. Правку порядку в `cull()` відкочено як непотрібну. Рідне відсікання лишається як було; дикі індекси в самотесті — штучний випадок.
 
 **Пункт 3 (записи SPU, зроблено):** гра, запущена лаунчером, пише `--spu-collect --spu-cache <data>\spu_collected` (новий прапор `--spu-cache`, типово як було `<data>/spu_cache`). Крок kSpu копіює ці записи в `spu_cache` разом із маніфестними й транслює все; хеш імен записів у штампі кроку → зміна набору веде до повторного кроку й перебудови гри. Після виходу з гри лаунчер питає «Translate them now?» (раз на кількість; «ні» → More > Rebuild the game). Перевірено лише збірку й прийняття прапора в headless (0 записів: там усе покрито). НЕ перевірено: повний цикл у лаунчері (потрібен чистий каталог/інший ПК), додати до `notes/launcher-e2e-test.md` кроки: зіграти сесію, перевірити `spu_collected`, відповісти «так», побачити в `launcher.log` рядок «SPU code the game recorded…».
+
+## 2026-12-23: jobs set aside at the output ring (jq_native.cpp, ACVD_JQ_PARK=0 turns it off)
+- The output ring transaction must be made in push order. A thread whose job got there early used to
+  spin until its turn. Now it waits ~4 us (100 pauses), then stores the job in `parked[seq]` and takes
+  the next queued one. 3 job states (local store, registers) per thread; the start window is 3 per thread
+  (2 without it).
+- Hand-over: whoever passes the turn on (alloc_pass) looks at `parked[alloc_next]` before anything else and
+  finishes that job; the thread that sets a job aside looks again after storing it. Both sides are
+  sequentially consistent, so a job whose turn has come cannot be left behind. A job is only set aside
+  before its transaction, never inside it.
+- The native Edge hooks kept their "code checked" memory per host thread, assuming one SPU thread per
+  host thread. Each job state now has its own (edge::bind_code_cache).
+- ACVD_JQ_VERIFY runs without it (the check needs the job to run in one piece).
+- Arena: ~28,000 of ~47,000 jobs/s are set aside; 0 errors, 0 missed audio blocks. The STALL snapshot
+  now also shows how many jobs are set aside.

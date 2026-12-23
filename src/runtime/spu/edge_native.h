@@ -29,6 +29,12 @@ inline bool candidate(u32 pc) {
 // returned: t.pc is the link register's address. False: nothing was done, run the SPU code.
 bool call(Thread& t);
 
+// call() remembers per host thread which code it has checked, for one SPU thread. A host thread that
+// runs several SPU threads in turns (jq_native.cpp) gives each its own memory: bind it before running
+// that one. nullptr: the host thread's own.
+void* new_code_cache();
+void bind_code_cache(void* c);
+
 // --edge-selftest <eboot.elf> <file offset of the job image>: runs each native function and the
 // recompiled SPU code on the same fixed inputs and compares them. Returns the process exit code.
 int selftest(const std::string& eboot, u64 job_offset);

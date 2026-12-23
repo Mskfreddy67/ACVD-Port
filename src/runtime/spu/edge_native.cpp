@@ -1145,7 +1145,9 @@ struct Checked {
   u64 gen = 0;
   bool ok = false;
 };
-thread_local Checked t_checked[16];  // the hooked functions and their callees, both slots
+constexpr size_t kChecked = 16;  // the hooked functions and their callees, both slots
+thread_local Checked t_checked_own[kChecked];
+thread_local Checked* t_checked = t_checked_own;  // or the running job's own (bind_code_cache)
 
 bool enabled() {
   static const bool on = [] {
@@ -1157,13 +1159,13 @@ bool enabled() {
 
 bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
   Checked* slot = nullptr;
-  for (Checked& c : t_checked)
-    if (c.pc == pc) slot = &c;
+  for (size_t i = 0; i < kChecked; ++i)
+    if (t_checked[i].pc == pc) slot = &t_checked[i];
   if (slot && slot->gen == t.code_gen) return slot->ok;
   if (!slot) {
     slot = &t_checked[0];
-    for (Checked& c : t_checked)
-      if (c.pc == 0) slot = &c;
+    for (size_t i = 0; i < kChecked; ++i)
+      if (t_checked[i].pc == 0) slot = &t_checked[i];
   }
   const bool ok = pc + len <= kLsSize && code_hash(t.ls + pc, len) == hash;
   // Mark the function's lines as code, so a job image loaded over it bumps code_gen.
@@ -1174,6 +1176,9 @@ bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
 }
 
 }  // namespace
+
+void* new_code_cache() { return new Checked[kChecked]; }
+void bind_code_cache(void* c) { t_checked = c ? static_cast<Checked*>(c) : t_checked_own; }
 
 bool call(Thread& t) {
   if (!enabled()) return false;

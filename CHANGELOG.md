@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Performance
+- SPU job threads no longer wait idle for their turn at the output ring: a job that is not next is set
+  aside, the thread starts another one, and the job is finished when its turn comes (the order of the
+  output is unchanged). Heavy arena test: 21.3 -> 25.9 fps (+21.5% in 18 on/off pairs, every pair faster);
+  less in calm scenes near the 30 fps limit. `ACVD_JQ_PARK=0` turns it off.
+
 ## 0.1.1 (2026-12-19)
 
 Stability

@@ -8,9 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "runtime/log.h"
 #include "runtime/ppu_runtime.h"
+#include "runtime/ab_switch.h"
+#include "runtime/spu/edge_native.h"
 
 namespace rt::lv2 {
 void spu_dump();  // lv2/spu.cpp
@@ -34,6 +37,14 @@ u32 be32(const u8* p) { return __builtin_bswap32(*reinterpret_cast<const u32*>(p
 u32 be16(const u8* p) { return u32(p[0]) << 8 | p[1]; }
 void put32(u8* p, u32 v) { *reinterpret_cast<u32*>(p) = __builtin_bswap32(v); }
 
+// A job being run: its SPU thread state (local store, registers) and where it stands.
+struct Job {
+  std::unique_ptr<Thread> t;
+  void* code_cache = nullptr;
+  u32 seq = 0;
+  u32 alloc_return = 0;  // while in the ring transaction: where it returns to
+};
+
 struct Runner {
   int threads = 0, window = 0;
   SRWLOCK mu = SRWLOCK_INIT;
@@ -52,6 +63,11 @@ struct Runner {
   u8 alloc_done[kRing] = {};  // under alloc_mu
   std::atomic<u32> alloc_next{0};
   std::atomic<bool> alloc_busy{false};
+  // Jobs set aside at the ring transaction because an earlier job has not made its own yet
+  // (ACVD_JQ_PARK=0 turns it off): by sequence number. The thread that passes the turn on picks the next one up.
+  std::atomic<Job*> parked[kRing] = {};
+  std::vector<Job*> free_jobs;  // under mu; the last used first (warm in the cache)
+  std::atomic<u64> set_aside{0};
   // Statistics.
   std::atomic<u64> done{0}, failed{0};
   u64 full = 0, declined = 0;  // kernel 0 only
@@ -99,16 +115,17 @@ void alloc_pass(u32 seq) {
   if (s32(seq - next) >= 0) {
     g->alloc_done[seq % kRing] = 1;
     while (g->alloc_done[next % kRing]) g->alloc_done[next++ % kRing] = 0;
-    g->alloc_next.store(next, std::memory_order_release);
+    g->alloc_next.store(next, std::memory_order_seq_cst);  // before the look at `parked` (claim)
   }
   ReleaseSRWLockExclusive(&g->alloc_mu);
 }
 
 thread_local int t_widx = -1;  // this runner thread's index (for the snapshot's states)
 
-void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
+// Stages the job of descriptor `d` in the thread's local store.
+bool begin_job(Thread& t, const u8* d) {
   u32 top = 0;
-  if (!desc_ok(d, &top)) return;
+  if (!desc_ok(d, &top)) return false;
   const u32 list = be16(d + 10), io = be32(d + 20), s_ls = kIoLs + io;
   std::memcpy(t.ls + kDescLs, d, 256);
   // The input DMA list, as the MFC does it: each element at the running LSA with the low four
@@ -136,8 +153,20 @@ void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
   t.gpr[3].u32x[3] = kCtxLs;
   t.gpr[4].u32x[3] = kDescLs;
   t.pc = kBinLs;
+  return true;
+}
 
-  u32 alloc_return = 0;  // while in the ring transaction: where it returns to
+bool turn_soon(u32 seq) {  // about 4 us: most waits are shorter, and setting a job aside costs cache misses
+  for (int i = 0; i < 100; ++i) {
+    if (s32(seq - g->alloc_next.load(std::memory_order_acquire)) <= 0) return true;
+    _mm_pause();
+  }
+  return false;
+}
+
+// Runs a staged job to its end. False (only with may_park): it stands before its ring transaction and
+// an earlier job has not made its own yet; nothing of the transaction has run.
+bool run_steps(Thread& t, u32 seq, u32& alloc_return, bool ref, bool may_park) {
   u64 ref_steps = 0;
   while (t.pc != kReturnLs) {
     if (ref) {
@@ -146,6 +175,7 @@ void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
         break;
       }
     } else if (t.pc == kAllocPc && !alloc_return) {
+      if (may_park && !turn_soon(seq)) return false;
       if (t_widx >= 0) g->w_state[t_widx].store(2, std::memory_order_relaxed);
       alloc_enter(seq);
       if (t_widx >= 0) g->w_state[t_widx].store(1, std::memory_order_relaxed);
@@ -160,9 +190,40 @@ void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
       break;
     }
   }
-  if (ref) return;
+  if (ref) return true;
   if (alloc_return) g->alloc_busy.store(false, std::memory_order_release);
+  alloc_return = 0;
   alloc_pass(seq);  // a job that made no transaction gives up its turn here
+  return true;
+}
+
+void run_job(Thread& t, const u8* d, u32 seq, bool ref = false) {
+  u32 alloc_return = 0;
+  if (begin_job(t, d)) run_steps(t, seq, alloc_return, ref, false);
+}
+
+// Jobs may start this far ahead of the oldest unfinished one: enough for every thread to have
+// something else to do while its jobs wait for their turn.
+bool park() { return !g->verify && ab::park_on(); }
+u32 window() { return u32(park() ? 3 * g->threads : g->window); }
+
+// The set-aside job whose turn it is, if any; the caller must run it. Never missed: whoever makes
+// it true that a set-aside job has the turn (alloc_pass, or the worker that sets it aside) looks here
+// afterwards.
+Job* claim() {
+  std::atomic<Job*>& p = g->parked[g->alloc_next.load(std::memory_order_seq_cst) % kRing];
+  return p.load(std::memory_order_seq_cst) ? p.exchange(nullptr, std::memory_order_seq_cst) : nullptr;
+}
+
+Job* new_job(u32 index) {
+  Job* j = new Job;
+  j->t = std::make_unique<Thread>();
+  j->t->name = ac4::strprintf("acvd_jq%u", index);
+  std::memset(j->t->ls, 0, sizeof j->t->ls);
+  std::memcpy(j->t->ls + kBinLs, ppu::mem() + kBinEa, kBinSize);
+  j->t->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
+  j->code_cache = edge::new_code_cache();
+  return j;
 }
 
 // The self-check: after a normal run (which recorded its DMA writes and atomic commands), the same
@@ -216,39 +277,49 @@ void verify_job(Thread& real, Thread& ref, const u8* saved_ls, const u8* d, u32 
   }
 }
 
+// Waits for the next queued job and takes it; its descriptor goes to `d`.
+Job* next_job(u8* d) {
+  AcquireSRWLockExclusive(&g->mu);
+  // A job starts only within the window of the oldest unfinished one: the RSX draws in push
+  // order, so jobs that run far ahead of a preempted one could fill the ring with output it
+  // cannot reach yet.
+  g->w_state[t_widx].store(0, std::memory_order_relaxed);
+  while (g->head == g->tail || g->tail - g->base >= window()) {
+    ++g->sleepers;
+    SleepConditionVariableSRW(&g->cv, &g->mu, INFINITE, 0);
+    --g->sleepers;
+  }
+  const u32 seq = g->tail++;
+  std::memcpy(d, g->ring[seq % kRing], 256);
+  Job* j = g->free_jobs.back();  // there are as many as the largest window
+  g->free_jobs.pop_back();
+  ReleaseSRWLockExclusive(&g->mu);
+  j->seq = seq;
+  j->alloc_return = 0;
+  return j;
+}
+
 DWORD WINAPI worker(LPVOID arg) {
   _mm_setcsr(_mm_getcsr() | 0xE040);  // SPU float mode (spu_interp.cpp)
   t_widx = int(reinterpret_cast<uintptr_t>(arg) & 7);
-  auto t = std::make_unique<Thread>();
-  g->w_thread[t_widx].store(t.get(), std::memory_order_relaxed);
-  t->name = ac4::strprintf("acvd_jq%u", u32(reinterpret_cast<uintptr_t>(arg)));
-  std::memset(t->ls, 0, sizeof t->ls);
-  std::memcpy(t->ls + kBinLs, ppu::mem() + kBinEa, kBinSize);
-  t->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
   std::unique_ptr<Thread> ref;  // the self-check's reference thread and the local store it starts from
   std::unique_ptr<u8[]> saved;
   if (g->verify) {
     ref = std::make_unique<Thread>();
-    ref->name = t->name + "ref";
+    ref->name = ac4::strprintf("acvd_jq%dref", t_widx);
     std::memset(ref->ls, 0, sizeof ref->ls);
     ref->dcache.reset(new Thread::CacheEnt[kLsSize / 4]());
-    saved.reset(new u8[sizeof t->ls]);
+    saved.reset(new u8[sizeof ref->ls]);
   }
   u8 d[256];
-  AcquireSRWLockExclusive(&g->mu);
   for (;;) {
-    // A job starts only within `window` of the oldest unfinished one: the RSX draws in push
-    // order, so jobs that run far ahead of a preempted one could fill the ring with output it
-    // cannot reach yet.
-    g->w_state[t_widx].store(0, std::memory_order_relaxed);
-    while (g->head == g->tail || g->tail - g->base >= u32(g->window)) {
-      ++g->sleepers;
-      SleepConditionVariableSRW(&g->cv, &g->mu, INFINITE, 0);
-      --g->sleepers;
-    }
-    const u32 seq = g->tail++;
-    std::memcpy(d, g->ring[seq % kRing], 256);
-    ReleaseSRWLockExclusive(&g->mu);
+    Job* j = claim();
+    const bool resumed = j != nullptr;
+    if (!j) j = next_job(d);
+    Thread* const t = j->t.get();
+    const u32 seq = j->seq;
+    edge::bind_code_cache(j->code_cache);
+    g->w_thread[t_widx].store(t, std::memory_order_relaxed);
     g->w_seq[t_widx].store(seq, std::memory_order_relaxed);
     g->w_state[t_widx].store(1, std::memory_order_relaxed);
     if (g->verify && seq % g->verify_every == 0) {
@@ -261,14 +332,22 @@ DWORD WINAPI worker(LPVOID arg) {
       t->vmode = 0;
       verify_job(*t, *ref, saved.get(), d, seq);
     } else {
-      run_job(*t, d, seq);
+      if (!resumed && !begin_job(*t, d)) {
+        alloc_pass(seq);
+      } else if (!run_steps(*t, seq, j->alloc_return, false, park())) {
+        g->set_aside.fetch_add(1, std::memory_order_relaxed);
+        g->parked[seq % kRing].store(j, std::memory_order_seq_cst);  // from here on it is another thread's, too
+        continue;  // claim() looks again: the turn may have come in between
+      }
     }
     g->done.fetch_add(1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&g->mu);
     g->fin[seq % kRing] = 1;
     const u32 base0 = g->base;
     while (g->base != g->tail && g->fin[g->base % kRing]) g->fin[g->base++ % kRing] = 0;
+    g->free_jobs.push_back(j);
     if (g->base != base0 && g->sleepers) WakeAllConditionVariable(&g->cv);
+    ReleaseSRWLockExclusive(&g->mu);
     g->outstanding.fetch_sub(1, std::memory_order_release);
   }
 }
@@ -276,10 +355,12 @@ DWORD WINAPI worker(LPVOID arg) {
 // The state of the queue, the runner threads and the SPU threads, logged when jobs stop finishing
 // (passive: reads only; the reads are racy on purpose).
 void stall_snapshot(int quiet_ticks) {
+  int parked = 0;
+  for (const auto& p : g->parked) parked += p.load(std::memory_order_relaxed) != nullptr;
   LOG_I("jq", "STALL snapshot (%.1f s without a finished job): pushed %u, started %u, oldest unfinished %u, next ring turn %u, ring transaction %s, "
-              "outstanding %d, start window %d, threads asleep %d, done %llu, failed %llu, full answers %llu",
-        quiet_ticks * 0.5, g->head, g->tail, g->base, g->alloc_next.load(), g->alloc_busy.load() ? "in progress" : "free", g->outstanding.load(),
-        g->window, g->sleepers, (unsigned long long)g->done.load(), (unsigned long long)g->failed.load(), (unsigned long long)g->full);
+              "set aside %d, outstanding %d, start window %d, threads asleep %d, done %llu, failed %llu, full answers %llu",
+        quiet_ticks * 0.5, g->head, g->tail, g->base, g->alloc_next.load(), g->alloc_busy.load() ? "in progress" : "free", parked, g->outstanding.load(),
+        int(window()), g->sleepers, (unsigned long long)g->done.load(), (unsigned long long)g->failed.load(), (unsigned long long)g->full);
   static const char* const kState[] = {"asleep or idle", "running a job", "waiting for its ring turn"};
   for (int i = 0; i < g->threads && i < 8; ++i) {
     const Thread* w = g->w_thread[i].load(std::memory_order_relaxed);
@@ -308,8 +389,8 @@ DWORD WINAPI watch(LPVOID) {
     }
     if (quiet == 40) stall_snapshot(quiet);  // 20 s: has anything moved since
     if (tick % 10 == 0 && done != logged) {
-      LOG_I("jq", "native jobs: %.0f/s, failed %llu, declined %llu, full answers %llu", double(done - logged) / 5.0,
-            (unsigned long long)g->failed.load(), (unsigned long long)g->declined, (unsigned long long)g->full);
+      LOG_I("jq", "native jobs: %.0f/s, failed %llu, declined %llu, full answers %llu, set aside %.0f/s", double(done - logged) / 5.0,
+            (unsigned long long)g->failed.load(), (unsigned long long)g->declined, (unsigned long long)g->full, double(g->set_aside.exchange(0)) / 5.0);
       if (g->verify)
         LOG_I("jq", "VERIFY: %llu jobs checked against the SPU code, %llu differ", (unsigned long long)g->v_checked.load(),
               (unsigned long long)g->v_differ.load());
@@ -329,6 +410,7 @@ bool start() {
     g->verify = true;
     g->verify_every = u32(std::atoi(v));
   }
+  for (int i = 0; i < 3 * n; ++i) g->free_jobs.push_back(new_job(u32(i)));
   for (int i = 0; i < n; ++i)
     CloseHandle(CreateThread(nullptr, 16u << 20, worker, reinterpret_cast<LPVOID>(uintptr_t(i)),
                              STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
