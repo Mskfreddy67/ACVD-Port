@@ -1767,7 +1767,7 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
 - Still unexplained, seen once each: 20261218-080532 (CollisionSystem, null + 0x87, 649 s) and
   20261215-091344 (DrawThread, f_01172f4c, null + 8, 1488 s).
 
-## 2026-12-23: shader stalls (branch perf/shader-stalls, NOT FINISHED: the final arena check is missing)
+## 2026-12-23/24: shader stalls
 - Baseline, arena with an empty shader cache (20261223-202613): 150 shaders compiled on the FIFO thread,
   28.3 s in all, 104 of them over 100 ms; loading freezes of 8.0, 6.6 and 4.8 s.
 - Change: shader_warm.cpp reads the game's own archive (4 bundles of dvdbnd_layer0.bdt, 556 programs) and
@@ -1778,9 +1778,15 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   units 0/1 and *Shadow* also a depth compare in unit 12. A unit without a texture now gets the usual kind
   (null view, zeros) instead of a shader of its own (renderer.cpp).
 - First version, before that last point (20261223-203900): 24 compiles, 1.8 s in all.
-  The final version covers 126 of the 150 cache files of the baseline run; most of the rest should be the
-  unbound-unit shaders that no longer exist, and small programs at 0x00a28xxx (probably inside the EBOOT).
-- "methods" stalls of ~400 ms in these runs also occur with a warm cache: probably the script's screenshots.
-- To do: arena with a full cache (--shader-cache local/shader_cache_warm2) and with an empty one (background
-  only), effects_shots.ps1 -Extra '--shader-cache',...; compare stalls (hitches.py) and screenshots; smoke run
-  and self-tests; then CHANGELOG, README (lines on first-use stalls, roadmap item 5).
+- Final version, the same arena script, one run each:
+  | cache at the start | compiled on the FIFO thread | time | run |
+  | --- | --- | --- | --- |
+  | empty, before the change | 150 | 28.3 s | 20261223-202613 |
+  | filled by --warm-shaders | 5 | 0.2 s | 20261224-062607 |
+  | empty, background only (done after 54 s, in the menus) | 20 | 1.0 s | 20261224-063202 |
+- The ones left are not in the four bundles (small programs at 0x00a28xxx, probably inside the EBOOT); one of
+  them took 635 ms on a loading screen in the last run.
+- In the sortie 43 of 44 stalls fall on the script's 43 screenshots (checked by time); the other one is 3 s
+  after the scene starts (278 / 609 ms), on loading. So no stall came from play itself.
+- 0 errors in both logs, the screenshots look right, --edge-selftest and --fmod-selftest 0 differ. Without the
+  archives --warm-shaders says so and returns 1; the launcher goes on. The launcher itself was not run.

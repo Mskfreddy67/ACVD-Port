@@ -11,6 +11,11 @@ Performance
   processor cores less): +8.6% more in the arena (24.9 -> 27.0 fps, 19 on/off pairs). Sleeping idle
   kernels: idea from PR #2 by WhoseverPainter. `ACVD_IDLE_SLEEP=0` turns it off.
 
+- Almost no stalls the first time a shader is used: the game's shaders are compiled from your own game files
+  before the first run (a step of the launcher's Set up, about half a minute on the test PC), and what is
+  missing is compiled in the background while the logos and menus run. Test arena with an empty cache:
+  28.3 s of compiling during the game before, 0.2 s after. `ACVD_SHADER_WARM=0` turns the background part off.
+
 Sound
 - Mission m3500: the sound no longer breaks up. FMOD's SFX reverb effect had no compiled version and ran
   in the SPU interpreter; it is now in data/spu_manifest.txt (56% of the sound blocks lost before, 0% after).

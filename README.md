@@ -112,7 +112,8 @@ positions, hashes and patch rules.
 4. Press **Play**. While you play, the game records the SPU code that could not be translated
    ahead of time (it runs slowly the first time). When you quit, the launcher offers to translate
    it (one more rebuild); you can decline and use More > Rebuild the game later.
-5. Shaders are compiled the first time they are used (0.1-0.3 s stalls) and kept in a cache.
+5. **Set up** also compiles the game's shaders and keeps them in a cache. If some are missing, the game
+   compiles them in the background while the logos and menus run.
 
 Settings in the launcher (stored in `settings.ini`):
 
@@ -153,7 +154,6 @@ controls below are confirmed, except the mouse in the menus (checked in scripted
 | The game could stop after 35-50 minutes of play (0.1.0-beta) | FMOD's memory ran out; v0.1.1 serves such allocations from outside the heap. A 45-minute play was clean; long sessions still to be confirmed |
 | "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits; v0.1.1 logs the last draws to find the cause |
 | Mouse | in the menus it moves the cursor step by step and does not point at a line; the pause menu inside a mission needs the keyboard; turning the camera in missions works (confirmed); there is no mouse aiming reticle |
-| Short stalls (0.1-0.3 s) the first time a shader is used | shaders are compiled while you play |
 | Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |
 | Not tested | other game versions, the gamepad, a clean launcher installation |
 
@@ -170,8 +170,7 @@ In order of priority, with no promised dates:
 3. **Performance:** raise fps in heavy fights (now 17-22).
 4. **Mouse and controls:** mouse aiming (reticle), mouse and keyboard control in menus, entering
    the pilot name from the keyboard, gamepad support.
-5. **Convenience:** a better launcher (clearer steps, game version check, `keys.txt` check) and a
-   shader cache that removes the first-use stalls.
+5. **Convenience:** a better launcher (clearer steps, game version check, `keys.txt` check).
 6. **Other game versions:** testing the PSN version and EUR `BLES01898`.
 7. **Linux:** to be investigated; this is research, not a promise. The renderer uses Direct3D 11
    and runs on Windows only. Options: running under Wine/Proton (not tested) or a separate Vulkan
