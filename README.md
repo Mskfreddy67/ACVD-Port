@@ -53,8 +53,9 @@ Everything not listed here is **not confirmed**.
 ### Performance
 
 - Combat runs at about **22-28 fps**, calm scenes at up to **30 fps** (measured on the
-  development PC). Heavy fights drop to **17-22 fps** (in a heavy mission the mean went from 24.0
-  to 26.2 fps with the v0.2 optimizations; the minimum from 19 to 22).
+  development PC with v0.1.1). Heavy fights dropped to **17-22 fps** there. v0.1.2 is faster: in the
+  heavy arena test its two changes gave 21.3 -> 25.9 and 24.9 -> 27.0 fps; its range in missions has
+  not been measured yet.
 - The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher does not
   make combat faster. **30 is the recommended setting.**
 - Experimental: More > Game steps at 60 per second makes the game's simulation step 60 times a second. The
@@ -148,13 +149,11 @@ controls below are confirmed, except the mouse in the menus (checked in scripted
 | Problem | Details |
 | --- | --- |
 | Rare freezes: fps drops to 0 for a few seconds or longer, sometimes in the Workshop and while parts are loading; seen 1-8 times per session | known, cause not found (the log says `STALL`). A guard against a crash while parts load was added. If the game does not recover, restart it |
-| Team emblems | the team emblem may not stay set; previews can stay empty |
-| Black blocky smoke after explosions | recorded, not investigated yet |
 | The AC can turn white or pink in the Workshop after a while | a fix is in; not confirmed over long sessions |
 | The game could stop after 35-50 minutes of play (0.1.0-beta) | FMOD's memory ran out; v0.1.1 serves such allocations from outside the heap. A 45-minute play was clean; long sessions still to be confirmed |
 | "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits; v0.1.1 logs the last draws to find the cause |
 | Mouse | in the menus it moves the cursor step by step and does not point at a line; the pause menu inside a mission needs the keyboard; turning the camera in missions works (confirmed); there is no mouse aiming reticle |
-| Heavy fights run at 17-22 fps | the game's SPU work is the bottleneck |
+| Heavy fights run below 30 fps | the game's SPU work is the bottleneck (17-22 fps with v0.1.1; v0.1.2 is faster, not measured in missions yet) |
 | Not tested | other game versions, the gamepad, a clean launcher installation |
 
 More detail: [`notes/findings.md`](notes/findings.md) and
@@ -166,9 +165,9 @@ In order of priority, with no promised dates:
 
 1. **Stability:** find and fix the rare freezes (fps 0), DEVICE_HUNG, and FMOD running out of
    memory after 35-50 minutes.
-2. **Graphics bugs:** emblems, smoke after explosions, the white or pink AC in the Workshop.
-3. **Performance:** raise fps in heavy fights (now 17-22).
-4. **Mouse and controls:** mouse aiming (reticle), mouse and keyboard control in menus, entering
+2. **Graphics bugs:** the white or pink AC in the Workshop.
+3. **Performance:** raise fps in heavy fights to a steady 30.
+4. **Mouse and controls:** mouse aiming (reticle), the mouse in the pause menu of a mission, entering
    the pilot name from the keyboard, gamepad support.
 5. **Convenience:** a better launcher (clearer steps, game version check, `keys.txt` check).
 6. **Other game versions:** testing the PSN version and EUR `BLES01898`.

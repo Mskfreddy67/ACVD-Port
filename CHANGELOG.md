@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-24)
+
+After the update press Set up once: it rebuilds what changed.
 
 Performance
 - SPU job threads no longer wait idle for their turn at the output ring: a job that is not next is set
@@ -10,7 +12,6 @@ Performance
 - The idle SPURS kernels 1-3 sleep until the line they wait for is written instead of spinning (1.3
   processor cores less): +8.6% more in the arena (24.9 -> 27.0 fps, 19 on/off pairs). Sleeping idle
   kernels: idea from PR #2 by WhoseverPainter. `ACVD_IDLE_SLEEP=0` turns it off.
-
 - Almost no stalls the first time a shader is used: the game's shaders are compiled from your own game files
   before the first run (a step of the launcher's Set up, about half a minute on the test PC), and what is
   missing is compiled in the background while the logos and menus run. Test arena with an empty cache:
