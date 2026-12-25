@@ -23,6 +23,7 @@ struct SetupConfig {
   fs::path data;  // install folder: tools, prepared data, build, saves, settings
   fs::path disc;   // the game's disc folder (read in place; EBOOT.elf next to EBOOT.BIN)
   fs::path files;  // the folder with the decrypted files (inputs.h: in it or in folders below it)
+  bool scripts_ready = true;  // keys.txt is in place or the scripts are decrypted already (the short run needs them)
 };
 
 enum class StepState { Waiting, Running, Done, Skipped, Failed };
@@ -36,6 +37,8 @@ struct SetupView {
   double fraction = 0;  // overall
   std::string status;   // current step's detail
   std::vector<std::string> lines;  // output since the last view
+  std::string note;  // a line for the status after the setup (the short run's result, or why it was skipped)
+  bool collecting = false;  // the short run is on (Skip ends it)
   bool running = false, finished = false, ok = false, cancelled = false;
   std::string error;
 };
@@ -46,6 +49,7 @@ class Setup {
   ~Setup();
   void start(const SetupConfig& c, std::function<void()> notify);  // notify: from the worker, often
   void cancel();
+  void skip_collect();  // ends the short run of step 'Prepare game code'; the setup goes on without it
   SetupView view();  // takes the new output lines
   bool running() const { return running_.load(); }
 
@@ -71,7 +75,7 @@ class Setup {
   SetupView view_;
   std::function<void()> notify_;
   std::thread worker_;
-  std::atomic<bool> running_{false}, cancel_{false};
+  std::atomic<bool> running_{false}, cancel_{false}, skip_{false};
   Runner runner_;
   size_t step_ = 0;
   FILE* log_file_ = nullptr;

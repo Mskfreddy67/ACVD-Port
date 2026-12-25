@@ -58,7 +58,7 @@ enum Id {
   kDiscEdit = 100, kFilesEdit, kDataEdit,
   kDiscBrowse = 110, kFilesBrowse, kPrepFiles, kDataBrowse, kUseFound, kAdvanced,
   kDiscState = 120, kFilesState, kDataState, kDiscHint, kPrepText,
-  kPrepare = 140, kCancel, kProgress = 143, kStatus,
+  kPrepare = 140, kCancel, kSkip, kProgress = 143, kStatus,
   kFps = 150, kMode, kResolution,
   kMore = 160,
   kPlay = 170,
@@ -98,6 +98,7 @@ HANDLE g_game = nullptr;
 bool g_ready = false;
 bool g_sim60 = false;  // launcher.ini [options] sim60: the game's steps at 60 per second (experimental; ACVD_VSYNC_FORCE=1 for the game)
 bool g_removing = false;
+bool g_collecting = false;  // Set up's short run (step 'Prepare game code') is on: Skip shows
 bool g_setup_reported = false;  // the finished setup was handled (its last notifications arrive more than once)
 std::wstring g_note;  // a message for the status line (a setup or game error) until the next action
 std::wstring g_prep_note;  // step 2's line: what Prepare files said last, or what to do for it
@@ -619,6 +620,7 @@ void update_buttons() {
   show(kCancel, g_setup.running() || g_prep.running());
   if (g_setup.running() || g_prep.running()) place_like(kCancel, g_prep.running() ? kPrepFiles : kPrepare);
   show(kProgress, g_setup.running());
+  show(kSkip, g_setup.running() && g_collecting);
   EnableWindow(item(kPlay), !busy && !playing && g_ready && inputs_ok());
   for (int id : {kDiscBrowse, kFilesBrowse, kDiscEdit, kFilesEdit, kDataBrowse}) EnableWindow(item(id), !busy && !playing);
   // Step 1's hint: the folder taken from above the chosen one, or a game found by the search.
@@ -1223,7 +1225,7 @@ const Place kPlaces[] = {
     // 3 Set up
     {kDataEdit, 124, 156, 324, 24, kBelowAdv}, {kDataBrowse, 454, 155, 90, 26, kBelowAdv}, {kDataState, 124, 183, 420, 18, kBelowAdv},
     {kStatus, 124, 206, 324, 34, kBelowAdv},   {kPrepare, 454, 206, 90, 28, kBelowAdv},     {kProgress, 124, 244, 324, 8, kBelowAdv},
-    {kCancel, 454, 206, 90, 28, kBelowAdv},
+    {kCancel, 454, 206, 90, 28, kBelowAdv},    {kSkip, 454, 238, 90, 24, kBelowAdv},
     // the display, More, PLAY
     {kMode, 124, 272, 190, 300, kBelowAdv}, {kResolution, 320, 272, 224, 300, kBelowAdv}, {kFps, 124, 306, 190, 300, kBelowAdv},
     {kMore, 16, 352, 98, 30, kBelowAdv},    {kPlay, 334, 340, 210, 50, kBelowAdv},
@@ -1361,17 +1363,19 @@ void create_controls() {
   row(kDataEdit, ES_READONLY, kDataBrowse, L"Change...", kDataState);
   make(L"BUTTON", L"Set up", WS_TABSTOP | BS_OWNERDRAW, kPrepare);
   make(L"BUTTON", L"Cancel", WS_TABSTOP | BS_OWNERDRAW, kCancel);
+  make(L"BUTTON", L"Skip", WS_TABSTOP | BS_OWNERDRAW, kSkip);
   make(L"STATIC", L"", SS_LEFT, kStatus);
   make(PROGRESS_CLASSW, L"", PBS_SMOOTH, kProgress);
   SendMessageW(item(kProgress), PBM_SETRANGE32, 0, 1000);
   for (int id : {kMode, kResolution, kFps}) make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, id);
   make(L"BUTTON", L"More...", WS_TABSTOP | BS_OWNERDRAW, kMore);
   make(L"BUTTON", L"PLAY", WS_TABSTOP | BS_OWNERDRAW, kPlay);
-  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kMore, kPlay, kUseFound, kAdvanced}) theme::track_hover(item(id));
+  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kSkip, kMore, kPlay, kUseFound, kAdvanced}) theme::track_hover(item(id));
   for (int id : {kMode, kResolution, kFps}) theme::dark_control(item(id));
   theme::flat_progress(item(kProgress));
   show(kUseFound, false);
   show(kCancel, false);
+  show(kSkip, false);
   show(kProgress, false);
 }
 
@@ -1467,6 +1471,9 @@ void start_setup() {
     }
   }
   g_setup_reported = false;
+  // The short run at the end of Set up reads the game's scripts: keys.txt or scripts decrypted before.
+  g_cfg.scripts_ready = check_keys(keys_file()).verdict == Verdict::Ok || scripts_cached();
+  g_collecting = false;
   g_setup.start(g_cfg, [] { PostMessageW(g_wnd, WM_SETUP, 0, 0); });
   update_buttons();
 }
@@ -1477,9 +1484,16 @@ void on_setup_update() {
   size_t done = 0;
   for (const auto& s : v.steps) done += s.state == StepState::Done || s.state == StepState::Skipped;
   if (v.running) set_text(kStatus, widen(ac4::strprintf("Step %zu of %zu: ", std::min(done + 1, v.steps.size()), v.steps.size()) + v.status));
+  if (v.collecting != g_collecting) {  // Skip shows while the short run is on
+    g_collecting = v.collecting;
+    EnableWindow(item(kSkip), TRUE);
+    show(kSkip, g_collecting && !v.finished);
+  }
   if (v.finished && !g_setup_reported) {
     g_setup_reported = true;  // a question below runs a message loop: later notifications must not repeat this
     if (!v.ok) g_note = v.cancelled ? L"Cancelled. Set up continues where it stopped." : widen(v.error) + L" (More > Open the setup log)";
+    if (v.ok && !v.note.empty()) g_note = widen(v.note);
+    g_collecting = false;
     update_buttons();
     if (v.ok) {
       note_install();
@@ -1621,6 +1635,10 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         case kPrepare:
           if (IsWindowEnabled(item(kPrepare))) start_setup();
+          break;
+        case kSkip:
+          g_setup.skip_collect();
+          EnableWindow(item(kSkip), FALSE);
           break;
         case kCancel:
           if (g_prep.running()) g_prep.cancel();

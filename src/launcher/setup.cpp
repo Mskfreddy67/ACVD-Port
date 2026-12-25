@@ -25,11 +25,15 @@ struct StepDef {
   const char* name;
   double weight;  // share of the whole setup's time (rough)
 };
-enum : size_t { kToolchain, kTools, kImport, kRecompile, kSpu, kBuild, kShaders, kStepCount };
+enum : size_t { kToolchain, kTools, kImport, kRecompile, kSpu, kBuild, kShaders, kCollect, kStepCount };
 const StepDef kSteps[kStepCount] = {
     {"Download build tools", 12}, {"Build preparation tools", 6}, {"Import game files", 4}, {"Translate game code", 8},
-    {"Translate SPU code", 5},    {"Build the game", 60},         {"Compile shaders", 5},
+    {"Translate SPU code", 5},    {"Build the game", 60},         {"Compile shaders", 5},   {"Prepare game code", 8},
 };
+// The short run of step 'Prepare game code': the game starts without a window and records the SPU
+// code it builds at run time (most of it in its first seconds, findings 2026-12-25); the launcher
+// ends it after kCollectLimit seconds whatever happens.
+constexpr int kCollectSeconds = 50, kCollectLimit = 120;
 
 struct Tool {
   std::string name, sha, into, check, path, use, url;
@@ -131,6 +135,13 @@ const char* state_name(size_t step) {
     case kSpu: return "spu";
     default: return "";
   }
+}
+
+std::string read_text(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
 }
 
 std::string read_state(const SetupConfig& c, size_t step) {
@@ -295,6 +306,8 @@ void Setup::cancel() {
   runner_.cancel();
 }
 
+void Setup::skip_collect() { skip_ = true; }
+
 void Setup::start(const SetupConfig& c, std::function<void()> notify) {
   if (running_) return;
   if (worker_.joinable()) worker_.join();
@@ -307,8 +320,9 @@ void Setup::start(const SetupConfig& c, std::function<void()> notify) {
     view_.fraction = 0;
     view_.status.clear();
     view_.lines.clear();
-    view_.finished = view_.ok = view_.cancelled = false;
+    view_.finished = view_.ok = view_.cancelled = view_.collecting = false;
     view_.error.clear();
+    view_.note.clear();
   }
   running_ = true;
   worker_ = std::thread([this, c] { run(c); });
@@ -494,15 +508,12 @@ void Setup::run(SetupConfig c) {
                      c.data))
              return false;
            fs::create_directories(c.data / "spu_cache", ec);
-           size_t extra = 0;
-           for (const std::string& n : collected_names(c)) {
-             fs::copy_file(collected_dir(c) / n, c.data / "spu_cache" / n, fs::copy_options::skip_existing, ec);
-             ++extra;
-           }
+           const size_t extra = collected_names(c).size();
            if (extra) log("SPU code the game recorded while played: " + std::to_string(extra) + " records");
            // Nothing to translate (no manifest, nothing recorded): the game runs its SPU code in the interpreter (slow).
            if (!is_file(c.src / "data" / "spu_manifest.txt") && !extra) return true;
-           return exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache")}, c.data);
+           // The recorded code as a second group: its own units, so adding to it compiles only those.
+           return exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache"), w(collected_dir(c))}, c.data);
          },
          "Translating the SPU code failed"},
     };
@@ -541,6 +552,90 @@ void Setup::run(SetupConfig c) {
         cancel_)
       return false;
     finish_step(kShaders, false);
+    // 10. The SPU code the game builds at run time (it is in no file of the game, findings
+    // 2026-12-25): a short run without a window records it, then it is translated and the game
+    // built again, as after a first session. Never fatal: when the run is skipped, hangs, fails or
+    // cannot read the scripts, the game records that code in the first session and the launcher
+    // offers to translate it then.
+    set_step(kCollect, StepState::Running);
+    notify();
+    const std::string collect_for = stamp(c, kRecompile) + "\nsource " + content_hash(c.src / "SOURCE.txt");
+    std::string note;
+    if (read_text(c.data / "state" / "precollect.txt") == collect_for) {
+      finish_step(kCollect, true);  // done for this build already
+    } else if (!c.scripts_ready) {
+      note = "Preparing game code was skipped: keys.txt is not in place. The game records that code in the first session.";
+      log(note);
+      finish_step(kCollect, true);
+    } else {
+      set_status("Preparing game code (about a minute; Skip leaves it for the first session)...");
+      const size_t before = collected_names(c).size();
+      const fs::path user = c.data / "precollect-user";  // its own saves and settings: the player's stay untouched
+      fs::remove_all(user, ec);
+      fs::create_directories(user, ec);
+      skip_ = false;
+      {
+        std::lock_guard lk(mu_);
+        view_.collecting = true;
+      }
+      notify();
+      std::atomic<bool> ended{false}, timed_out{false};
+      std::thread guard([&] {
+        for (int i = 0; i < kCollectLimit * 10 && !ended && !skip_ && !cancel_; ++i) Sleep(100);
+        if (!ended) {
+          timed_out = !skip_ && !cancel_;
+          runner_.cancel();
+        }
+      });
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<std::wstring> a = {L"--data", w(c.data), L"--user", w(user), L"--disc", w(c.disc), L"--flash", w(flash_dir(c)),
+                                     L"--headless", L"--seconds", std::to_wstring(kCollectSeconds), L"--auto-confirm",
+                                     L"--spu-collect", L"--spu-cache", w(collected_dir(c)), L"--keep-runs", L"10"};
+      log("> acvd.exe (short run to record SPU code)");
+      RunResult r = runner_.run(game_exe(c), a, c.data, path, [&](const std::string& line) { log(line); });
+      ended = true;
+      guard.join();
+      runner_.reset();
+      {
+        std::lock_guard lk(mu_);
+        view_.collecting = false;
+      }
+      fs::remove_all(user, ec);
+      if (cancel_) return false;
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      const size_t now = collected_names(c).size(), got = now > before ? now - before : 0;
+      const char* how = skip_ ? "skipped" : timed_out ? "stopped at the time limit" : !r.started ? "did not start"
+                        : r.exit_code != 0 ? "ended with an error" : "done";
+      log(ac4::strprintf("short run %s after %.0f s: %zu new SPU code records", how, secs, got));
+      if (got) {
+        // Translated and built like after a first session (steps 'Translate SPU code' and 'Build the game' again).
+        set_status(ac4::strprintf("Translating the %zu pieces of game code it met...", got));
+        notify();
+        if (!work[2].run()) {
+          if (!cancel_) fail(std::string(work[2].what) + ": " + last_error);
+          return false;
+        }
+        write_state(c, kSpu, stamp(c, kSpu));
+        set_status("Building the game with them...");
+        notify();
+        if (!configure() || !exec(cmake_exe(c), {L"--build", fwd(build_dir(c)), L"--target", L"acvd"}, c.data)) {
+          if (!cancel_) fail("Building the game failed: " + last_error);
+          return false;
+        }
+        std::ofstream(c.data / "state" / "built.txt", std::ios::binary) << built_stamp(c);
+      }
+      if (!skip_ && !timed_out && r.started && r.exit_code == 0) std::ofstream(c.data / "state" / "precollect.txt", std::ios::binary) << collect_for;
+      note = skip_      ? "Preparing game code was skipped: the game records that code in the first session."
+             : got      ? ac4::strprintf("Game code prepared: %zu pieces the game builds while running are translated.", got)
+             : timed_out || !r.started || r.exit_code != 0
+                 ? "Preparing game code did not finish (see the setup log): the game records that code in the first session."
+                 : "";
+      finish_step(kCollect, skip_.load());
+    }
+    {
+      std::lock_guard lk(mu_);
+      view_.note = note;
+    }
     return true;
   };
   bool ok = run_steps();
