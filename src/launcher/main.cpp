@@ -1466,8 +1466,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         case kMenuSim60:
           if (!g_sim60 && message(L"Experimental.\n\nThe game's simulation then steps 60 times a second instead of 30: the menus, the Workshop and "
-                                  L"calm scenes run at up to 60 fps. Missions are as heavy as before: combat stays at about 22-28 fps and "
-                                  L"the game's speed does not change, so this is no gain in a fight. The first start after turning it on "
+                                  L"calm scenes run at up to 60 fps; set Frame rate to 60 too. Missions go above 30 where the scene allows "
+                                  L"(a scripted fight on the development PC: 23-58 fps), heavy fights stay heavy, and the game's speed "
+                                  L"does not change. The first start after turning it on "
                                   L"may need Rebuild the game (the setting uses a hook added in this version).\n\nTurn it on?",
                                   MB_YESNO | MB_ICONINFORMATION) != IDYES)
             break;

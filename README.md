@@ -56,12 +56,13 @@ Everything not listed here is **not confirmed**.
   development PC with v0.1.1). Heavy fights dropped to **17-22 fps** there. v0.1.2 is faster: in the
   heavy arena test its two changes gave 21.3 -> 25.9 and 24.9 -> 27.0 fps; its range in missions has
   not been measured yet.
-- The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher does not
-  make combat faster. **30 is the recommended setting.**
-- Experimental: More > Game steps at 60 per second makes the game's simulation step 60 times a second. The
-  menus, the Workshop and calm scenes then run at up to 60 fps; combat is as heavy as before (about 22-28
-  fps) and the game's speed does not change. Off by default (after turning it on, Rebuild the game once:
-  it adds a hook).
+- The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher alone does not
+  make the game faster. **30 is the recommended setting.**
+- Experimental, **60 fps**: More > Game steps at 60 per second makes the game's simulation step 60 times a
+  second; set Frame rate to 60 too. The menus, the Workshop and calm scenes then run at up to 60 fps;
+  missions go above 30 where the scene allows (a scripted fight in Story mission 02 on the development
+  PC: 23-58 fps, median 36), heavy fights stay heavy. The game's speed does not change. Off by default
+  (after turning it on, Rebuild the game once: it adds a hook).
 
 ## Supported game versions
 

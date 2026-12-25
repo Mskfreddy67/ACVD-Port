@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-25)
+
+After the update press Set up once: it rebuilds what changed.
+
+Launcher
+- A new look after the game's own menus: dark navy, a header band, cyan for what is selected and
+  orange for hints (colours and shapes only, no game assets).
 
 Performance
 - Skinning (the native SkinVertexes) checks for values out of the PC's float range on its three
@@ -10,6 +16,10 @@ Performance
 Fixes
 - The frame rate settings above 60 (120, 144, Uncapped, a faster display's refresh) work in missions
   again: the port did not notice that a mission had started, so the game stayed at 60 there too.
+- The game's SPU code is compiled without constant folding under the PC's default rounding (the SPU
+  rounds toward zero): `-frounding-math`, from PR #2 by WhoseverPainter. Self-tests unchanged.
+- More > Game steps at 60 per second: its description said combat stays at 22-28 fps. Measured in a
+  mission (Story 02, scripted fight): 23-58 fps depending on the scene, the game's speed unchanged.
 
 ## 0.1.2 (2026-12-24)
 
