@@ -18,6 +18,7 @@
 #include "runtime/gpu/png.h"
 #include "runtime/gpu/submit.h"
 #include "runtime/log.h"
+#include "runtime/settings.h"
 #include "runtime/ui/overlay.h"
 
 namespace rt::gpu {
@@ -28,6 +29,8 @@ HWND g_hwnd = nullptr;
 bool g_tearing = false;  // the swap chain was created with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
 ID3D11VertexShader* g_blit_vs = nullptr;
 ID3D11PixelShader* g_blit_ps = nullptr;
+ID3D11PixelShader* g_fxaa_ps = nullptr;  // the anti-aliasing pass (settings.ini [display] antialiasing = fxaa)
+ID3D11ShaderResourceView* g_last_srv = nullptr;  // g_last as a texture: what the window shows when FXAA is on
 ID3D11SamplerState* g_linear = nullptr;
 ID3D11Texture2D* g_last = nullptr;  // copy of the last presented frame (for captures)
 u32 g_last_w = 0, g_last_h = 0;
@@ -55,7 +58,42 @@ VSOut vs_main(uint id : SV_VertexID) {
   return o;
 }
 float4 ps_main(VSOut i) : SV_Target { return float4(t0.Sample(s0, i.uv).rgb, 1); }
+
+// Fast approximate anti-aliasing after the frame (the edge-directed filter of FXAA's console
+// variant, written here): where the local luma contrast is high, blend along the edge's
+// direction; flat areas and fine contrast below the thresholds keep their pixels.
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float3 at(float2 uv) { return t0.SampleLevel(s0, uv, 0).rgb; }
+float4 ps_fxaa(VSOut i) : SV_Target {
+  float w, h;
+  t0.GetDimensions(w, h);
+  const float2 px = 1.0 / float2(w, h);
+  const float2 uv = i.uv;
+  const float3 cm = at(uv);
+  const float lm = luma(cm);
+  const float lnw = luma(at(uv + float2(-1, -1) * px)), lne = luma(at(uv + float2(1, -1) * px));
+  const float lsw = luma(at(uv + float2(-1, 1) * px)), lse = luma(at(uv + float2(1, 1) * px));
+  const float lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));
+  const float lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));
+  if (lmax - lmin < max(1.0 / 24.0, lmax * 0.125)) return float4(cm, 1);
+  float2 dir = float2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));
+  const float reduce = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);
+  dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0) * px;
+  const float3 a = 0.5 * (at(uv + dir * (1.0 / 3.0 - 0.5)) + at(uv + dir * (2.0 / 3.0 - 0.5)));
+  const float3 b = a * 0.5 + 0.25 * (at(uv - dir * 0.5) + at(uv + dir * 0.5));
+  const float lb = luma(b);
+  return float4(lb < lmin || lb > lmax ? a : b, 1);
+}
 )";
+
+// The player's anti-aliasing (settings.ini [display] antialiasing; ACVD_FXAA=0/1 for tests): read once.
+bool fxaa_on() {
+  static const bool on = [] {
+    if (const char* e = std::getenv("ACVD_FXAA"); e && *e) return *e != '0';
+    return settings::display().antialiasing == "fxaa";
+  }();
+  return on;
+}
 
 }  // namespace
 
@@ -226,6 +264,13 @@ bool device_init(void* hwnd) {
   g_dev.dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g_blit_ps);
   vs->Release();
   ps->Release();
+  if (fxaa_on()) {
+    if (ID3DBlob* fx = compile_hlsl(kBlitHlsl, "ps_fxaa", "ps_5_0")) {
+      g_dev.dev->CreatePixelShader(fx->GetBufferPointer(), fx->GetBufferSize(), nullptr, &g_fxaa_ps);
+      fx->Release();
+    }
+    LOG_I("gpu", "anti-aliasing: FXAA %s", g_fxaa_ps ? "on" : "could not be compiled: off");
+  }
   D3D11_SAMPLER_DESC smp{};
   smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
   smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -392,8 +437,10 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
   auto* c = g_dev.ctx;
   // Keep a copy for captures (same size as the source).
   if (!g_last || g_last_w != src_w || g_last_h != src_h) {
+    if (g_last_srv) g_last_srv->Release();
     if (g_last) g_last->Release();
     g_last = nullptr;
+    g_last_srv = nullptr;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = src_w;
     td.Height = src_h;
@@ -402,16 +449,19 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (HRESULT hr = g_dev.dev->CreateTexture2D(&td, nullptr, &g_last); FAILED(hr)) {
       report_failure("presentation copy texture", hr);
       g_last = nullptr;
       return;
     }
+    g_dev.dev->CreateShaderResourceView(g_last, nullptr, &g_last_srv);
     g_last_w = src_w;
     g_last_h = src_h;
   }
-  auto draw_to = [&](ID3D11RenderTargetView* rtv, u32 w, u32 h, const D3D11_VIEWPORT* fit = nullptr) {
+  // With FXAA the copy is the filtered frame, and the window shows the copy.
+  ID3D11PixelShader* copy_ps = g_fxaa_ps && g_last_srv ? g_fxaa_ps : g_blit_ps;
+  auto draw_to = [&](ID3D11RenderTargetView* rtv, u32 w, u32 h, const D3D11_VIEWPORT* fit = nullptr, ID3D11PixelShader* ps = g_blit_ps) {
     D3D11_VIEWPORT vp = fit ? *fit : D3D11_VIEWPORT{0, 0, float(w), float(h), 0, 1};
     c->OMSetRenderTargets(1, &rtv, nullptr);
     c->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -421,7 +471,7 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
     c->IASetInputLayout(nullptr);
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c->VSSetShader(g_blit_vs, nullptr, 0);
-    c->PSSetShader(g_blit_ps, nullptr, 0);
+    c->PSSetShader(ps, nullptr, 0);
     c->PSSetShaderResources(0, 1, &srv);
     c->PSSetSamplers(0, 1, &g_linear);
     c->Draw(3, 0);
@@ -433,8 +483,9 @@ void present_texture(ID3D11ShaderResourceView* srv, u32 src_w, u32 src_h) {
     report_failure("presentation render target view", hr);
     return;
   }
-  draw_to(last_rtv, src_w, src_h);
+  draw_to(last_rtv, src_w, src_h, nullptr, copy_ps);
   last_rtv->Release();
+  if (copy_ps == g_fxaa_ps) srv = g_last_srv;  // the window shows the filtered copy
   {  // DIAG: ACVD_CTRL "shot <path>", read back here because the immediate context is this thread's
     std::string path;
     {

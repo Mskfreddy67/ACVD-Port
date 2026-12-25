@@ -37,6 +37,8 @@ const char* const kDisplay =
     "render_scale = 100\n"
     "# Anisotropic filtering on the game's mipmapped textures: off (as on the console), 2, 4, 8 or 16\n"
     "anisotropy = off\n"
+    "# Anti-aliasing: off (as on the console) or fxaa (a smoothing pass over the finished frame)\n"
+    "antialiasing = off\n"
     "# Source of the game's vertical blank: auto (the display's own when its refresh is a whole\n"
     "# multiple of fps, else a clock, with tearing allowed for variable-refresh displays), display\n"
     "# or clock\n"
@@ -350,6 +352,7 @@ Display read_display(const Ini& ini) {
     d.render_scale = v;
   d.monitor = ini.get_or("display", "monitor", "");
   if (int v = std::atoi(ini.get_or("display", "anisotropy", "off").c_str()); v == 2 || v == 4 || v == 8 || v == 16) d.anisotropy = v;
+  if (ini.get_or("display", "antialiasing", "off") == "fxaa") d.antialiasing = "fxaa";
   std::string win = ini.get_or("display", "window", "1280x720");
   int w = 0, h = 0;
   if (std::sscanf(win.c_str(), "%dx%d", &w, &h) == 2 && w >= 640 && h >= 360 && w <= 16384 && h <= 16384) {
@@ -368,6 +371,7 @@ void write_display(Ini& ini, const Display& d) {
   ini.set("display", "render_scale", std::to_string(d.render_scale));
   ini.set("display", "monitor", d.monitor);
   ini.set("display", "anisotropy", d.anisotropy ? std::to_string(d.anisotropy) : std::string("off"));
+  ini.set("display", "antialiasing", d.antialiasing);
 }
 
 const char* mode_name(Mode m) { return m == Mode::Borderless ? "borderless" : m == Mode::Fullscreen ? "fullscreen" : "windowed"; }

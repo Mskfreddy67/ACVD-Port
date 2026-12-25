@@ -39,6 +39,8 @@ struct Display {
   // choice, as on the console), else 2, 4, 8 or 16. Render targets and point-sampled or
   // unmipmapped textures are left as they are.
   int anisotropy = 0;
+  // Anti-aliasing after the frame: "off" (as on the console) or "fxaa".
+  std::string antialiasing = "off";
 };
 constexpr int kAnisoChoices[] = {0, 2, 4, 8, 16};
 constexpr int kRenderScaleMin = 50, kRenderScaleMax = 200;

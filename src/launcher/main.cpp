@@ -69,7 +69,7 @@ enum Id {
   kMenuAniso = 350,    // + index into ac4::settings::kAnisoChoices
   kMenuSavesOpen = 360, kMenuSavesBackup, kMenuSavesRestore,
   kMenuSafePlay = 370, kMenuResetSettings,
-  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys, kMenuSim60,
+  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys, kMenuSim60, kMenuFxaa,
 };
 // The buttons of the launcher's questions (task dialogs; tools/test/launcher_drive.py presses them by these ids).
 enum Answer {
@@ -1273,6 +1273,8 @@ void more_menu() {
   UINT set_flags = MF_POPUP | (data && !playing ? 0 : MF_GRAYED);
   AppendMenuW(m, set_flags, UINT_PTR(scale), L"Render scale");
   AppendMenuW(m, set_flags, UINT_PTR(aniso), L"Anisotropic filtering");
+  AppendMenuW(m, MF_STRING | (d.antialiasing == "fxaa" ? MF_CHECKED : 0) | (data && !playing ? 0 : MF_GRAYED), kMenuFxaa,
+              L"Anti-aliasing (FXAA)");
   g_monitor_items = monitors();
   if (g_monitor_items.size() > 1) {
     HMENU mon = CreatePopupMenu();
@@ -1477,6 +1479,11 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case kMenuKeys:
           choose_keys();
           break;
+        case kMenuFxaa: {
+          const bool on = read_display().antialiasing != "fxaa";
+          edit_settings([&](ac4::Ini& ini) { ini.set("display", "antialiasing", on ? "fxaa" : "off"); });
+          break;
+        }
         case kMenuSim60:
           if (!g_sim60 && message(L"Experimental.\n\nThe game's simulation then steps 60 times a second instead of 30: the menus, the Workshop and "
                                   L"calm scenes run at up to 60 fps; set Frame rate to 60 too. Missions go above 30 where the scene allows "
