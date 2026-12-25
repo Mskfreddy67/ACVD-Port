@@ -181,9 +181,15 @@ bool normalize8(u8* q) {
     return _mm256_andnot_ps(_mm256_and_ps(_mm256_and_ps(zero, zero_len), _mm256_set1_ps(-0.0f)), r);
   };
   const __m256 nx = prod(x), ny = prod(y), nz = prod(z);
-  auto big = [&](__m256 v) { return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_m), exp_m); };
-  const __m256i any = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(big(x), big(y)), _mm256_or_si256(big(z), big(d2))),
-                                      _mm256_or_si256(_mm256_or_si256(big(inv), big(nx)), _mm256_or_si256(big(ny), big(nz))));
+  // Exponent 255 in x, y or z makes d2 infinite or NaN. With d2 finite, nothing else can get there:
+  // inv is at most 2^64 (2^63 for a normal d2), |x * inv| is about |x| / sqrt(d2) <= 1, and a
+  // zero length means x^2 < 2^-126, so x * 2^128 < 2^65. So d2 stands for all eight values.
+  __m256i any = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(d2), exp_m), exp_m);
+  if (!ab::skinchk_on()) {  // ACVD_SKIN_FASTCHECK=0: every value checked
+    auto big = [&](__m256 v) { return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_m), exp_m); };
+    any = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(big(x), big(y)), _mm256_or_si256(big(z), big(d2))),
+                          _mm256_or_si256(_mm256_or_si256(big(inv), big(nx)), _mm256_or_si256(big(ny), big(nz))));
+  }
   if (!_mm256_testz_si256(any, any)) return false;  // some lane needs the SPU's extended range
   const __m256i w_den = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(w), exp_m), _mm256_setzero_si256());
   w = _mm256_andnot_ps(_mm256_and_ps(_mm256_castsi256_ps(w_den), _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff))), w);
@@ -522,7 +528,7 @@ bool skin(Thread& t) {
   }
   const __m256i bswap8 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
                                           11, 10, 9, 8, 15, 14, 13, 12);
-  const __m256i e8 = _mm256_set1_epi32(0x7f800000);
+  const __m256i fmax8 = _mm256_set1_epi32(0x7f7fffff), abs8 = _mm256_set1_epi32(0x7fffffff);
   auto ld2 = [&](const u8* q) {
     return _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), bswap8));
   };
@@ -531,22 +537,43 @@ bool skin(Thread& t) {
   };
   auto r1 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); };
   auto r2 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); };
+  const bool chk_new = ab::skinchk_on();
   auto run2 = [&](u32 i) {
     const Diag& a = d[N[i * 16 + 3]];
     const Diag& b = d[N[i * 16 + 19]];
     const __m256 m0 = _mm256_set_m128(b.m0, a.m0), m1 = _mm256_set_m128(b.m1, a.m1), m2 = _mm256_set_m128(b.m2, a.m2),
                  mt = _mm256_set_m128(b.t, a.t);
     const __m256 p = ld2(P + i * 16), n = ld2(N + i * 16), g = ld2(T + i * 16);
-    __m256i any = _mm256_setzero_si256();
-    auto chk = [&](__m256 v) {
-      any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), e8), e8));
-      return v;
-    };
-    chk(p), chk(n), chk(g);
-    const __m256 po = chk(_mm256_fmadd_ps(r2(p), m2, chk(_mm256_fmadd_ps(r1(p), m1, chk(_mm256_fmadd_ps(p, m0, mt))))));
-    const __m256 no = chk(_mm256_fmadd_ps(r2(n), m2, chk(_mm256_fmadd_ps(r1(n), m1, chk(_mm256_mul_ps(n, m0))))));
-    const __m256 go = chk(_mm256_fmadd_ps(r2(g), m2, chk(_mm256_fmadd_ps(r1(g), m1, chk(_mm256_mul_ps(g, m0))))));
-    if (!_mm256_testz_si256(any, any)) return false;
+    if (!chk_new) {  // ACVD_SKIN_FASTCHECK=0: every value checked
+      const __m256i e8 = _mm256_set1_epi32(0x7f800000);
+      __m256i any = _mm256_setzero_si256();
+      auto chk = [&](__m256 v) {
+        any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), e8), e8));
+        return v;
+      };
+      chk(p), chk(n), chk(g);
+      const __m256 po = chk(_mm256_fmadd_ps(r2(p), m2, chk(_mm256_fmadd_ps(r1(p), m1, chk(_mm256_fmadd_ps(p, m0, mt))))));
+      const __m256 no = chk(_mm256_fmadd_ps(r2(n), m2, chk(_mm256_fmadd_ps(r1(n), m1, chk(_mm256_mul_ps(n, m0))))));
+      const __m256 go = chk(_mm256_fmadd_ps(r2(g), m2, chk(_mm256_fmadd_ps(r1(g), m1, chk(_mm256_mul_ps(g, m0))))));
+      if (!_mm256_testz_si256(any, any)) return false;
+      st2(P + i * 16, po);
+      st2(N + i * 16, no);
+      st2(T + i * 16, go);
+      return true;
+    }
+    const __m256 po = _mm256_fmadd_ps(r2(p), m2, _mm256_fmadd_ps(r1(p), m1, _mm256_fmadd_ps(p, m0, mt)));
+    const __m256 no = _mm256_fmadd_ps(r2(n), m2, _mm256_fmadd_ps(r1(n), m1, _mm256_mul_ps(n, m0)));
+    const __m256 go = _mm256_fmadd_ps(r2(g), m2, _mm256_fmadd_ps(r1(g), m1, _mm256_mul_ps(g, m0)));
+    // Exponent 255 (an IEEE infinity or NaN) in an input or in a step reaches the result: each
+    // input element is a factor of the first step in its own lane, each step is the next one's
+    // addend, and an infinite or NaN addend gives an infinite or NaN result. So the three results
+    // stand for all twelve values. As integers the magnitudes order like the floats, with
+    // exponent 255 above the largest finite one.
+    const __m256i amax = _mm256_max_epu32(_mm256_max_epu32(_mm256_and_si256(_mm256_castps_si256(po), abs8),
+                                                           _mm256_and_si256(_mm256_castps_si256(no), abs8)),
+                                          _mm256_and_si256(_mm256_castps_si256(go), abs8));
+    const __m256i over = _mm256_cmpgt_epi32(amax, fmax8);
+    if (!_mm256_testz_si256(over, over)) return false;
     st2(P + i * 16, po);
     st2(N + i * 16, no);
     st2(T + i * 16, go);
@@ -1891,7 +1918,7 @@ int selftest(const std::string& eboot, u64 job_offset) {
     return 2;
   }
   int rc = 0;
-  const char* only = std::getenv("ACVD_SELFTEST_ONLY");  // "cull": just the cull test
+  const char* only = std::getenv("ACVD_SELFTEST_ONLY");  // "cull" or "skin": just that test
   const u32 seed_add = std::getenv("ACVD_SELFTEST_SEED") ? u32(std::atoi(std::getenv("ACVD_SELFTEST_SEED"))) : 0;
   if (!only)
   {  // the vector slow path against ops::xf_slow
@@ -1926,6 +1953,10 @@ int selftest(const std::string& eboot, u64 job_offset) {
     if (code_hash(g.ref->ls + slot + kNormalizeOff, kNormalizeLen) != kNormalizeHash) {
       std::printf("the job image at 0x%llx is not the expected one\n", (unsigned long long)job_offset);
       return 2;
+    }
+    if (only && std::string(only) == "skin") {
+      rc |= test_skin(g, slot, rng);
+      continue;
     }
     if (!only) {
       rc |= test_normalize(g, slot, rng);

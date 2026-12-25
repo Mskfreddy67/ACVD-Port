@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Performance
+- Skinning (the native SkinVertexes) checks for values out of the PC's float range on its three
+  results instead of all twelve intermediate values: the same output (bit-exact in the self-test),
+  the function 8-10% faster. `ACVD_SKIN_FASTCHECK=0` brings back the full checks.
+
 ## 0.1.2 (2026-12-24)
 
 After the update press Set up once: it rebuilds what changed.
