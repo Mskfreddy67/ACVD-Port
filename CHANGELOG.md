@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The SPU code of the game's mission jobs (SPURS kernels 1-3, LS 0x7c00..0xa270: 63 records) is in
+  data/spu_manifest.txt: Set up translates it before the first mission. Before, a first mission ran
+  it in the interpreter from its start (fps down to 17-23 in fights) until the translation after the
+  session.
+
 ## 0.1.5 (2026-12-25)
 
 After the update press Set up once: it rebuilds what changed and runs the new step.

@@ -1940,3 +1940,14 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   keys.txt missing (a build with scripts_ready forced false): the step is skipped with its note, Set up
   finishes. Both test edits reverted.
 
+## 2026-12-25: the mission jobs' SPU code is in EBOOT.elf; 63 records added to the manifest
+- The user's first mission after v0.1.5's Set up (run 20261225-173105) recorded 63 new records at 109 s
+  (mission start), from DLSpursManagerCellSpursKernel1/2, LS 0x7c00..0xa270: the "SPURS kernels 1-3
+  from 0x07c00" of 2026-12-23. From then on fights ran at 17-25 fps (the code in the interpreter);
+  sound had 0 missed blocks the whole session.
+- All 36 sampled 32-byte pieces of that code are in the decrypted EBOOT.elf (local/diag/spu_runtime/
+  needles2.py, rawscan.py). acvd-recomp/gen_spu_manifest.py over spu_cache + the 63 records: 5105 records,
+  0 not found, verify through acvd-prep 5105 equal; the manifest gets exactly 63 new lines.
+- Not known: whether other missions or modes run more SPU code that is not in the manifest. The
+  launcher's question after a session shows them; add them the same way.
+
