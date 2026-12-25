@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Launcher
+- Steps: 1 Game, 2 Prepare files, 3 Set up, then PLAY. Only the current step's button is active;
+  a finished step has a tick.
+- Choosing a folder inside the game (PS3_GAME, USRDIR or deeper) uses the folder holding PS3_GAME,
+  and says so.
+- Looks for the game (BLUS31194) in the usual places and in RPCS3's game list; "Use it" takes the
+  folder it found.
+- The decrypted files' folder moved under Advanced (Prepare files makes those files).
+- Each line under a field says what to do, with the button beside it; Prepare files no longer opens
+  message boxes that repeat those lines.
+
 ## 0.1.3 (2026-12-25)
 
 After the update press Set up once: it rebuilds what changed.

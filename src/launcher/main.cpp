@@ -30,6 +30,7 @@
 #include "ac4_version.h"  // AC4_VERSION (generated from VERSION)
 #include "launcher/theme.h"
 #include "common/ini.h"
+#include "common/known_inputs.h"
 #include "common/settings_file.h"
 #include "launcher/inputs.h"
 #include "launcher/install.h"
@@ -50,13 +51,13 @@ using namespace launcher;
 namespace {
 
 constexpr UINT WM_SETUP = WM_APP + 1, WM_CHECKED = WM_APP + 2, WM_GAME_EXIT = WM_APP + 3, WM_PREP = WM_APP + 4, WM_STARTUP = WM_APP + 5,
-               WM_DATASIZE = WM_APP + 6, WM_REMOVED = WM_APP + 7;
+               WM_DATASIZE = WM_APP + 6, WM_REMOVED = WM_APP + 7, WM_FOUND = WM_APP + 8;
 constexpr const wchar_t* kTitle = L"ARMORED CORE: VERDICT DAY";
 constexpr const wchar_t* kSavePrefix = L"BLUS31194";  // the game's save folders
 enum Id {
   kDiscEdit = 100, kFilesEdit, kDataEdit,
-  kDiscBrowse = 110, kFilesBrowse, kPrepFiles, kDataBrowse,
-  kDiscState = 120, kFilesState, kDataState,
+  kDiscBrowse = 110, kFilesBrowse, kPrepFiles, kDataBrowse, kUseFound, kAdvanced,
+  kDiscState = 120, kFilesState, kDataState, kDiscHint, kPrepText,
   kPrepare = 140, kCancel, kProgress = 143, kStatus,
   kFps = 150, kMode, kResolution,
   kMore = 160,
@@ -99,9 +100,15 @@ bool g_sim60 = false;  // launcher.ini [options] sim60: the game's steps at 60 p
 bool g_removing = false;
 bool g_setup_reported = false;  // the finished setup was handled (its last notifications arrive more than once)
 std::wstring g_note;  // a message for the status line (a setup or game error) until the next action
+std::wstring g_prep_note;  // step 2's line: what Prepare files said last, or what to do for it
+std::wstring g_disc_hint;  // step 1's hint: the game's folder was taken from above the chosen folder
+std::vector<fs::path> g_found;  // game folders found in the usual places and in RPCS3's game list
+bool g_searching = false;
+bool g_advanced = false;  // the decrypted files' row is shown (files decrypted by the player)
 
 std::mutex g_check_mu;
 Status g_disc_check, g_files_check;
+bool g_disc_has_bin = false;  // the game's folder holds PS3_GAME\USRDIR\EBOOT.BIN (Prepare files decrypts it)
 fs::path g_eboot_ok;  // the game's EBOOT.elf when the game folder's check found it right, else empty
 bool g_checked = false;
 std::atomic<int> g_check_gen{0};
@@ -491,10 +498,13 @@ void start_checks() {
   std::thread([c, gen] {
     Found f = find_files(c.disc, c.files);
     Status d = check_disc(c.disc, f), m = check_modules(c.files, f);
+    std::error_code ec;
+    const bool bin = !c.disc.empty() && fs::is_regular_file(c.disc / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", ec);
     {
       std::lock_guard lk(g_check_mu);
       if (gen != g_check_gen) return;
       g_disc_check = d;
+      g_disc_has_bin = bin;
       g_eboot_ok = d.verdict == Verdict::Ok || d.verdict == Verdict::Warn ? f.eboot_elf : fs::path();
       g_files_check = m;
       g_checked = true;
@@ -530,15 +540,26 @@ bool inputs_ok() {
   return (g_disc_check.verdict == Verdict::Ok || g_disc_check.verdict == Verdict::Warn) && g_files_check.verdict == Verdict::Ok;
 }
 
-// Decrypted files are missing or wrong: the window offers to prepare them with RPCS3.
-bool files_missing() {
-  std::lock_guard lk(g_check_mu);
-  if (!g_checked) return false;
-  bool eboot = g_disc_check.verdict == Verdict::Bad && g_disc_check.text.find("EBOOT") != std::string::npos;
-  return eboot || g_files_check.verdict != Verdict::Ok;
-}
-
 bool place_kept() { return same_path(g_place_ok, g_cfg.data); }
+
+void place_like(int id, int like);
+// ---- the steps: 1 the game's folder, 2 Prepare files, 3 Set up, then PLAY ----
+// Step 1 is done when the game's folder is right; a missing decrypted EBOOT.elf is step 2's work
+// when the folder holds EBOOT.BIN to decrypt.
+bool eboot_only_missing() {  // g_check_mu held
+  return g_disc_check.verdict == Verdict::Bad && g_disc_check.text.find("EBOOT.elf not found") != std::string::npos && g_disc_has_bin;
+}
+bool step1_done() {
+  std::lock_guard lk(g_check_mu);
+  return g_checked && (g_disc_check.verdict == Verdict::Ok || g_disc_check.verdict == Verdict::Warn || eboot_only_missing());
+}
+// The step whose button is active: 1-3, or 4 when PLAY is next (g_ready is current).
+int current_step() {
+  if (!step1_done()) return 1;
+  if (!inputs_ok()) return 2;
+  if (!g_ready) return 3;
+  return 4;
+}
 
 // ---- the game data row ----
 // The folder, and below it its size, the space it needs, or why it is a poor place.
@@ -575,17 +596,13 @@ bool data_row_bad() { return !data_ok() || (place_risk(g_cfg.data) != Risk::None
 std::wstring idle_status() {
   if (!g_note.empty()) return g_note;
   if (g_removing) return L"Removing the game data...";
-  if (g_ready) return L"";
+  if (g_ready) return L"Ready: PLAY starts the game.";
   if (!data_ok()) return L"The game data cannot go into a game folder: Change... beside Game data chooses another place.";
   unsigned long long need = Setup::space_needed(g_cfg), free = free_bytes(g_cfg.data);
   if (free < need)
     return L"Not enough space: Set up needs " + size_text(need) + L", the drive has " + size_text(free) +
            L". Change... beside Game data chooses another place.";
-  if (g_cfg.disc.empty()) return L"Choose the game's folder: the copy of your disc, the folder with PS3_GAME in it.";
-  if (files_missing())
-    return L"Prepare files makes the decrypted files with your RPCS3 (rpcs3.net) and the PS3 update file PS3UPDAT.PUP 4.93 "
-           L"(playstation.com); or Browse... chooses files you decrypted yourself.";
-  if (!inputs_ok()) return L"";
+  if (!inputs_ok()) return L"After steps 1 and 2, Set up builds the game once (a few minutes).";
   if (has_build(g_cfg.data)) return L"Set up updates the game to version " AC4_VERSION_W L" (it rebuilds only what changed).";
   return L"Set up builds the game once (a few minutes).";
 }
@@ -593,22 +610,52 @@ std::wstring idle_status() {
 void update_buttons() {
   bool busy = g_setup.running() || g_prep.running() || g_removing, playing = g_game != nullptr;
   g_ready = !g_cfg.data.empty() && Setup::ready(g_cfg);
-  bool prep = !busy && files_missing();
-  show(kPrepFiles, prep);
-  EnableWindow(item(kPrepFiles), !playing);
-  show(kPrepare, !busy && !g_ready && !prep);
+  const int step = current_step();
+  // Only the current step's button is active; Cancel takes the place of the running step's button.
+  show(kPrepFiles, !g_prep.running());
+  EnableWindow(item(kPrepFiles), !busy && !playing && step == 2);
+  show(kPrepare, !g_setup.running());
+  EnableWindow(item(kPrepare), !busy && !playing && step == 3 && data_ok());
   show(kCancel, g_setup.running() || g_prep.running());
+  if (g_setup.running() || g_prep.running()) place_like(kCancel, g_prep.running() ? kPrepFiles : kPrepare);
   show(kProgress, g_setup.running());
-  EnableWindow(item(kPrepare), !playing && inputs_ok() && data_ok());
   EnableWindow(item(kPlay), !busy && !playing && g_ready && inputs_ok());
   for (int id : {kDiscBrowse, kFilesBrowse, kDiscEdit, kFilesEdit, kDataBrowse}) EnableWindow(item(id), !busy && !playing);
+  // Step 1's hint: the folder taken from above the chosen one, or a game found by the search.
+  const bool offer = step == 1 && !g_found.empty() && !same_path(g_found.front(), g_cfg.disc);
+  show(kUseFound, offer && !busy && !playing);
+  if (offer) set_text(kDiscHint, L"Found the game: " + g_found.front().wstring());
+  else if (!g_disc_hint.empty()) set_text(kDiscHint, g_disc_hint);
+  else if (step == 1 && g_searching) set_text(kDiscHint, L"Looking for the game (BLUS31194) in the usual places...");
+  else set_text(kDiscHint, L"");
+  // Step 2's line.
+  if (!g_prep.running()) {
+    std::wstring t = g_prep_note;
+    if (t.empty())
+      t = step > 2 ? L"The decrypted files are in place."
+                   : L"Makes the decrypted files with your RPCS3 (rpcs3.net) and PS3UPDAT.PUP 4.93.";
+    set_text(kPrepText, t);
+  }
+  InvalidateRect(g_wnd, nullptr, FALSE);  // the step marks
   for (int id : {kFps, kMode, kResolution}) EnableWindow(item(id), !playing && !g_cfg.data.empty());
   if (ac4::settings::Mode m = read_display().mode; m == ac4::settings::Mode::Borderless) EnableWindow(item(kResolution), FALSE);
-  if (!g_setup.running() && !g_prep.running()) set_text(kStatus, idle_status());
+  if (!g_setup.running()) set_text(kStatus, idle_status());
 }
 
 void refresh_paths_from_ui() {
-  g_cfg.disc = get_text(kDiscEdit);
+  // A folder inside the game (PS3_GAME, USRDIR or deeper): the folder holding PS3_GAME instead.
+  fs::path disc = get_text(kDiscEdit);
+  std::error_code ec;
+  if (!disc.empty() && !fs::is_directory(disc / "PS3_GAME", ec)) {
+    if (fs::path root = game_root(disc); !root.empty()) {
+      g_disc_hint = L"Used " + root.wstring() + L": the folder with PS3_GAME in it.";
+      disc = root;
+      set_text(kDiscEdit, disc.wstring());
+    }
+  } else if (!same_path(disc, g_cfg.disc)) {
+    g_disc_hint.clear();
+  }
+  g_cfg.disc = disc;
   g_cfg.files = get_text(kFilesEdit);
   save_paths();
   move_to_user_dir();
@@ -994,13 +1041,12 @@ void prepare_files() {
   // The game's executable: its EBOOT.elf when the game folder's check found it right (some game
   // folders hold only that, without EBOOT.BIN: the ACFA port's player report of 2026-11-04, also
   // seen with AC4), else EBOOT.BIN to decrypt.
+  // (Step 1 lets this run only with a right game folder; its line says what is missing otherwise.)
   if (eboot_elf.empty() && !fs::is_regular_file(g_cfg.disc / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", ec)) {
-    message(g_cfg.disc.empty() ? L"Choose the game's folder first (the one with PS3_GAME)."
-                               : L"The game's folder has no PS3_GAME\\USRDIR\\EBOOT.BIN, the game itself. Choose the folder of the "
-                                 L"complete game (the one with PS3_GAME).",
-            MB_ICONINFORMATION);
+    update_buttons();
     return;
   }
+  g_prep_note.clear();
   if (!confirm_place()) return;  // the files go into the game data folder
   fs::path exe = g_rpcs3;
   if (!fs::is_regular_file(exe, ec)) {
@@ -1010,16 +1056,16 @@ void prepare_files() {
     SetCursor(cur);
     if (!exe.empty()) {
       if (message(L"Found RPCS3:\n" + exe.wstring() + L"\n\nUse it to prepare the files?", MB_YESNO | MB_ICONQUESTION) != IDYES) exe.clear();
-    } else {
-      message(L"RPCS3 was not found in the usual places. Choose your rpcs3.exe next (RPCS3 is free from rpcs3.net; it is only used to "
-              L"decrypt your own files, once).",
-              MB_ICONINFORMATION);
     }
   }
   if (!fs::is_regular_file(exe, ec)) {
-    exe = pick(false, L"Your RPCS3 (rpcs3.exe; get it from rpcs3.net): it prepares the files once", known_folder(UserFolder::Downloads), L"RPCS3",
-               L"rpcs3.exe");
-    if (exe.empty()) return;
+    exe = pick(false, L"RPCS3 was not found: choose your rpcs3.exe (free from rpcs3.net; it prepares the files once)",
+               known_folder(UserFolder::Downloads), L"RPCS3", L"rpcs3.exe");
+    if (exe.empty()) {
+      g_prep_note = L"Prepare files needs your RPCS3 (rpcs3.exe, free from rpcs3.net): press it again and choose rpcs3.exe.";
+      update_buttons();
+      return;
+    }
   }
   fs::path pup;
   if (rpcs3_system_software(exe) != "4.93") {  // else RPCS3 has the system modules already
@@ -1041,23 +1087,18 @@ void prepare_files() {
       if (!pup.empty()) {
         if (message(L"Found the PS3 system software 4.93 update file:\n" + pup.wstring() + L"\n\nUse it?", MB_YESNO | MB_ICONQUESTION) != IDYES)
           pup.clear();
-      } else {
-        message(other.empty() ? L"The PS3 system software update file PS3UPDAT.PUP was not found in the usual places. Choose it next (version "
-                                L"4.93, free from playstation.com)."
-                              : L"A PS3UPDAT.PUP was found, but it is system software " + widen(other) +
-                                    L"; the port needs 4.93 (playstation.com). Choose the right file next.",
-                MB_ICONINFORMATION);
       }
+      if (pup.empty() && !other.empty()) g_prep_note = L"The PS3UPDAT.PUP found is system software " + widen(other) + L"; the port needs 4.93.";
     }
     if (pup.empty()) {
-      pup = pick(false, L"PS3 system software 4.93 update file (PS3UPDAT.PUP, from playstation.com)", known_folder(UserFolder::Downloads),
-                 L"PS3 system software update", L"*.PUP");
-      if (pup.empty()) return;
-      std::string v = pup_version(pup);
+      pup = pick(false, L"PS3UPDAT.PUP was not found: choose the PS3 system software 4.93 update file (free from playstation.com)",
+                 known_folder(UserFolder::Downloads), L"PS3 system software update", L"*.PUP");
+      std::string v = pup.empty() ? std::string() : pup_version(pup);
       if (v != "4.93") {
-        message(v.empty() ? L"This is not a PS3 system software update file (PS3UPDAT.PUP)."
-                          : L"This update file is PS3 system software " + widen(v) + L"; the port needs 4.93 (playstation.com).",
-                MB_ICONWARNING);
+        g_prep_note = pup.empty() ? L"Prepare files needs PS3UPDAT.PUP 4.93 (free from playstation.com): press it again and choose the file."
+                      : v.empty() ? L"That is not a PS3 system software update file: press Prepare files again and choose PS3UPDAT.PUP 4.93."
+                                  : L"That update file is system software " + widen(v) + L"; the port needs 4.93 (playstation.com): press Prepare files again.";
+        update_buttons();
         return;
       }
     }
@@ -1072,7 +1113,7 @@ void prepare_files() {
   job.eboot_elf = eboot_elf;
   job.work = g_cfg.data / "rpcs3-work";
   job.out = g_cfg.data / "decrypted";
-  g_note.clear();
+  g_prep_note.clear();
   g_prep.start(job, [] { PostMessageW(g_wnd, WM_PREP, 0, 0); });
   update_buttons();
 }
@@ -1095,18 +1136,18 @@ void on_prep_update() {
     if (g_prep_asked) bring_forward(g_prep_asked);
   }
   if (!v.finished) {
-    set_text(kStatus, widen(v.status));
+    set_text(kPrepText, widen(v.status));
     return;
   }
   if (v.ok) {
     set_text(kFilesEdit, (g_cfg.data / "decrypted").wstring());
-    g_note = widen(v.note);
+    g_prep_note = widen(v.note);
     refresh_paths_from_ui();
     note_install();
     g_data_counted = false;
     refresh_data_row();
   } else {
-    g_note = widen(v.error);
+    g_prep_note = widen(v.error);
     update_buttons();
   }
 }
@@ -1160,35 +1201,70 @@ fs::path newest_run_log() {
 }
 
 // ---- layout (96-DPI units) ----
+// The three steps, each with a mark painted left of its title, then the display options and PLAY.
+// Rows of the Advanced block (the decrypted files' folder) show only while it is open; the rows
+// below it move down by kAdvH then.
+enum Group { kFixed, kInAdv, kBelowAdv };
 struct Place {
   int id;
   int x, y, w, h;
+  Group g = kFixed;
 };
+constexpr int kAdvH = 34;
+constexpr int kStepY[3] = {14, 88, 156};  // the steps' first rows (step 3: before the shift)
 const Place kPlaces[] = {
-    {kDiscEdit, 124, 14, 324, 24},    {kDiscBrowse, 454, 13, 90, 26},    {kDiscState, 124, 41, 420, 18},
-    {kFilesEdit, 124, 68, 324, 24},  {kFilesBrowse, 454, 67, 90, 26},  {kFilesState, 124, 95, 420, 18},
-    {kDataEdit, 124, 122, 324, 24},   {kDataBrowse, 454, 121, 90, 26},   {kDataState, 124, 149, 420, 18},
-    {kPrepare, 16, 178, 98, 28},      {kCancel, 16, 178, 98, 28},        {kPrepFiles, 16, 178, 98, 28},
-    {kStatus, 124, 178, 420, 34},     {kProgress, 124, 216, 420, 10},
-    {kMode, 124, 240, 190, 300},      {kResolution, 320, 240, 224, 300}, {kFps, 124, 274, 190, 300},
-    {kMore, 16, 320, 98, 30},         {kPlay, 334, 308, 210, 50},
+    // 1 the game's folder
+    {kDiscEdit, 124, 14, 324, 24},   {kDiscBrowse, 454, 13, 90, 26},   {kDiscState, 124, 41, 420, 18},
+    {kDiscHint, 124, 61, 324, 18},   {kUseFound, 454, 58, 90, 24},
+    // 2 Prepare files (Advanced: the folder of files the player decrypted)
+    {kPrepText, 124, 88, 324, 34},   {kPrepFiles, 454, 88, 90, 28},
+    {kFilesState, 124, 126, 324, 18}, {kAdvanced, 454, 123, 90, 24},
+    {kFilesEdit, 124, 152, 324, 24, kInAdv}, {kFilesBrowse, 454, 151, 90, 26, kInAdv},
+    // 3 Set up
+    {kDataEdit, 124, 156, 324, 24, kBelowAdv}, {kDataBrowse, 454, 155, 90, 26, kBelowAdv}, {kDataState, 124, 183, 420, 18, kBelowAdv},
+    {kStatus, 124, 206, 324, 34, kBelowAdv},   {kPrepare, 454, 206, 90, 28, kBelowAdv},     {kProgress, 124, 244, 324, 8, kBelowAdv},
+    {kCancel, 454, 206, 90, 28, kBelowAdv},
+    // the display, More, PLAY
+    {kMode, 124, 272, 190, 300, kBelowAdv}, {kResolution, 320, 272, 224, 300, kBelowAdv}, {kFps, 124, 306, 190, 300, kBelowAdv},
+    {kMore, 16, 352, 98, 30, kBelowAdv},    {kPlay, 334, 340, 210, 50, kBelowAdv},
 };
 struct Label {
   int x, y, w, h;
   const wchar_t* text;
+  Group g = kFixed;
 };
 const Label kLabels[] = {
-    {16, 17, 104, 20, L"Game folder"},
-    {16, 71, 104, 20, L"Decrypted files"},
-    {16, 125, 104, 20, L"Game data"},
-    {16, 243, 104, 20, L"Display"},
-    {16, 277, 104, 20, L"Frame rate"},
+    {38, 17, 84, 20, L"Game"},
+    {38, 91, 84, 20, L"Prepare files"},
+    {38, 155, 84, 20, L"Decrypted", kInAdv},
+    {38, 159, 84, 20, L"Set up", kBelowAdv},
+    {16, 275, 104, 20, L"Display", kBelowAdv},
+    {16, 309, 104, 20, L"Frame rate", kBelowAdv},
 };
+constexpr int kStepLabel[3] = {0, 1, 3};  // the labels of the steps (index into kLabels)
 constexpr int kBand = 44;  // the header band above the rows (theme::paint_background)
-constexpr int kClientW = 560, kClientH = 372 + kBand;
+constexpr int kClientW = 560;
+int client_h() { return 404 + kBand + (g_advanced ? kAdvH : 0); }
+int shift(Group g) { return g == kBelowAdv && g_advanced ? kAdvH : 0; }
 bool is_edit(int id) { return id == kDiscEdit || id == kFilesEdit || id == kDataEdit; }
 // An edit box sits borderless inside the frame the window paints (the place's rectangle).
-RECT place_rect(const Place& p) { return RECT{S(p.x), S(p.y + kBand), S(p.x + p.w), S(p.y + kBand + p.h)}; }
+RECT place_rect(const Place& p) {
+  const int y = p.y + kBand + shift(p.g);
+  return RECT{S(p.x), S(y), S(p.x + p.w), S(y + p.h)};
+}
+const Place* place_of(int id) {
+  for (const Place& p : kPlaces)
+    if (p.id == id) return &p;
+  return nullptr;
+}
+// Puts a control where another one's place is (Cancel over the running step's button).
+void place_like(int id, int like) {
+  if (const Place* p = place_of(like)) {
+    RECT r = place_rect(*p);
+    SetWindowPos(item(id), nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+bool visible_place(const Place& p) { return p.g != kInAdv || g_advanced; }
 
 void layout() {
   for (const Place& p : kPlaces) {
@@ -1198,12 +1274,60 @@ void layout() {
       r = RECT{r.left + S(7), (r.top + r.bottom - ih) / 2, r.right - S(7), (r.top + r.bottom + ih) / 2};
     }
     SetWindowPos(item(p.id), nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (p.g == kInAdv) show(p.id, g_advanced);
   }
   for (size_t i = 0; i < std::size(kLabels); ++i) {
     const Label& l = kLabels[i];
-    SetWindowPos(item(kLabel + int(i)), nullptr, S(l.x), S(l.y + kBand), S(l.w), S(l.h), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(item(kLabel + int(i)), nullptr, S(l.x), S(l.y + kBand + shift(l.g)), S(l.w), S(l.h), SWP_NOZORDER | SWP_NOACTIVATE);
+    if (l.g == kInAdv) show(kLabel + int(i), g_advanced);
   }
   InvalidateRect(g_wnd, nullptr, TRUE);
+}
+
+void show_checks();
+// Opens or closes the Advanced block: the window grows or shrinks by its rows.
+void set_advanced(bool on) {
+  g_advanced = on;
+  set_text(kAdvanced, on ? L"Hide" : L"Advanced");
+  const DWORD style = DWORD(GetWindowLongPtrW(g_wnd, GWL_STYLE));
+  RECT r{0, 0, S(kClientW), S(client_h())};
+  AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
+  SetWindowPos(g_wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  layout();
+  show_checks();
+}
+
+// The mark left of a step's title: its number in a frame, cyan for the current step, a green box
+// with a tick when it is done.
+void paint_step_mark(HDC dc, int step, int y) {
+  const int cur = current_step();
+  const bool done = step < cur, now = step == cur;
+  RECT r{S(12), S(y + kBand + 1), S(32), S(y + kBand + 21)};
+  const COLORREF edge = done ? theme::kGood : now ? theme::kCyan : theme::kEdgeOff;
+  HBRUSH fill = CreateSolidBrush(done ? theme::kGood : theme::kField);
+  FillRect(dc, &r, fill);
+  DeleteObject(fill);
+  HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), edge);
+  HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+  Rectangle(dc, r.left, r.top, r.right, r.bottom);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+  if (done) {
+    HPEN tick = CreatePen(PS_SOLID, std::max(2, S(2)), theme::kBg);
+    op = SelectObject(dc, tick);
+    POINT pts[3] = {{r.left + S(5), r.top + S(10)}, {r.left + S(8), r.top + S(14)}, {r.left + S(15), r.top + S(6)}};
+    Polyline(dc, pts, 3);
+    SelectObject(dc, op);
+    DeleteObject(tick);
+  } else {
+    HGDIOBJ of = SelectObject(dc, g_fonts.body);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, now ? theme::kCyan : theme::kMuted);
+    wchar_t n[2] = {wchar_t(L'0' + step), 0};
+    DrawTextW(dc, n, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of);
+  }
 }
 
 void make_fonts() {
@@ -1226,9 +1350,15 @@ void create_controls() {
     make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, state);
   };
   row(kDiscEdit, 0, kDiscBrowse, L"Browse...", kDiscState);
-  row(kFilesEdit, 0, kFilesBrowse, L"Browse...", kFilesState);
-  row(kDataEdit, ES_READONLY, kDataBrowse, L"Change...", kDataState);
+  make(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, kDiscHint);
+  make(L"BUTTON", L"Use it", WS_TABSTOP | BS_OWNERDRAW, kUseFound);
+  make(L"STATIC", L"", SS_LEFT, kPrepText);
   make(L"BUTTON", L"Prepare files", WS_TABSTOP | BS_OWNERDRAW, kPrepFiles);
+  make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, kFilesState);
+  make(L"BUTTON", L"Advanced", WS_TABSTOP | BS_OWNERDRAW, kAdvanced);
+  make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kFilesEdit);
+  make(L"BUTTON", L"Browse...", WS_TABSTOP | BS_OWNERDRAW, kFilesBrowse);
+  row(kDataEdit, ES_READONLY, kDataBrowse, L"Change...", kDataState);
   make(L"BUTTON", L"Set up", WS_TABSTOP | BS_OWNERDRAW, kPrepare);
   make(L"BUTTON", L"Cancel", WS_TABSTOP | BS_OWNERDRAW, kCancel);
   make(L"STATIC", L"", SS_LEFT, kStatus);
@@ -1237,10 +1367,10 @@ void create_controls() {
   for (int id : {kMode, kResolution, kFps}) make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, id);
   make(L"BUTTON", L"More...", WS_TABSTOP | BS_OWNERDRAW, kMore);
   make(L"BUTTON", L"PLAY", WS_TABSTOP | BS_OWNERDRAW, kPlay);
-  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kMore, kPlay}) theme::track_hover(item(id));
+  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kMore, kPlay, kUseFound, kAdvanced}) theme::track_hover(item(id));
   for (int id : {kMode, kResolution, kFps}) theme::dark_control(item(id));
   theme::flat_progress(item(kProgress));
-  show(kPrepFiles, false);
+  show(kUseFound, false);
   show(kCancel, false);
   show(kProgress, false);
 }
@@ -1320,7 +1450,7 @@ void start_setup() {
     update_buttons();
     return;
   }
-  if (!ensure_source(true)) {
+  if (!ensure_source(false)) {  // the status line says why
     update_buttons();
     return;
   }
@@ -1368,19 +1498,41 @@ void on_startup() {
   if (g_offer_pending) offer_earlier_install();
   note_install();
   refresh_data_row();
+  // Files the player decrypted into a folder of their own: the Advanced block stays open.
+  if (!g_cfg.files.empty() && !same_path(g_cfg.files, g_cfg.data / "decrypted")) set_advanced(true);
+  // The game's folder in the usual places and RPCS3's game list, while the window waits (a few seconds).
+  if (game_root(g_cfg.disc).empty()) {
+    g_searching = true;
+    std::thread([rpcs3 = g_rpcs3] {
+      std::error_code ec;
+      fs::path exe = fs::is_regular_file(rpcs3, ec) ? rpcs3 : find_rpcs3();
+      auto* v = new std::vector<fs::path>(find_games({ac4::inputs::kTitleId, ac4::inputs::kAcvdTitleIdEu}, exe));
+      if (!PostMessageW(g_wnd, WM_FOUND, 0, LPARAM(v))) delete v;
+    }).detach();
+  }
   update_buttons();
 }
 
 // The check results: one line per folder (update_buttons adds how to get missing files).
 void show_checks() {
   Status d, m;
+  bool eboot_later;
   {
     std::lock_guard lk(g_check_mu);
     d = g_disc_check;
     m = g_files_check;
+    eboot_later = eboot_only_missing();
   }
-  set_text(kDiscState, widen(d.text));
-  set_text(kFilesState, widen(m.text));
+  // Each line says what to do; the button beside it does it.
+  std::wstring dt = widen(d.text);
+  if (eboot_later) dt = L"The game's folder is right. Step 2 makes its decrypted EBOOT.elf.";
+  else if (d.verdict == Verdict::Bad && d.text.find("EBOOT.elf not found") != std::string::npos)
+    dt = L"PS3_GAME\\USRDIR\\EBOOT.BIN is missing here: Browse... chooses the complete game's folder.";
+  else if (d.verdict == Verdict::Bad && d.text.find("PARAM.SFO is missing") != std::string::npos)
+    dt = L"No PS3_GAME here or above: Browse... chooses the folder that holds PS3_GAME.";
+  set_text(kDiscState, dt);
+  // The decrypted files' folder is the Advanced block's: its line stays empty while that is closed and unused.
+  set_text(kFilesState, g_cfg.files.empty() && !g_advanced ? L"" : widen(m.text));
   for (int id : {kDiscState, kFilesState}) InvalidateRect(item(id), nullptr, TRUE);
 }
 
@@ -1388,6 +1540,7 @@ Verdict verdict_of(int id) {
   if (id == kDataState) return data_row_bad() ? Verdict::Bad : Verdict::Empty;
   std::lock_guard lk(g_check_mu);
   if (!g_checked) return Verdict::Empty;
+  if (id == kDiscState && eboot_only_missing()) return Verdict::Ok;
   return id == kDiscState ? g_disc_check.verdict : g_files_check.verdict;
 }
 COLORREF verdict_color(Verdict v) {
@@ -1442,10 +1595,16 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       switch (id) {
         case kDiscBrowse: {
-          fs::path p = pick_folder(L"The game's folder (it contains PS3_GAME)", g_cfg.disc);
+          fs::path p = pick_folder(L"The game's folder (it contains PS3_GAME)", g_cfg.disc.empty() && !g_found.empty() ? g_found.front() : g_cfg.disc);
           if (!p.empty()) set_text(kDiscEdit, p.wstring()), refresh_paths_from_ui();
           break;
         }
+        case kUseFound:
+          if (!g_found.empty()) set_text(kDiscEdit, g_found.front().wstring()), refresh_paths_from_ui();
+          break;
+        case kAdvanced:
+          set_advanced(!g_advanced);
+          break;
         case kFilesBrowse: {
           fs::path p = pick_folder(L"The folder with the decrypted files", g_cfg.files.empty() ? g_cfg.disc : g_cfg.files);
           if (!p.empty()) set_text(kFilesEdit, p.wstring()), refresh_paths_from_ui();
@@ -1571,6 +1730,13 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_STARTUP:
       on_startup();
       return 0;
+    case WM_FOUND: {
+      std::unique_ptr<std::vector<fs::path>> v(reinterpret_cast<std::vector<fs::path>*>(lp));
+      g_found = std::move(*v);
+      g_searching = false;
+      update_buttons();
+      return 0;
+    }
     case WM_DATASIZE: {
       std::unique_ptr<unsigned long long> n(reinterpret_cast<unsigned long long*>(lp));
       if (int(wp) != g_size_gen) return 0;
@@ -1626,8 +1792,13 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return LRESULT(theme::field_brush());
       }
       SetBkColor(dc, theme::kBg);
+      const int step = current_step();
       if (id == kDiscState || id == kFilesState || id == kDataState) SetTextColor(dc, verdict_color(verdict_of(id)));
-      else if (id == kStatus) SetTextColor(dc, theme::kOrange);
+      else if (id == kStatus) SetTextColor(dc, step >= 3 || !g_note.empty() ? theme::kOrange : theme::kMuted);
+      else if (id == kPrepText) SetTextColor(dc, step == 2 ? theme::kOrange : theme::kMuted);
+      else if (id == kDiscHint) SetTextColor(dc, IsWindowVisible(item(kUseFound)) ? theme::kCyan : theme::kMuted);
+      else if (int n = int(std::find(std::begin(kStepLabel), std::end(kStepLabel), id - kLabel) - std::begin(kStepLabel)); n < 3)
+        SetTextColor(dc, n + 1 == step ? theme::kCyan : n + 1 < step ? theme::kText : theme::kMuted);
       else SetTextColor(dc, theme::kLabel);
       return LRESULT(theme::bg_brush());
     }
@@ -1657,7 +1828,15 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       const std::wstring note = L"PC port " AC4_VERSION_W;
       theme::paint_background(mem, rc, S(kBand), int(g_dpi), g_fonts, kTitle, note.c_str());
       for (const Place& p : kPlaces)
-        if (is_edit(p.id)) theme::frame_box(mem, place_rect(p), GetFocus() == item(p.id));
+        if (is_edit(p.id) && visible_place(p)) theme::frame_box(mem, place_rect(p), GetFocus() == item(p.id));
+      for (int i = 0; i < 3; ++i) paint_step_mark(mem, i + 1, kStepY[i] + (i == 2 ? shift(kBelowAdv) : 0));
+      {  // a line between the steps and the display options
+        const int y = S(260 + kBand + shift(kBelowAdv));
+        RECT line{S(16), y, S(544), y + std::max(1, S(1))};
+        HBRUSH b = CreateSolidBrush(theme::kEdgeOff);
+        FillRect(mem, &line, b);
+        DeleteObject(b);
+      }
       BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
       SelectObject(mem, old);
       DeleteObject(bmp);
@@ -1781,14 +1960,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show_cmd) {
   RegisterClassExW(&wc);
   g_dpi = GetDpiForSystem();
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-  RECT r{0, 0, S(kClientW), S(kClientH)};
+  RECT r{0, 0, S(kClientW), S(client_h())};
   AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
   g_wnd = CreateWindowExW(0, wc.lpszClassName, L"ARMORED CORE: VERDICT DAY - PC port " AC4_VERSION_W, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                           r.bottom - r.top, nullptr, nullptr, inst, nullptr);
   UINT dpi = GetDpiForWindow(g_wnd);
   if (dpi != g_dpi) {  // the window opened on a monitor with another scale
     g_dpi = dpi;
-    r = RECT{0, 0, S(kClientW), S(kClientH)};
+    r = RECT{0, 0, S(kClientW), S(client_h())};
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
     SetWindowPos(g_wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
   }
