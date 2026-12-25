@@ -1903,3 +1903,16 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   CopySubresourceRegion transfers need equal sample counts; pixel counts (ZPASS) would count
   samples; alpha-tested foliage and fences would need alpha-to-coverage; memory x4 at 4x on top
   of the render scale. Estimate: several days, with a risk of new black or missing effects.
+
+## 2026-12-25: the 266 runtime SPU records are not in the game's files, packed or not
+- A clean Set up (the user's, 0.1.4) builds the 5042 manifest records; the first session then collects
+  266 more (local/spu_collected) and runs them slowly until the launcher translates them: 4.5 s and 4.1 s
+  stalls, 12 s at 0.01 game speed while the Workshop loaded, "LIBAUDIO DROPOUT" (run 20261225-142518).
+- Searched (local/diag/spu_runtime/scan_bdt.py, 36 pieces of 32 bytes of the module at LS 0x1b418..0x24418):
+  all 16931 files of dvdbnd_layer0.bdt, unpacked (BND3, DCX zlib, DCX EDGE: 9386 files, 3.3 GB, checked by
+  size), zlib streams in the other files, eboot.elf, the 11 lle/*.elf, the decrypted script archives:
+  0 hits. So the module is packed some other way or built in memory; no manifest entry can describe it.
+- When they are collected in that run: 211 in the first 12 s (boot, before the logos), 17 more by 30 s,
+  33 by 60 s (menus, Workshop), 5 at 75 s. A short headless start during Set up (like --warm-shaders)
+  would collect nearly all of them before the first session; not done.
+
