@@ -1,12 +1,10 @@
 # Changelog
 
-## 0.1.3 (2026-12-25)
+## 0.1.4 (2026-12-25)
 
 After the update press Set up once: it rebuilds what changed.
 
 Launcher
-- A new look after the game's own menus: dark navy, a header band, cyan for what is selected and
-  orange for hints (colours and shapes only, no game assets).
 - Steps: 1 Game, 2 Prepare files, 3 Set up, then PLAY. Only the current step's button is active;
   a finished step has a tick.
 - Choosing a folder inside the game (PS3_GAME, USRDIR or deeper) uses the folder holding PS3_GAME,
@@ -16,6 +14,14 @@ Launcher
 - The decrypted files' folder moved under Advanced (Prepare files makes those files).
 - Each line under a field says what to do, with the button beside it; Prepare files no longer opens
   message boxes that repeat those lines.
+
+## 0.1.3 (2026-12-25)
+
+After the update press Set up once: it rebuilds what changed.
+
+Launcher
+- A new look after the game's own menus: dark navy, a header band, cyan for what is selected and
+  orange for hints (colours and shapes only, no game assets).
 
 Graphics (all off by default: the picture is as before until you turn them on)
 - More > Anisotropic filtering: Off / 2x / 4x / 8x / 16x on the game's mipmapped textures

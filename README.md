@@ -178,7 +178,7 @@ In order of priority, with no promised dates:
 4. **Mouse and controls:** mouse aiming (reticle), the mouse in the pause menu of a mission, entering
    the pilot name from the keyboard, gamepad support.
 5. **Convenience:** the launcher has steps, finds the game and checks the game version and `keys.txt`
-   (since 0.1.1 and 0.1.3); a check on a clean installation is still to do.
+   (since 0.1.1 and 0.1.4); a check on a clean installation is still to do.
 6. **Other game versions:** testing the PSN version and EUR `BLES01898`.
 7. **Linux:** to be investigated; this is research, not a promise. The renderer uses Direct3D 11
    and runs on Windows only. Options: running under Wine/Proton (not tested) or a separate Vulkan
