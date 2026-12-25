@@ -1,15 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 (2026-12-25)
+
+After the update press Set up once: it rebuilds what changed and runs the new step.
 
 Launcher
-- Set up ends with a short run of the game without a window (Preparing game code, Skip leaves it).
-  It ends once no new code came for 20 s (or none in 60 s), at most after two minutes, so a slower
-  PC that starts the game later gets the time it needs: it records the SPU code the game builds while running, which is in no file of the
-  game, and translates it before the first session. On the development PC: 263 of the 266 pieces a
-  first session met, about 4 minutes more; the first session after it recorded none (no 4-12 s
-  stalls). When the run is skipped, stops at its time limit, fails or keys.txt is missing, Set up
-  still finishes and the question after the first session stays.
+- Set up now records and translates the game's FMOD sound code itself (new last step, Preparing
+  game code). Before, this code was met only in the first session: there the sound dropped out and
+  the game froze for seconds until you pressed "Yes" after quitting. FMOD builds it in memory while
+  the game runs, so it is in no file of the game; Set up starts the game once without a window to
+  record it.
+- The step takes about a minute, at most two, and Skip leaves it for the first session. It ends once
+  no new code came for 20 s (a slower PC gets the time it needs). When it is skipped, stops at its
+  time limit, fails or keys.txt is missing, Set up still finishes and the question after the first
+  session stays.
+- On the development PC: 263 of the 266 pieces a first session met, about 4 minutes more for the
+  whole step with the rebuild; the first session after it had no dropped sound and no stalls.
 - Recorded SPU code is translated into files of its own: translating more of it compiles only those
   (about 3 minutes instead of about 12).
 
