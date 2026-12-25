@@ -28,6 +28,7 @@
 
 #include "common/bytes.h"
 #include "ac4_version.h"  // AC4_VERSION (generated from VERSION)
+#include "launcher/theme.h"
 #include "common/ini.h"
 #include "common/settings_file.h"
 #include "launcher/inputs.h"
@@ -78,7 +79,7 @@ enum Answer {
 
 HINSTANCE g_inst;
 HWND g_wnd;
-HFONT g_font = nullptr, g_big = nullptr;
+theme::Fonts g_fonts;  // the launcher's look (theme.cpp)
 UINT g_dpi = 96;
 int S(int v) { return MulDiv(v, int(g_dpi), 96); }
 
@@ -1182,29 +1183,32 @@ const Label kLabels[] = {
     {16, 243, 104, 20, L"Display"},
     {16, 277, 104, 20, L"Frame rate"},
 };
-constexpr int kClientW = 560, kClientH = 372;
+constexpr int kBand = 44;  // the header band above the rows (theme::paint_background)
+constexpr int kClientW = 560, kClientH = 372 + kBand;
+bool is_edit(int id) { return id == kDiscEdit || id == kFilesEdit || id == kDataEdit; }
+// An edit box sits borderless inside the frame the window paints (the place's rectangle).
+RECT place_rect(const Place& p) { return RECT{S(p.x), S(p.y + kBand), S(p.x + p.w), S(p.y + kBand + p.h)}; }
 
 void layout() {
-  for (const Place& p : kPlaces) SetWindowPos(item(p.id), nullptr, S(p.x), S(p.y), S(p.w), S(p.h), SWP_NOZORDER | SWP_NOACTIVATE);
+  for (const Place& p : kPlaces) {
+    RECT r = place_rect(p);
+    if (is_edit(p.id)) {
+      const int ih = std::min<int>(r.bottom - r.top - S(4), S(17));
+      r = RECT{r.left + S(7), (r.top + r.bottom - ih) / 2, r.right - S(7), (r.top + r.bottom + ih) / 2};
+    }
+    SetWindowPos(item(p.id), nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
   for (size_t i = 0; i < std::size(kLabels); ++i) {
     const Label& l = kLabels[i];
-    SetWindowPos(item(kLabel + int(i)), nullptr, S(l.x), S(l.y), S(l.w), S(l.h), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(item(kLabel + int(i)), nullptr, S(l.x), S(l.y + kBand), S(l.w), S(l.h), SWP_NOZORDER | SWP_NOACTIVATE);
   }
+  InvalidateRect(g_wnd, nullptr, TRUE);
 }
 
 void make_fonts() {
-  if (g_font) DeleteObject(g_font);
-  if (g_big) DeleteObject(g_big);
-  NONCLIENTMETRICSW ncm{};
-  ncm.cbSize = sizeof ncm;
-  SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, g_dpi);
-  g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-  LOGFONTW big = ncm.lfMessageFont;
-  big.lfHeight = -MulDiv(16, int(g_dpi), 72);
-  big.lfWeight = FW_SEMIBOLD;
-  g_big = CreateFontIndirectW(&big);
+  theme::make_fonts(g_fonts, g_dpi);
   EnumChildWindows(g_wnd, [](HWND h, LPARAM) -> BOOL {
-    SendMessageW(h, WM_SETFONT, WPARAM(GetDlgCtrlID(h) == kPlay ? g_big : g_font), TRUE);
+    SendMessageW(h, WM_SETFONT, WPARAM(GetDlgCtrlID(h) == kPlay ? g_fonts.play : g_fonts.body), TRUE);
     return TRUE;
   }, 0);
 }
@@ -1216,22 +1220,25 @@ void create_controls() {
   for (size_t i = 0; i < std::size(kLabels); ++i) make(L"STATIC", kLabels[i].text, SS_LEFT, kLabel + int(i));
   // The rows in tab order: a path, its button, the line below it.
   auto row = [&](int edit, DWORD edit_style, int button, const wchar_t* button_text, int state) {
-    make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | edit_style, edit, WS_EX_CLIENTEDGE);
-    make(L"BUTTON", button_text, WS_TABSTOP | BS_PUSHBUTTON, button);
+    make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | edit_style, edit);
+    make(L"BUTTON", button_text, WS_TABSTOP | BS_OWNERDRAW, button);
     make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, state);
   };
   row(kDiscEdit, 0, kDiscBrowse, L"Browse...", kDiscState);
   row(kFilesEdit, 0, kFilesBrowse, L"Browse...", kFilesState);
   row(kDataEdit, ES_READONLY, kDataBrowse, L"Change...", kDataState);
-  make(L"BUTTON", L"Prepare files", WS_TABSTOP | BS_PUSHBUTTON, kPrepFiles);
-  make(L"BUTTON", L"Set up", WS_TABSTOP | BS_PUSHBUTTON, kPrepare);
-  make(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, kCancel);
+  make(L"BUTTON", L"Prepare files", WS_TABSTOP | BS_OWNERDRAW, kPrepFiles);
+  make(L"BUTTON", L"Set up", WS_TABSTOP | BS_OWNERDRAW, kPrepare);
+  make(L"BUTTON", L"Cancel", WS_TABSTOP | BS_OWNERDRAW, kCancel);
   make(L"STATIC", L"", SS_LEFT, kStatus);
   make(PROGRESS_CLASSW, L"", PBS_SMOOTH, kProgress);
   SendMessageW(item(kProgress), PBM_SETRANGE32, 0, 1000);
   for (int id : {kMode, kResolution, kFps}) make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, id);
-  make(L"BUTTON", L"More...", WS_TABSTOP | BS_PUSHBUTTON, kMore);
-  make(L"BUTTON", L"PLAY", WS_TABSTOP | BS_DEFPUSHBUTTON, kPlay);
+  make(L"BUTTON", L"More...", WS_TABSTOP | BS_OWNERDRAW, kMore);
+  make(L"BUTTON", L"PLAY", WS_TABSTOP | BS_OWNERDRAW, kPlay);
+  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kMore, kPlay}) theme::track_hover(item(id));
+  for (int id : {kMode, kResolution, kFps}) theme::dark_control(item(id));
+  theme::flat_progress(item(kProgress));
   show(kPrepFiles, false);
   show(kCancel, false);
   show(kProgress, false);
@@ -1374,13 +1381,14 @@ Verdict verdict_of(int id) {
   return id == kDiscState ? g_disc_check.verdict : g_files_check.verdict;
 }
 COLORREF verdict_color(Verdict v) {
-  return v == Verdict::Ok ? RGB(0, 120, 40) : v == Verdict::Warn ? RGB(176, 96, 0) : v == Verdict::Bad ? RGB(190, 30, 30) : GetSysColor(COLOR_GRAYTEXT);
+  return v == Verdict::Ok ? theme::kGood : v == Verdict::Warn ? theme::kOrange : v == Verdict::Bad ? theme::kBad : theme::kMuted;
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_COMMAND: {
       int id = LOWORD(wp), code = HIWORD(wp);
+      if ((code == EN_SETFOCUS || code == EN_KILLFOCUS) && is_edit(id)) InvalidateRect(h, nullptr, FALSE);  // the frame's colour
       if (code == EN_KILLFOCUS && (id == kDiscEdit || id == kFilesEdit)) {
         if (get_text(id) != (id == kDiscEdit ? g_cfg.disc : g_cfg.files).wstring()) refresh_paths_from_ui();
         return 0;
@@ -1591,9 +1599,50 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: {
       int id = GetDlgCtrlID(HWND(lp));
       HDC dc = HDC(wp);
-      SetBkMode(dc, TRANSPARENT);
+      if (is_edit(id)) {  // a read-only edit box
+        SetTextColor(dc, theme::kText);
+        SetBkColor(dc, theme::kField);
+        return LRESULT(theme::field_brush());
+      }
+      SetBkColor(dc, theme::kBg);
       if (id == kDiscState || id == kFilesState || id == kDataState) SetTextColor(dc, verdict_color(verdict_of(id)));
-      return LRESULT(GetSysColorBrush(COLOR_WINDOW));
+      else if (id == kStatus) SetTextColor(dc, theme::kOrange);
+      else SetTextColor(dc, theme::kLabel);
+      return LRESULT(theme::bg_brush());
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+      HDC dc = HDC(wp);
+      SetTextColor(dc, theme::kText);
+      SetBkColor(dc, theme::kField);
+      return LRESULT(theme::field_brush());
+    }
+    case WM_DRAWITEM: {
+      const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+      if (di->CtlType != ODT_BUTTON) break;
+      theme::draw_button(*di, di->hwndItem == theme::hot_button(), di->CtlID == kPlay, g_fonts, int(g_dpi));
+      return TRUE;
+    }
+    case WM_ERASEBKGND:
+      return 1;  // WM_PAINT draws everything
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(h, &ps);
+      RECT rc;
+      GetClientRect(h, &rc);
+      HDC mem = CreateCompatibleDC(dc);  // drawn off screen, then copied: no flicker
+      HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+      HGDIOBJ old = SelectObject(mem, bmp);
+      const std::wstring note = L"PC port " AC4_VERSION_W;
+      theme::paint_background(mem, rc, S(kBand), int(g_dpi), g_fonts, kTitle, note.c_str());
+      for (const Place& p : kPlaces)
+        if (is_edit(p.id)) theme::frame_box(mem, place_rect(p), GetFocus() == item(p.id));
+      BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+      SelectObject(mem, old);
+      DeleteObject(bmp);
+      DeleteDC(mem);
+      EndPaint(h, &ps);
+      return 0;
     }
     case WM_DPICHANGED: {
       g_dpi = HIWORD(wp);
@@ -1705,12 +1754,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show_cmd) {
   wc.lpfnWndProc = wndproc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+  wc.hbrBackground = theme::bg_brush();
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
   wc.lpszClassName = L"AcvdLauncher";
   RegisterClassExW(&wc);
   g_dpi = GetDpiForSystem();
-  DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
   RECT r{0, 0, S(kClientW), S(kClientH)};
   AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
   g_wnd = CreateWindowExW(0, wc.lpszClassName, L"ARMORED CORE: VERDICT DAY - PC port " AC4_VERSION_W, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
@@ -1722,6 +1771,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show_cmd) {
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
     SetWindowPos(g_wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
   }
+  theme::dark_caption(g_wnd);
   create_controls();
   make_fonts();
   layout();

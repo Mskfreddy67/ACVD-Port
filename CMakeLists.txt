@@ -154,6 +154,7 @@ add_executable(ac4-prep ALIAS acvd-prep)
 # ---- launcher (players' setup and start; no game data or game-derived code) ----
 add_executable(acvd-launcher WIN32
   src/launcher/main.cpp
+  src/launcher/theme.cpp
   src/launcher/setup.cpp
   src/launcher/inputs.cpp
   src/launcher/process.cpp
@@ -180,7 +181,7 @@ if(AC4_SOURCE_ZIP)
   set_source_files_properties(${CMAKE_BINARY_DIR}/launcher_source.rc PROPERTIES OBJECT_DEPENDS "${ac4_source_zip}")
 endif()
 target_include_directories(acvd-launcher PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 ole32 uuid advapi32)
+target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 ole32 uuid advapi32 dwmapi uxtheme)
 target_link_options(acvd-launcher PRIVATE -municode)
 target_compile_options(acvd-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 set_target_properties(acvd-launcher PROPERTIES OUTPUT_NAME ACVD-Launcher)
