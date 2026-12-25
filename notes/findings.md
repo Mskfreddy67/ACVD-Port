@@ -1932,4 +1932,11 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   missing keys.txt branches.
 - The 3-4 records the short run does not reach were put back from the first session (backup in
   local/backup/spu_collected_20261225) and translated: the install has 267 recorded records.
+- The run now ends on quiet instead of a fixed 50 s: the launcher counts spu_collected every second and
+  stops the game 20 s after the last new record (60 s when none comes); the game's own --seconds is 110,
+  the launcher's limit 120 s. Emptied spu_collected: 62 s, 263 records (the last at 39 s game time).
+  Nothing new to record: 65 s, done. Limit test (a build with the limit at 15 s): stopped at 16 s, the
+  game process gone, Set up finished, precollect.txt not written, the status says it did not finish.
+  keys.txt missing (a build with scripts_ready forced false): the step is skipped with its note, Set up
+  finishes. Both test edits reverted.
 

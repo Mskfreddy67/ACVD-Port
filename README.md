@@ -115,7 +115,8 @@ positions, hashes and patch rules.
    update file. Files you decrypted yourself go under **Advanced**.
 3. **Step 3:** press **Set up**. It imports your files, translates the code, builds the game and compiles what
    it can ahead of time. How long this takes on a clean PC has not been measured.
-   At its end Set up starts the game once without a window for about a minute (**Preparing game
+   At its end Set up starts the game once without a window, for about a minute and at most two
+   (**Preparing game
    code**): the game builds some of its SPU code while running (it is in no file of the game), and
    this records it so it is translated before you play. On the development PC this added about
    4 minutes and covered 263 of the 266 pieces a first session met. **Skip** leaves it for the

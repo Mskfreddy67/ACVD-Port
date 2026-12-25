@@ -31,9 +31,12 @@ const StepDef kSteps[kStepCount] = {
     {"Translate SPU code", 5},    {"Build the game", 60},         {"Compile shaders", 5},   {"Prepare game code", 8},
 };
 // The short run of step 'Prepare game code': the game starts without a window and records the SPU
-// code it builds at run time (most of it in its first seconds, findings 2026-12-25); the launcher
-// ends it after kCollectLimit seconds whatever happens.
-constexpr int kCollectSeconds = 50, kCollectLimit = 120;
+// code it builds at run time (most of it in its first seconds, findings 2026-12-25). The launcher
+// ends it once no new record came for kCollectQuiet seconds (after the first one), or when none came
+// in kCollectNone seconds (nothing left to record); the game itself stops at kCollectSeconds, and
+// the launcher ends it after kCollectLimit seconds whatever happens (a hang). A slow PC that starts
+// the game later gets the time it needs.
+constexpr int kCollectQuiet = 20, kCollectNone = 60, kCollectSeconds = 110, kCollectLimit = 120;
 
 struct Tool {
   std::string name, sha, into, check, path, use, url;
@@ -568,7 +571,7 @@ void Setup::run(SetupConfig c) {
       log(note);
       finish_step(kCollect, true);
     } else {
-      set_status("Preparing game code (about a minute; Skip leaves it for the first session)...");
+      set_status("Preparing game code (up to two minutes; Skip leaves it for the first session)...");
       const size_t before = collected_names(c).size();
       const fs::path user = c.data / "precollect-user";  // its own saves and settings: the player's stay untouched
       fs::remove_all(user, ec);
@@ -579,11 +582,22 @@ void Setup::run(SetupConfig c) {
         view_.collecting = true;
       }
       notify();
-      std::atomic<bool> ended{false}, timed_out{false};
+      std::atomic<bool> ended{false}, timed_out{false}, quiet{false};
       std::thread guard([&] {
-        for (int i = 0; i < kCollectLimit * 10 && !ended && !skip_ && !cancel_; ++i) Sleep(100);
+        size_t seen = before;
+        int last_new = -1;  // tenths of a second since the start when the last new record came
+        for (int i = 0; i < kCollectLimit * 10 && !ended && !skip_ && !cancel_; ++i) {
+          Sleep(100);
+          if (i % 10) continue;
+          const size_t n = collected_names(c).size();
+          if (n != seen) seen = n, last_new = i;
+          if (last_new >= 0 ? i - last_new >= kCollectQuiet * 10 : i >= kCollectNone * 10) {
+            quiet = true;  // a write ended a while ago: nothing is cut in the middle
+            break;
+          }
+        }
         if (!ended) {
-          timed_out = !skip_ && !cancel_;
+          timed_out = !skip_ && !cancel_ && !quiet;
           runner_.cancel();
         }
       });
@@ -604,8 +618,10 @@ void Setup::run(SetupConfig c) {
       if (cancel_) return false;
       const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       const size_t now = collected_names(c).size(), got = now > before ? now - before : 0;
+      // Ended by the launcher once quiet: done, whatever exit code the stopped game has.
+      const bool ok = !skip_ && !timed_out && r.started && (quiet || r.exit_code == 0);
       const char* how = skip_ ? "skipped" : timed_out ? "stopped at the time limit" : !r.started ? "did not start"
-                        : r.exit_code != 0 ? "ended with an error" : "done";
+                        : quiet ? "done (no new code for a while)" : r.exit_code != 0 ? "ended with an error" : "done";
       log(ac4::strprintf("short run %s after %.0f s: %zu new SPU code records", how, secs, got));
       if (got) {
         // Translated and built like after a first session (steps 'Translate SPU code' and 'Build the game' again).
@@ -624,10 +640,10 @@ void Setup::run(SetupConfig c) {
         }
         std::ofstream(c.data / "state" / "built.txt", std::ios::binary) << built_stamp(c);
       }
-      if (!skip_ && !timed_out && r.started && r.exit_code == 0) std::ofstream(c.data / "state" / "precollect.txt", std::ios::binary) << collect_for;
+      if (ok) std::ofstream(c.data / "state" / "precollect.txt", std::ios::binary) << collect_for;
       note = skip_      ? "Preparing game code was skipped: the game records that code in the first session."
              : got      ? ac4::strprintf("Game code prepared: %zu pieces the game builds while running are translated.", got)
-             : timed_out || !r.started || r.exit_code != 0
+             : !ok
                  ? "Preparing game code did not finish (see the setup log): the game records that code in the first session."
                  : "";
       finish_step(kCollect, skip_.load());

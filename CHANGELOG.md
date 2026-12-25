@@ -3,8 +3,9 @@
 ## Unreleased
 
 Launcher
-- Set up ends with a short run of the game without a window (Preparing game code, about a minute,
-  Skip leaves it): it records the SPU code the game builds while running, which is in no file of the
+- Set up ends with a short run of the game without a window (Preparing game code, Skip leaves it).
+  It ends once no new code came for 20 s (or none in 60 s), at most after two minutes, so a slower
+  PC that starts the game later gets the time it needs: it records the SPU code the game builds while running, which is in no file of the
   game, and translates it before the first session. On the development PC: 263 of the 266 pieces a
   first session met, about 4 minutes more; the first session after it recorded none (no 4-12 s
   stalls). When the run is skipped, stops at its time limit, fails or keys.txt is missing, Set up
