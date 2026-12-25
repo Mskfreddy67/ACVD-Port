@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 #include "common/crypto.h"
@@ -101,6 +102,7 @@ std::vector<std::string> collected_names(const SetupConfig& c) {
   std::sort(v.begin(), v.end());
   return v;
 }
+fs::path translated_file(const SetupConfig& c) { return c.data / "state" / "spu_translated.txt"; }
 std::string collected_stamp(const SetupConfig& c) {
   std::string s;
   for (const std::string& n : collected_names(c)) s += n + "\n";
@@ -231,7 +233,17 @@ size_t Setup::new_spu_records(const SetupConfig& c) {
   // The records the last SPU step used: its stamp holds a hash of their names; count what is there
   // now when the stamp differs.
   if (read_state(c, kSpu).find("collected " + collected_stamp(c)) != std::string::npos) return 0;
-  return collected_names(c).size();
+  // New: not covered by the last translation (state\spu_translated.txt; an install from before
+  // that file counts all) and not among the manifest's records (spu_cache: those are translated
+  // anyway).
+  std::set<std::string> done;
+  std::ifstream f(translated_file(c), std::ios::binary);
+  for (std::string line; std::getline(f, line);) done.insert(line);
+  std::error_code ec;
+  size_t n = 0;
+  for (const std::string& name : collected_names(c))
+    if (!done.count(name) && !fs::exists(c.data / "spu_cache" / name, ec)) ++n;
+  return n;
 }
 
 bool Setup::ready(const SetupConfig& c) {
@@ -516,7 +528,12 @@ void Setup::run(SetupConfig c) {
            // Nothing to translate (no manifest, nothing recorded): the game runs its SPU code in the interpreter (slow).
            if (!is_file(c.src / "data" / "spu_manifest.txt") && !extra) return true;
            // The recorded code as a second group: its own units, so adding to it compiles only those.
-           return exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache"), w(collected_dir(c))}, c.data);
+           if (!exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache"), w(collected_dir(c))}, c.data))
+             return false;
+           // The recorded records this translation covered: the question after a session counts only newer ones.
+           std::ofstream f(translated_file(c), std::ios::binary);
+           for (const std::string& n : collected_names(c)) f << n << "\n";
+           return true;
          },
          "Translating the SPU code failed"},
     };
