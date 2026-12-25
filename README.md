@@ -124,6 +124,9 @@ Settings in the launcher (stored in `settings.ini`):
 | Window mode | Windowed, Borderless fullscreen, Fullscreen (F11 / Alt+Enter switch) | expected to work, awaiting author confirmation |
 | Resolution (windowed) | 1280x720 up to 3840x2160 | expected to work, awaiting author confirmation |
 | Frame rate | 30, 60, 120, 144, display refresh rate, uncapped | 30 |
+| More > Render scale | 50 % to 200 % of the output resolution | 100 % (higher is sharper and costs GPU time) |
+| More > Anisotropic filtering | Off, 2x, 4x, 8x, 16x (the game's mipmapped textures only) | Off (as on the console); checked in scripted runs only |
+| More > Anti-aliasing (FXAA) | Off, On (a smoothing pass over the finished frame; softens the HUD text a little) | Off (as on the console); checked in scripted runs only |
 
 ## Controls
 

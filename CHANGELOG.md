@@ -8,6 +8,13 @@ Launcher
 - A new look after the game's own menus: dark navy, a header band, cyan for what is selected and
   orange for hints (colours and shapes only, no game assets).
 
+Graphics (all off by default: the picture is as before until you turn them on)
+- More > Anisotropic filtering: Off / 2x / 4x / 8x / 16x on the game's mipmapped textures
+  (`anisotropy` in settings.ini). Rendered surfaces and point-sampled textures are left as they are.
+- More > Anti-aliasing (FXAA): a smoothing pass over the finished frame (`antialiasing = fxaa`). It
+  also softens the HUD text a little.
+- Render scale (More > Render scale, 50-200 %) checked again at 50, 150 and 200 %.
+
 Performance
 - Skinning (the native SkinVertexes) checks for values out of the PC's float range on its three
   results instead of all twelve intermediate values: the same output (bit-exact in the self-test),
