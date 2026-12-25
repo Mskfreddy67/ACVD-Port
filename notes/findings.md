@@ -1916,3 +1916,20 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   33 by 60 s (menus, Workshop), 5 at 75 s. A short headless start during Set up (like --warm-shaders)
   would collect nearly all of them before the first session; not done.
 
+## 2026-12-25: Set up records the runtime SPU code itself (branch feature/setup-precollect)
+- Step 'Prepare game code' at the end of Set up: acvd.exe --headless --seconds 50 --auto-confirm
+  --spu-collect into <data>\spu_collected, its own --user folder (removed after), the launcher's limit
+  120 s; then the SPU step and the game build again. Skipped when done for this build
+  (state\precollect.txt), without keys.txt / decrypted scripts, or by Skip; never fatal.
+- On the user's install with spu_collected emptied: the run took 53 s and recorded 263 records (the
+  user's first session had 266). First version: translating them recompiled all 80 SPU units (12 min).
+  acvd-spurecomp now puts each input folder's chunks into units of their own (spu_gen_1_*.cpp for the
+  recorded code): 14 units compiled, the step added 3 min 41 s (17:41:09 -> 17:44:50).
+- First session after it, scripted (local/diag/spu_runtime/first_run.ps1: boot, Workshop, AC Test arena,
+  20 s): 0 records written, no stall over 1 s, no game speed drop, no LIBAUDIO DROPOUT (20261225-154550).
+- Skip after 5 s: run ended at 14 s, Set up finished, PLAY enabled, the status says it was skipped.
+  A Set up with nothing to rebuild does not run it again (89 s). Not tried: the time limit and the
+  missing keys.txt branches.
+- The 3-4 records the short run does not reach were put back from the first session (backup in
+  local/backup/spu_collected_20261225) and translated: the install has 267 recorded records.
+

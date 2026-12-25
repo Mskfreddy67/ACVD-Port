@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Launcher
+- Set up ends with a short run of the game without a window (Preparing game code, about a minute,
+  Skip leaves it): it records the SPU code the game builds while running, which is in no file of the
+  game, and translates it before the first session. On the development PC: 263 of the 266 pieces a
+  first session met, about 4 minutes more; the first session after it recorded none (no 4-12 s
+  stalls). When the run is skipped, stops at its time limit, fails or keys.txt is missing, Set up
+  still finishes and the question after the first session stays.
+- Recorded SPU code is translated into files of its own: translating more of it compiles only those
+  (about 3 minutes instead of about 12).
+
 ## 0.1.4 (2026-12-25)
 
 After the update press Set up once: it rebuilds what changed.

@@ -115,9 +115,14 @@ positions, hashes and patch rules.
    update file. Files you decrypted yourself go under **Advanced**.
 3. **Step 3:** press **Set up**. It imports your files, translates the code, builds the game and compiles what
    it can ahead of time. How long this takes on a clean PC has not been measured.
-4. Press **Play**. While you play, the game records the SPU code that could not be translated
-   ahead of time (it runs slowly the first time). When you quit, the launcher offers to translate
-   it (one more rebuild); you can decline and use More > Rebuild the game later.
+   At its end Set up starts the game once without a window for about a minute (**Preparing game
+   code**): the game builds some of its SPU code while running (it is in no file of the game), and
+   this records it so it is translated before you play. On the development PC this added about
+   4 minutes and covered 263 of the 266 pieces a first session met. **Skip** leaves it for the
+   first session; without `keys.txt` the step is skipped.
+4. Press **Play**. While you play, the game records the SPU code that is still not translated (it
+   runs slowly the first time). When you quit, the launcher offers to translate it (one more
+   rebuild); you can decline and use More > Rebuild the game later.
 5. **Set up** also compiles the game's shaders and keeps them in a cache. If some are missing, the game
    compiles them in the background while the logos and menus run.
 
@@ -191,7 +196,9 @@ In order of priority, with no promised dates:
   together into `acvd.exe` with `llvm-mingw`.
 - **SPU code.** `acvd-spurecomp` translates the game's SPU programs ahead of time. The ones listed
   in `data/spu_manifest.txt` (positions and hashes, no code) are found in your game files during
-  Set up; the rest is recorded while you play (`--spu-collect`) and translated afterwards. SPU code
+  Set up; the code the game builds at run time is recorded by a short run at the end of Set up and
+  while you play (`--spu-collect`), and translated afterwards (in units of its own, so adding to it
+  compiles only those). SPU code
   that is not translated runs in an interpreter, which is slow.
 - **Graphics.** The RSX command stream is drawn with Direct3D 11. The game's vertex and fragment
   programs are converted to HLSL.
