@@ -106,10 +106,14 @@ positions, hashes and patch rules.
 ## How to run it (launcher not tested on a clean installation)
 
 1. Download the launcher (`ACVD-Launcher.exe`) from the [Releases page](https://github.com/Mskfreddy67/ACVD-Port/releases) (its SHA-256 is in the release notes) and run it.
-2. Choose the game's folder (the one with `PS3_GAME`) and the folder with the decrypted files. If
-   you have RPCS3 and the 4.93 system software update file, **Prepare files** can make the
-   decrypted files in one step.
-3. Press **Set up**. It imports your files, translates the code, builds the game and compiles what
+   The launcher goes in three steps; only the current step's button is active, a finished step gets
+   a tick.
+2. **Step 1, Game:** the launcher looks for the game (`BLUS31194`) in the usual places and in RPCS3's
+   game list; **Use it** takes the folder it found, or **Browse...** chooses it (a folder inside the
+   game, such as `PS3_GAME` or `USRDIR`, is fine: the launcher uses the folder holding `PS3_GAME`).
+   **Step 2, Prepare files:** makes the decrypted files with your RPCS3 and the 4.93 system software
+   update file. Files you decrypted yourself go under **Advanced**.
+3. **Step 3:** press **Set up**. It imports your files, translates the code, builds the game and compiles what
    it can ahead of time. How long this takes on a clean PC has not been measured.
 4. Press **Play**. While you play, the game records the SPU code that could not be translated
    ahead of time (it runs slowly the first time). When you quit, the launcher offers to translate
@@ -173,7 +177,8 @@ In order of priority, with no promised dates:
 3. **Performance:** raise fps in heavy fights to a steady 30.
 4. **Mouse and controls:** mouse aiming (reticle), the mouse in the pause menu of a mission, entering
    the pilot name from the keyboard, gamepad support.
-5. **Convenience:** a better launcher (clearer steps, game version check, `keys.txt` check).
+5. **Convenience:** the launcher has steps, finds the game and checks the game version and `keys.txt`
+   (since 0.1.1 and 0.1.3); a check on a clean installation is still to do.
 6. **Other game versions:** testing the PSN version and EUR `BLES01898`.
 7. **Linux:** to be investigated; this is research, not a promise. The renderer uses Direct3D 11
    and runs on Windows only. Options: running under Wine/Proton (not tested) or a separate Vulkan
