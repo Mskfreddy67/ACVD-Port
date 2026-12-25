@@ -176,20 +176,27 @@ int main(int argc, char** argv) {
     return 2;
   }
   fs::path out = argv[1];
-  std::vector<fs::path> files;
+  // Each argument is a group (a folder of records or one record). Every group's chunks go into units
+  // of their own (spu_gen_<group>_<n>.cpp; the first group keeps spu_gen_<n>.cpp): records added to a
+  // later group (the launcher's: SPU code the game recorded at run time) then change only that
+  // group's units, and an update compiles those instead of all of them.
+  std::vector<std::pair<fs::path, int>> files;
   for (int i = 2; i < argc; ++i) {
     fs::path p = argv[i];
+    std::vector<fs::path> in;
     if (fs::is_directory(p)) {
       for (const auto& e : fs::directory_iterator(p))
-        if (e.path().extension() == ".spurec") files.push_back(e.path());
-    } else {
-      files.push_back(p);
+        if (e.path().extension() == ".spurec") in.push_back(e.path());
+    } else if (fs::exists(p)) {
+      in.push_back(p);
     }
+    std::sort(in.begin(), in.end());
+    for (const fs::path& f : in) files.push_back({f, i - 2});
   }
-  std::sort(files.begin(), files.end());
   std::map<u64, Compiled> chunks;
+  std::map<u64, int> group_of;  // a chunk belongs to the first group that has it
   size_t records = 0;
-  for (const auto& f : files) {
+  for (const auto& [f, group] : files) {
     Image img;
     if (!load_record(f, img)) {
       std::fprintf(stderr, "skipping malformed record %s\n", f.string().c_str());
@@ -201,6 +208,7 @@ int main(int argc, char** argv) {
       if (!c.insns) continue;
       u64 h = chunk_hash(img.ls.get(), c);
       if (chunks.count(h)) continue;
+      group_of[h] = group;
       Compiled cc{h, c, {}};
       for (auto [b, e] : c.ranges)
         for (u32 pc = b; pc < e; pc += 4) cc.words.push_back(ls_word(img.ls.get(), pc));
@@ -212,16 +220,25 @@ int main(int argc, char** argv) {
 
   // Function bodies, split into translation units of bounded size.
   constexpr size_t kInsnsPerUnit = 12000;
-  std::vector<std::string> units(1, kPrologue);
-  size_t unit_insns = 0, total_insns = 0;
-  for (const auto& [h, cc] : chunks) {
-    if (unit_insns >= kInsnsPerUnit) {
-      units.push_back(kPrologue);
-      unit_insns = 0;
+  std::vector<std::pair<std::string, std::string>> units;  // file name, text
+  size_t total_insns = 0;
+  for (int group = 0; group < std::max(1, argc - 2); ++group) {
+    size_t unit_insns = 0, n = 0;
+    auto name = [&] { return group ? ac4::strprintf("spu_gen_%d_%03zu.cpp", group, n) : ac4::strprintf("spu_gen_%03zu.cpp", n); };
+    bool open = false;
+    for (const auto& [h, cc] : chunks) {
+      if (group_of[h] != group) continue;
+      if (!open || unit_insns >= kInsnsPerUnit) {
+        if (open) ++n;
+        units.push_back({name(), kPrologue});
+        unit_insns = 0;
+        open = true;
+      }
+      units.back().second += emit_chunk(cc);
+      unit_insns += cc.words.size();
+      total_insns += cc.words.size();
     }
-    units.back() += emit_chunk(cc);
-    unit_insns += cc.words.size();
-    total_insns += cc.words.size();
+    if (!open && group == 0) units.push_back({name(), kPrologue});  // the build always has spu_gen_000.cpp
   }
   // Validation table.
   std::string tab = kPrologue;
@@ -252,7 +269,7 @@ int main(int argc, char** argv) {
     if (old.size() == text.size() && std::equal(old.begin(), old.end(), text.begin())) return;
     ac4::write_text(p.string(), text);
   };
-  for (size_t i = 0; i < units.size(); ++i) put(ac4::strprintf("spu_gen_%03zu.cpp", i), units[i]);
+  for (const auto& [name, text] : units) put(name, text);
   put("spu_chunks.cpp", tab);
   for (const auto& e : fs::directory_iterator(out, ec))
     if (e.path().extension() == ".cpp" && !written.count(e.path().filename().string())) fs::remove(e.path(), ec);
