@@ -1940,3 +1940,16 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   keys.txt missing (a build with scripts_ready forced false): the step is skipped with its note, Set up
   finishes. Both test edits reverted.
 
+## 2026-12-25: missions hung on NOW LOADING with --spu-collect
+- The user's m3530 (story 06-5) stayed on NOW LOADING for 110 s (run 20261225-175337): 25 draws per
+  frame, silent sound, no more file reads; 57 records collected at the start of the load from
+  DLSpursManagerCellSpursKernel1 (LS 0x00a00..0x04610).
+- Reproduced headless on a copy of the user's save (local/testuser_m3530, local/diag/m3530/route.ps1;
+  the sortie map needs the left stick, added to the DIAG control file for the test only:
+  local/diag/m3530/ctl_stick.patch). With --spu-collect: hangs (twice, also without the 63 mission
+  records of feature/spu-manifest-mission). Without --spu-collect: loads, fight, Mission Report.
+- Cause: collect() walked the whole chunk closure (~100 chunks) before checking whether the record was
+  already written, at every load of the job code. Fix: hash the first chunk (the record's name) and
+  skip a known one before walking. After: with --spu-collect the mission loads (up to 2115 draws per
+  frame), plays and reaches the Mission Report; 395 records written.
+

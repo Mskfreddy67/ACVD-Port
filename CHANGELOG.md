@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A mission could hang on NOW LOADING while the game recorded SPU code (the launcher always plays
+  with that on): the mission jobs' code, loaded again and again, was analysed anew at every load.
+  Now a piece already recorded is recognised by its first block before anything else is done.
+
 ## 0.1.5 (2026-12-25)
 
 After the update press Set up once: it rebuilds what changed and runs the new step.

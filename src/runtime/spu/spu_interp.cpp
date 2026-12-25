@@ -79,9 +79,19 @@ std::mutex g_collect_mu;
 std::set<u64> g_collected;
 
 void collect(Thread& t, u32 pc) {
+  // The record's name is the hash of its first chunk (the one at pc): check it before walking the
+  // whole closure. Job code that is loaded again and again (the mission jobs at 0x00a00, closures of
+  // ~100 chunks) comes back here at every load; walking the closure each time held the jobs up so
+  // long that a mission never finished loading (m3530 / 06-5, 2026-12-25).
+  const ::spu::Chunk first = ::spu::discover_chunk(t.ls, pc & (::spu::kLsSize - 4));
+  if (!first.insns) return;
+  const u64 h = ::spu::chunk_hash(t.ls, first);
+  {
+    std::lock_guard lk(g_collect_mu);
+    if (g_collected.count(h)) return;
+  }
   std::vector<::spu::Chunk> chunks = ::spu::discover_closure(t.ls, pc);
   if (chunks.empty()) return;
-  u64 h = ::spu::chunk_hash(t.ls, chunks[0]);
   {
     std::lock_guard lk(g_collect_mu);
     if (!g_collected.insert(h).second) return;
