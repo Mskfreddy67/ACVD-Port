@@ -1873,3 +1873,33 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   local/diag/Bprime_gpr_locals.patch and the 2026-12-11 notes) and pr2-publish-60fps (identical
   to the open PR #2 head a834c83 on GitHub; its clean worktree local/wt/pr2 removed) deleted;
   both kept in local/backup/branches_spu-gpr-locals_pr2-publish-60fps_20261225.bundle.
+
+## 2026-12-25: graphics options (branch feature/graphics): anisotropy, render scale, FXAA; MSAA
+All off / 100 % by default: the picture does not change until the player turns them on.
+Checked with local/diag/graphics/gfx_shots.ps1 (headless: Workshop, Paint > Coloring, the AC Test
+arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) on the laptop.
+- Anisotropic filtering (settings.ini anisotropy = off|2|4|8|16, launcher More menu): only guest
+  textures with more than one level, mipmapped linear min and linear mag filters, normalized
+  coordinates, no depth compare, 2D or cube; surfaces (render targets) keep the game's sampler.
+  At 16x in the arena ~3.9M draws per 10 s used it, 0.18M sampled surfaces and kept theirs.
+  The picture changes little at 720p (0.1 % / 0.7 % of pixels in the two scenes: oblique ground
+  and walls). Arena 27.9 vs 29.3 fps: within the noise of 2-window runs (26.5-30.3 at 100 %).
+- Render scale (render_scale 50-200, already in the port; More > Render scale in 25 % steps):
+  headless runs now scale against a 1280x720 output. 50 / 150 / 200 % in the Workshop, Coloring
+  (render-to-texture previews and part icons) and the arena: the same picture as 100 % at the
+  other resolution, post effects, the exhaust smoke (soft particles read depth), HUD in place,
+  0 errors. Cube maps take their size from the scaled surfaces (cube_from_surfaces); pixel counts
+  are scaled back by the storage area (g_last_area). Not seen in these scenes: the emblem editor
+  and a sun flare (the pixel-count user), so those two stay unchecked. Arena fps 29.3 / 29.5 /
+  29.0 at 100 / 150 / 200 %: the arena is SPU-bound on this laptop, the GPU has room.
+- FXAA (antialiasing = off|fxaa): in present_texture the copy at the render resolution is drawn
+  through an edge-directed filter and the window shows it; captures see it too. Edges of the AC
+  and structures smoother; the HUD text softens a little (it is in the same frame). Arena 30.3 fps
+  (no measurable cost).
+- MSAA (not done; what it would break): surfaces are sampled as textures all the time (render to
+  texture, feedback copies, cube maps from surfaces) and would each need a resolve; depth is read
+  as a texture (depth_as_color, shadow compare, soft particles), and D3D11 has no resolve for
+  depth, so every depth read would need a custom per-sample shader; color-to-depth aliasing and
+  CopySubresourceRegion transfers need equal sample counts; pixel counts (ZPASS) would count
+  samples; alpha-tested foliage and fences would need alpha-to-coverage; memory x4 at 4x on top
+  of the render scale. Estimate: several days, with a risk of new black or missing effects.
