@@ -1814,3 +1814,22 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   (local/diag/skin_shorter_overflow_checks_ab.patch). The arena is at 28-29 fps, close to the
   cap: small gains need a heavy map to show.
 - Next for heavy maps: kernel 0's own work (the dispatcher's ring and command handlers).
+
+## 2026-12-25: route to m3330; skin checks dropped for good; kernel 0 by command
+- m3330 is Story mission 02 "Trickster" (area 4 "South Islands", the white shield). Other maps
+  found on the way: 06-4 m3100, 06-5 and 08-8 m3200, 07-4 / 07-8 and two more m3300, two m3310,
+  one m3320. local/diag/perf_tools/m3330_run.ps1 drives the menus closed-loop
+  (menu/area4.ps1 reads the selected area thumbnail, menu/goto.ps1 the map crosshair, from shots;
+  the mouse acts like a stick with a dead zone and acceleration). In a mission: select opens the
+  mission menu (Retire); the report offers "Sortie Again". The run log can be flushed mid-run
+  with a failing control shot (shot Z:/no/x.png logs a warning).
+- Run 20261225-103319 (ACVD_AB_SCOPE=skinchk, period 10 s, other programs 8%): scripted combat
+  sits at the 30 fps cap most of the time (mean 28.3, median 29.9); skin +3.6%, 0.6 sigma over 5
+  pairs. With the arena's +1.8% / 1.4 sigma: dropped for good.
+- Kernel 0 histogram (local/diag/k0_cmd_own_wait_hist_diag.patch: ring_native per-command time
+  minus the time in the job queue's full spin and TrySync): iterate 9.7%; commands 53% of the wall
+  time, 33.4% of it waiting for the job queue (all in c35). Own work: c35 8.1% (~4 us per batch,
+  ~20k per s), c21 2.6%, c19 2.1%, c34 1.6%, c12 1.5%, the rest below 1% each; about 47% of the
+  wall time is outside the ring commands (at the cap kernel 0 mostly waits for the next frame).
+  No handler with a large reserve: a native c35 would save at most ~6% of kernel 0 time, the
+  K0-ring about 10%; both likely below +3% FPS. Measuring them needs a scene below the cap.
