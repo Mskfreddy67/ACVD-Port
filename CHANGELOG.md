@@ -20,9 +20,9 @@ Controls
 Launcher
 - The question after a session ("translate the SPU code met in play?") counts only pieces not yet
   translated; before it gave the total of all recorded pieces.
-- The SPU code of the game's mission jobs is translated by Set up: 63 pieces found in EBOOT.elf and
-  57 more, met while a mission loads, found in the system library libsre (SPURS kernels 1-2, LS
-  0x00a00..0x0469c). A first mission no longer runs them slowly (fights at 17-23 fps until the
+- The SPU code of the game's mission jobs is translated by Set up: 241 pieces found in EBOOT.elf
+  (63 from story mission m3100, 178 more from m3400) and 57 met while a mission loads, found in the
+  system library libsre (SPURS kernels 1-3). A first mission no longer runs them slowly (fights at 17-23 fps until the
   translation after the session).
 
 ## 0.1.5 (2026-12-25)

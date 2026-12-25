@@ -1972,3 +1972,13 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
 - gen_spu_manifest.py on spu_cache + the 57: 5162 records, 0 not found, --verify 5162 equal; the
   manifest gets 57 lines, nothing else changes.
 
+## 2026-12-25: more missions headless with --spu-collect: 178 records from m3400
+- local/diag/m3530/mission.ps1 (Sortie > Story > area > map cursor by the DIAG stick command, a copy
+  of the game built with local/diag/m3530/ctl_stick.patch): m3100 (area 1) recorded nothing new;
+  m3400 (area 5, Europe) recorded 178 records at the start of its load (DLSpursManagerCellSpursKernel1
+  52, Kernel2 1, Kernel3 125; LS 0x7c00..0x3e230), loaded and played (the collection fix holds).
+  Areas 2, 4 and 6 missed their mission (cursor timing); area 7 has no story mission open.
+- All 57 needles of the 178 are in EBOOT.elf. gen_spu_manifest.py: 5340 records, 0 not found,
+  --verify 5340 equal; the manifest gets 178 lines.
+- Map cursor speed with the stick fully pushed: ~0.30 px/ms across, ~0.39 px/ms up/down (1280x720).
+
