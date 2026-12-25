@@ -1843,9 +1843,33 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   (setup.cpp hashes it), so this concerned only this checkout.
 - The vblank still caps at 60: display.cpp target_fps() runs at 60 outside missions and nothing
   calls gameplay_started() since frame_policy.cpp went in 5710a71 (2026-11-21). So the Uncapped
-  and 120/144 settings act as 60 in missions too. Not fixed here (a separate bug).
-- Run 20261225-110214 on m3330: 20-58 fps (median 36), game speed 1.000 except 0.81-0.99 while
-  the scene ran at ~20-25 fps. Skin checks: +18.2% paired, 1.8 sigma, 5 pairs; other programs 22%,
+  and 120/144 settings acted as 60 in missions too. Fixed the same day (below).
+- Run 20261225-110214 on m3330: 20-58 fps (median 36), game speed 1.000 in combat (the 0.81-0.99
+  windows are before the sortie: see "game speed" below). Skin checks: +18.2% paired, 1.8 sigma, 5 pairs; other programs 22%,
   and the scene falls from 58 to 23 fps during the run while "on" leads every pair. Dropped for
   good (three A/Bs: +1.8% / 1.4 sigma, +3.6% / 0.6, +18.2% / 1.8).
 - Rule from now on (perf-roadmap.md): FPS measurements without the frame cap.
+
+## 2026-12-25: skin checks kept; settings above 60 in missions; game speed; branches
+- Skin checks: kept on by default as a safe change without 2 sigma (the user's decision):
+  bit-exact, --edge-selftest 0 differ with and without ACVD_SKIN_FASTCHECK=0; roadmap v0.3-9.
+- Mission marker: frame_policy.cpp (from the ACFA port) keyed on FcsManager and *SortieScene; in
+  this game Ac4SortieScene lives ~2 s at the sortie and there is no FcsManager. The thread
+  CollisionSystem lives from the sortie to the debriefing (4 sorties in run 20261225-094357;
+  ActivateGraphics, RAYCAST and "AI and PATH" too). ppu_thread.cpp now calls
+  gameplay_started()/stopped() on its start/exit. Run 20261225-111553 (m3330, --fps uncapped,
+  ACVD_VSYNC_FORCE=1): "mission started: frame rate target uncapped", menus 60 fps, the mission
+  62-74 fps, 0 errors. The script's retire did not open the menu there, so the exit side was not
+  seen in that run (it is the same thread's exit, logged in every earlier sortie).
+- Game speed (the frame_dt hook's 5 s windows): the logs at 30 steps/s have none (the hook was
+  not in that generated code), so there is no direct 30 / 60 comparison. In both 60 steps/s
+  logs (-110214, -111553) game speed is 1.000 in combat except single windows (0.94-0.95) with
+  one 350 ms frame; the 0.81-0.94 stretch is before the sortie (briefing and map loading,
+  ~225-295 s), each window holding a 270-610 ms frame. The step is the elapsed time, capped at
+  6 frames (100 ms; "clamp above 600 frames -> x6"), so a long frame loses its time beyond
+  100 ms at 30 and at 60 steps/s alike: loading stalls, not the 60 Hz mode. The launcher's 60 Hz
+  caption and the README stay as they are.
+- Branches: perf/spu-gpr-locals (25 of 26 commits in main; the B' experiment is
+  local/diag/Bprime_gpr_locals.patch and the 2026-12-11 notes) and pr2-publish-60fps (identical
+  to the open PR #2 head a834c83 on GitHub; its clean worktree local/wt/pr2 removed) deleted;
+  both kept in local/backup/branches_spu-gpr-locals_pr2-publish-60fps_20261225.bundle.
