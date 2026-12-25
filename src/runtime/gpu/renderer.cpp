@@ -1423,7 +1423,11 @@ u64 texture_key(const gpu::TexDesc& t) {
 }
 
 // `key` and `size` are texture_key(t) and gpu::texture_size(t), computed once per descriptor change.
+// Whether the last texture_view() returned a texture from guest memory (not a rendered surface,
+// a cube built from surfaces or a depth copy): only those get the player's anisotropic filtering.
+bool g_view_from_memory = false;
 ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale, u64 key, u32 size) {
+  g_view_from_memory = false;
   scale[0] = t.width ? 1.0f / float(t.width) : 1;
   scale[1] = t.height ? 1.0f / float(t.height) : 1;
   scale[2] = t.depth ? 1.0f / float(t.depth) : 1;
@@ -1441,6 +1445,7 @@ ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale, u64 
     warn_once("tex-fmt-" + std::to_string(t.format), "texture format 0x" + ac4::strprintf("%02x", t.format) + " not supported");
     return nullptr;
   }
+  g_view_from_memory = true;  // every return below is the guest texture's own view (or none)
   TexEntry& e = g_tex[key];
   e.last_used = g_frame;
   collect_writes();
@@ -1537,6 +1542,32 @@ bool depth_compare(const gpu::TexDesc& t) {
   u32 zfunc = t.address >> 28;
   return g_depth_compare && t.format >= 0x90 && t.format <= 0x93 && zfunc != 0 && zfunc != 7 && !((t.control0 >> 2) & 1) && !t.cubemap &&
          t.dim == 2;
+}
+
+// The player's anisotropic filtering (settings.ini [display] anisotropy; 0 = off): read once.
+int player_aniso() {
+  static const int v = [] {
+    const char* e = std::getenv("ACVD_ANISO");  // development override (0, 2, 4, 8, 16)
+    int a = e && *e ? std::atoi(e) : settings::display().anisotropy;
+    return a == 2 || a == 4 || a == 8 || a == 16 ? a : 0;
+  }();
+  return v;
+}
+
+// The anisotropic variant of a texture's sampler, or none: only for mipmapped textures sampled
+// linearly in both directions with more than one level, normalized coordinates and no depth
+// compare. The game's own anisotropy is kept where it asks for more.
+bool aniso_desc(const gpu::TexDesc& t, D3D11_SAMPLER_DESC* sd) {
+  const int want = player_aniso();
+  if (!want || t.mips < 2 || t.unnormalized || depth_compare(t) || t.dim == 1 || t.dim == 3) return false;
+  u32 minf = (t.filter >> 16) & 7, magf = (t.filter >> 24) & 7;
+  bool min_lin = minf == 2 || minf == 4 || minf == 6 || minf == 7, mag_lin = magf != 1;
+  bool mips = minf >= 3 && minf <= 6;
+  if (!mips || !min_lin || !mag_lin) return false;
+  if (sd->Filter == D3D11_FILTER_ANISOTROPIC && sd->MaxAnisotropy >= UINT(want)) return false;
+  sd->Filter = D3D11_FILTER_ANISOTROPIC;
+  sd->MaxAnisotropy = UINT(want);
+  return true;
 }
 
 D3D11_SAMPLER_DESC sampler_desc(const gpu::TexDesc& t) {
@@ -2452,6 +2483,7 @@ void flush_draw() {
   static u64 tex_key[16];
   static u32 tex_size[16];
   static ID3D11SamplerState* tex_smp[16];
+  static ID3D11SamplerState* tex_smp_af[16];  // the player's anisotropic variant (aniso_desc), or none
   for (u32 u = 0; u < 16; ++u) {
     u32 now[9];
     std::memcpy(now, &g.regs[(0x1A00 + 0x20 * u) >> 2], 32);
@@ -2462,10 +2494,13 @@ void flush_draw() {
       if (tex[u].enabled) {
         tex_key[u] = texture_key(tex[u]);
         tex_size[u] = gpu::texture_size(tex[u]);
-        tex_smp[u] = sampler_state(sampler_desc(tex[u]));
+        D3D11_SAMPLER_DESC sd = sampler_desc(tex[u]);
+        tex_smp[u] = sampler_state(sd);
+        tex_smp_af[u] = aniso_desc(tex[u], &sd) ? sampler_state(sd) : nullptr;
       } else {
         tex_size[u] = 0;
         tex_smp[u] = nullptr;
+        tex_smp_af[u] = nullptr;
       }
     }
     if (!tex[u].enabled) {
@@ -2592,6 +2627,7 @@ void flush_draw() {
     srvs[u] = memo_tex ? texture_view(tex[u], fst.tex_scale[u], tex_key[u], tex_size[u])
                        : texture_view(tex[u], fst.tex_scale[u], texture_key(tex[u]), gpu::texture_size(tex[u]));
     smps[u] = memo_tex && tex_smp[u] ? tex_smp[u] : sampler_state(sampler_desc(tex[u]));
+    if (tex_smp_af[u] && g_view_from_memory && srvs[u]) smps[u] = tex_smp_af[u];  // guest textures only, not surfaces
     for (u32 i = 0; i < t.count; ++i)
       if (t.color[i]->srv == srvs[u]) srvs[u] = feedback_copy(t.color[i]);  // reads see the target before this draw
     if (t.depth && srvs[u] && t.depth->srv == srvs[u]) srvs[u] = feedback_copy(t.depth);

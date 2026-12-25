@@ -66,6 +66,7 @@ enum Id {
   kMenuScale = 300,    // + index into g_scale_items
   kMenuMonitor = 320,  // + index into g_monitor_items
   kMenuPreset = 340,   // + index into kPresets
+  kMenuAniso = 350,    // + index into ac4::settings::kAnisoChoices
   kMenuSavesOpen = 360, kMenuSavesBackup, kMenuSavesRestore,
   kMenuSafePlay = 370, kMenuResetSettings,
   kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys, kMenuSim60,
@@ -1260,11 +1261,18 @@ void more_menu() {
     std::wstring t = std::to_wstring(pct) + L" %" + (pct == 100 ? L" (the output resolution)" : L"");
     AppendMenuW(scale, MF_STRING | (pct == d.render_scale ? MF_CHECKED : 0), kMenuScale + i, t.c_str());
   }
+  HMENU aniso = CreatePopupMenu();
+  for (size_t i = 0; i < std::size(ac4::settings::kAnisoChoices); ++i) {
+    const int a = ac4::settings::kAnisoChoices[i];
+    std::wstring t = a ? std::to_wstring(a) + L"x" : std::wstring(L"Off (as on the console)");
+    AppendMenuW(aniso, MF_STRING | (a == d.anisotropy ? MF_CHECKED : 0), kMenuAniso + i, t.c_str());
+  }
   HMENU presets = CreatePopupMenu();
   for (size_t i = 0; i < std::size(kPresets); ++i) AppendMenuW(presets, MF_STRING, kMenuPreset + i, kPresets[i].name);
   HMENU m = CreatePopupMenu();
   UINT set_flags = MF_POPUP | (data && !playing ? 0 : MF_GRAYED);
   AppendMenuW(m, set_flags, UINT_PTR(scale), L"Render scale");
+  AppendMenuW(m, set_flags, UINT_PTR(aniso), L"Anisotropic filtering");
   g_monitor_items = monitors();
   if (g_monitor_items.size() > 1) {
     HMENU mon = CreatePopupMenu();
@@ -1402,6 +1410,11 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (id >= kMenuScale && id < kMenuScale + int(g_scale_items.size())) {
         int pct = g_scale_items[size_t(id - kMenuScale)];
         edit_settings([&](ac4::Ini& ini) { ini.set("display", "render_scale", std::to_string(pct)); });
+        return 0;
+      }
+      if (id >= kMenuAniso && id < kMenuAniso + int(std::size(ac4::settings::kAnisoChoices))) {
+        const int a = ac4::settings::kAnisoChoices[id - kMenuAniso];
+        edit_settings([&](ac4::Ini& ini) { ini.set("display", "anisotropy", a ? std::to_string(a) : std::string("off")); });
         return 0;
       }
       if (id >= kMenuMonitor && id < kMenuMonitor + int(g_monitor_items.size())) {

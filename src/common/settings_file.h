@@ -35,7 +35,12 @@ struct Display {
   // screen) times this percentage: 100 = the output's own pixels.
   int render_scale = 100;
   std::string monitor;  // fullscreen / borderless / the window's monitor: its device name ("" = the primary)
+  // Anisotropic filtering forced on the game's own mipmapped textures: 0 = off (the game's own
+  // choice, as on the console), else 2, 4, 8 or 16. Render targets and point-sampled or
+  // unmipmapped textures are left as they are.
+  int anisotropy = 0;
 };
+constexpr int kAnisoChoices[] = {0, 2, 4, 8, 16};
 constexpr int kRenderScaleMin = 50, kRenderScaleMax = 200;
 Display read_display(const Ini& ini);
 void write_display(Ini& ini, const Display& d);
