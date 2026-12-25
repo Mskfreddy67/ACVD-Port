@@ -118,7 +118,9 @@ if(ACVD_GEN_SRC)
   endif()
   add_library(acvd_spu_gen STATIC ${ACVD_SPU_GEN_SRC})
   target_include_directories(acvd_spu_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_compile_options(acvd_spu_gen PRIVATE -O2 ${AC4_CPU_FLAGS} -fno-strict-aliasing -w)
+  # -frounding-math: no constant folding of FA/FM under round-to-nearest (the SPU threads run with
+  # MXCSR round-to-zero). From the upstream PR (WhoseverPainter, publish-60fps).
+  target_compile_options(acvd_spu_gen PRIVATE -O2 ${AC4_CPU_FLAGS} -fno-strict-aliasing -frounding-math -w)
   add_library(ac4_spu_gen ALIAS acvd_spu_gen)
 
   add_executable(acvd ${ACVD_RT_SRC} ${AC4_UTF8_RC} src/runtime/game.rc)
