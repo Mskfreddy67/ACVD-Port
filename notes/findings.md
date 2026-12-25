@@ -1790,3 +1790,27 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   after the scene starts (278 / 609 ms), on loading. So no stall came from play itself.
 - 0 errors in both logs, the screenshots look right, --edge-selftest and --fmod-selftest 0 differ. Without the
   archives --warm-shaders says so and returns 1; the launcher goes on. The launcher itself was not run.
+
+## 2026-12-25: heavy maps (m3200, m3330): where the frame goes; shorter skin checks (dropped)
+- User's 0.1.2 runs, per map (all logs): m3300 18.0, m3330 18.3 -> 23.7 on 0.1.2, m3730 18.7,
+  m3200 19.9 -> 23.4, m3700 20.0 ... m3210 29.9 fps. Scripted headless route on a copy of the
+  user's save (local/diag/perf_tools/m3200_run.ps1, save_user_20261225; m3200_stats.py): Story,
+  area 3, mission 06-5 ("Next") loads m3200; ~75 s of scripted combat until the debriefing,
+  22.7-24.9 fps mean.
+- Profile (local/diag/m3200_profile_diag.patch: jq_native step/idle timers + the K0 sampler),
+  12 combat windows: job threads compute 59% of their time, asleep 33%, but asleep with jobs
+  queued (start window full) only 3-9%; kernel 0 waits for room in the queue 24%, TrySync 7%,
+  channels 6%, the rest (~62%) its own work (0x54xx ring/handlers, 0x60c0, 0xa8xx-0xa9xx, 0x37b0).
+  So most of the frame waits on kernel 0's own work; the job code limits only while the queue is
+  full. Runner step time: skin (0xfc60) 35%, cull 14.5%, +0x69F0 14%, transform 11%, decompress 8%.
+- In-game skin counters: ~30M vertexes/s; vertex loop 62%, normalizing 38% of skin; 1.4% of the
+  vertex pairs take the narrow (SPU arithmetic) path. The tangent table of some meshes holds
+  garbage (random bits): a magnitude bound on the inputs sent 2.5x more pairs to the narrow path
+  in the real call (dropped at once).
+- Shorter checks, bit-exact: in skin an exponent-255 input or step always reaches the result
+  (each step is the next one's addend), so the three results stand for all twelve values; in
+  normalize8 d2 stands for all eight. Real calls 8-10% faster; arena paired A/B (ACVD_AB_SCOPE=
+  skinchk, 18 pairs, other programs 5-8%) +1.8%, 1.4 sigma: below the bar, reverted
+  (local/diag/skin_shorter_overflow_checks_ab.patch). The arena is at 28-29 fps, close to the
+  cap: small gains need a heavy map to show.
+- Next for heavy maps: kernel 0's own work (the dispatcher's ring and command handlers).
