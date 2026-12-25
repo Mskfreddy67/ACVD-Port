@@ -5,6 +5,10 @@
 - A mission could hang on NOW LOADING while the game recorded SPU code (the launcher always plays
   with that on): the mission jobs' code, loaded again and again, was analysed anew at every load.
   Now a piece already recorded is recognised by its first block before anything else is done.
+- The SPU code of the game's mission jobs (SPURS kernels 1-3, LS 0x7c00..0xa270: 63 records) is in
+  data/spu_manifest.txt: Set up translates it before the first mission. Before, a first mission ran
+  it in the interpreter from its start (fps down to 17-23 in fights) until the translation after the
+  session.
 
 ## 0.1.5 (2026-12-25)
 
