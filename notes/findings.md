@@ -1964,3 +1964,11 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
 - Not known: whether other missions or modes run more SPU code that is not in the manifest. The
   launcher's question after a session shows them; add them the same way.
 
+## 2026-12-25: 57 more mission records are in libsre.elf; added to the manifest
+- The user's m3530 session recorded 57 records not in the manifest (DLSpursManagerCellSpursKernel1/2,
+  LS 0x00a00..0x0469c, at the start of a mission load). None of their 54 needles is in eboot.elf;
+  all 54 are in lle/libsre.elf (already a manifest source; raw search of local/game and
+  local/decrypted, local/diag/spu_runtime/m3530).
+- gen_spu_manifest.py on spu_cache + the 57: 5162 records, 0 not found, --verify 5162 equal; the
+  manifest gets 57 lines, nothing else changes.
+
