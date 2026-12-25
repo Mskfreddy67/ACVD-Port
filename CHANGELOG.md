@@ -1,14 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.1.6 (2026-12-25)
 
-- A mission could hang on NOW LOADING while the game recorded SPU code (the launcher always plays
-  with that on): the mission jobs' code, loaded again and again, was analysed anew at every load.
-  Now a piece already recorded is recognised by its first block before anything else is done.
-- The SPU code of the game's mission jobs (SPURS kernels 1-3, LS 0x7c00..0xa270: 63 records) is in
-  data/spu_manifest.txt: Set up translates it before the first mission. Before, a first mission ran
-  it in the interpreter from its start (fps down to 17-23 in fights) until the translation after the
-  session.
+After the update press Set up once: it rebuilds what changed.
+
+Fixed
+- A mission could hang on NOW LOADING, most likely in the first session (the launcher plays with
+  the recording of new SPU code on). The mission jobs' code, loaded again and again, was analysed
+  anew at every load before the game checked whether it was already recorded, and the load never
+  finished (seen with story mission 06-5). A piece already recorded is now recognised at once.
+  Checked on a copy of the author's save: hung before; loads, plays and reaches the Mission Report
+  after.
+
+Controls
+- Workshop / Garage: hold the right mouse button and move the mouse to turn the camera around the
+  AC (as with the middle button or I / J / K / L). A right click without movement is still "back",
+  sent when the button is let go.
+
+Launcher
+- The question after a session ("translate the SPU code met in play?") counts only pieces not yet
+  translated; before it gave the total of all recorded pieces.
+- The SPU code of the game's mission jobs (63 pieces, found in EBOOT.elf) is translated by Set up:
+  a first mission no longer runs it slowly (fights at 17-23 fps until the translation after the
+  session).
 
 ## 0.1.5 (2026-12-25)
 
