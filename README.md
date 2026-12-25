@@ -155,7 +155,8 @@ controls below are confirmed, except the mouse in the menus (checked in scripted
 | Recon unit, scan mode | F, V | confirmed |
 | Pause, select | Tab or Escape, Enter | confirmed |
 | Menus: confirm, back; choose a mission | Enter / Space, Escape / Backspace; keys | confirmed |
-| Menus with the mouse: move the cursor, confirm, back | move the mouse or turn the wheel; left button; right button. Middle button held: turn the view | scripted runs only |
+| Menus with the mouse: move the cursor, confirm, back | move the mouse or turn the wheel; left button; right button (a click) | scripted runs only |
+| Workshop / Garage: turn the camera around the AC | hold the right or the middle mouse button and move the mouse; or I / J / K / L (Num 8 / 4 / 5 / 6) | right button: scripted runs only |
 | Gamepad | | not tested |
 
 ## Known problems

@@ -104,7 +104,9 @@ std::chrono::steady_clock::time_point g_mouse_read;
 // In the game's menus (scene_started) the mouse drives the cursor instead: every kMenuStep counts of
 // movement are one step, a short push of the left stick (the menus and the sortie map both take it),
 // the wheel steps up and down, the left button is CROSS and the right one CIRCLE. With the middle
-// button held the mouse is the right stick, as in missions (turns the AC in the Workshop).
+// button held the mouse is the right stick, as in missions (turns the AC in the Workshop). So it is
+// with the right button held and moved (a drag): a right click without movement is still CIRCLE,
+// sent when the button is let go.
 // ACVD_MENU_MOUSE=0: the mouse as in missions, as before.
 std::atomic<bool> g_menu_scene{true};
 constexpr double kMenuStep = 120.0;
@@ -114,6 +116,14 @@ struct MenuMouse {
   int sx = 0, sy = 0;    // the push in progress
   std::chrono::steady_clock::time_point moved, push_end, gap_end;
 } g_menu_mouse;
+// The right button in the menus: held since, moved how far while held (counts), dragging (the mouse
+// turns the view), and until when a CIRCLE from a click is held.
+constexpr double kRightDrag = 30.0;
+struct RightButton {
+  bool held = false, drag = false;
+  double moved = 0;
+  std::chrono::steady_clock::time_point circle_until;
+} g_right;
 
 void menu_mouse(double dx, double dy, std::chrono::steady_clock::time_point now) {
   MenuMouse& m = g_menu_mouse;
@@ -395,10 +405,11 @@ PadOut sample(bool deliver) {
     apply(PadElem{true, k.kind, k.bit, k.axis, k.positive});
   }
 
-  const bool menu_look = in_menu && down(kMouse + 2);
+  if (!in_menu) g_right = {};
+  bool menu_look = in_menu && (down(kMouse + 2) || g_right.drag);
   if (in_menu) {
     if (down(kMouse)) o.d2 |= CROSS;
-    if (down(kMouse + 1)) o.d2 |= CIRCLE;
+    if (now < g_right.circle_until) o.d2 |= CIRCLE;
     if (down(kWheelUp)) o.d1 |= UP;
     if (down(kWheelDown)) o.d1 |= DOWN;
   }
@@ -415,6 +426,22 @@ PadOut sample(bool deliver) {
     input_mouse_take(&dx, &dy);
     const double dt = std::clamp(std::chrono::duration<double>(now - g_mouse_read).count(), 0.004, 0.25);
     g_mouse_read = now;
+    if (in_menu) {
+      // Right button: a drag turns the view; a click (let go before kRightDrag counts of movement,
+      // or pressed and let go between two reads) is CIRCLE.
+      const bool held = input_mouse_button(1), tapped = ((mouse_tap >> 1) & 1) != 0;
+      RightButton& rb = g_right;
+      if (held) {
+        if (!rb.held) rb = {true, false, 0, rb.circle_until};
+        rb.moved += std::abs(double(dx)) + std::abs(double(dy));
+        if (rb.moved >= kRightDrag) rb.drag = true;
+      } else {
+        if ((rb.held || tapped) && !rb.drag) rb.circle_until = now + std::chrono::milliseconds(120);
+        rb.held = rb.drag = false;
+      }
+      menu_look = down(kMouse + 2) || rb.drag;
+      if (rb.held && !rb.drag) dx = dy = 0;  // not a step of the cursor while it may still become a drag
+    }
     if (in_menu && !menu_look) {
       g_mouse_rx = g_mouse_ry = 0;
       const bool c = input_mouse_captured();
