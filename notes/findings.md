@@ -1833,3 +1833,19 @@ acv_hook_edge_alloc_gate / ring_wait in acv_edge_hooks.c. Same engine; VD's addr
   wall time is outside the ring commands (at the cap kernel 0 mostly waits for the next frame).
   No handler with a large reserve: a native c35 would save at most ~6% of kernel 0 time, the
   K0-ring about 10%; both likely below +3% FPS. Measuring them needs a scene below the cap.
+
+## 2026-12-25: measuring without the frame cap; skin checks, third A/B; FPS stage closed
+- The first uncapped run (ACVD_VSYNC_FORCE=1, --fps uncapped) stayed at 30 fps with no "sim]"
+  lines: local/gen/ppu was generated on 2026-12-09, before the vsync_set / frame_dt hooks entered
+  data/ppu_hooks.txt (2026-12-14/19). Regenerated with acvd-recomp emit (the launcher's
+  "Translating" step, 1.5 min; 2 files changed: ppu_gen_026, ppu_gen_230; the old copy is in
+  local/backup/gen_ppu_20261209). Players' installs regenerate when the hooks file changes
+  (setup.cpp hashes it), so this concerned only this checkout.
+- The vblank still caps at 60: display.cpp target_fps() runs at 60 outside missions and nothing
+  calls gameplay_started() since frame_policy.cpp went in 5710a71 (2026-11-21). So the Uncapped
+  and 120/144 settings act as 60 in missions too. Not fixed here (a separate bug).
+- Run 20261225-110214 on m3330: 20-58 fps (median 36), game speed 1.000 except 0.81-0.99 while
+  the scene ran at ~20-25 fps. Skin checks: +18.2% paired, 1.8 sigma, 5 pairs; other programs 22%,
+  and the scene falls from 58 to 23 fps during the run while "on" leads every pair. Dropped for
+  good (three A/Bs: +1.8% / 1.4 sigma, +3.6% / 0.6, +18.2% / 1.8).
+- Rule from now on (perf-roadmap.md): FPS measurements without the frame cap.

@@ -11,6 +11,11 @@ runtime (ps3recomp), so only ideas and algorithms carry over, not code (MIT, wit
 
 Rules: CLAUDE.md, "FPS work". One step at a time, in this order; none skipped, none merged.
 Keep criterion (the user's, 2026-12-12): small changes at least +3% and 2 sigma; large ones at least +8%.
+FPS measurements run without the frame cap (the user's, 2026-12-25): the game at 60 steps/s
+(ACVD_VSYNC_FORCE=1) and the frame rate limit Uncapped (--fps uncapped), in the diagnostic run only,
+never in the defaults; check that the scene stays above 30 fps and the log's "game speed" is 1.000.
+At the 30 fps cap a faster frame does not show (v0.3-6, v0.3-7). Example:
+local/diag/perf_tools/m3330_run.ps1 -Extra '--fps','uncapped' -Env @{ ACVD_VSYNC_FORCE = '1'; ... }
 Step 7 waits: it is taken only if the cheaper steps found by the profile before it (findings.md,
 "profile before roadmap step 7") do not reach 30 fps.
 
@@ -74,6 +79,7 @@ Step 7 waits: it is taken only if the cheaper steps found by the profile before 
 | v0.3-5 | idle SPURS kernels 1-3 sleep until their own reserved line is written (ACVD_IDLE_SLEEP, on by default) | kept | 24.9 | 27.0 | +8.6% paired (19 pairs in 3 arena runs, +2.14 +- 0.31 fps, 6.9 sigma) | this commit | Runs 20261223-170618 / -171339 / -172044 (other programs 10 / 10 / 24% CPU): +6.8 / +6.8 / +12.7%. Kernels 1-3 use 12% of a core instead of ~130%, the game 55% of the machine instead of 62%. ~5000 wakes/s by the line, ~130/s by time. v0.2-7 did not work because any line write woke them, and every write of kernel 0 then made a wake system call; now writers compare the address with 4 slots |
 | v0.3-6 | shorter overflow checks in the native SkinVertexes (3 results instead of 12 values per vertex pair) and normalize8 (d2 instead of 8 values); bit-exact (--edge-selftest 0 differ) | dropped | 28.16 | 28.68 | +1.8% paired (18 pairs in 3 arena runs, +0.51 +- 0.35 fps, 1.4 sigma) | local/diag/skin_shorter_overflow_checks_ab.patch | Skin 8-10% faster on the two real calls (43.0k -> 38.6k, 11.75k -> 10.76k ticks, best of 20000, pinned P-core). Runs 20261225-091800 / -092510 / -093212, other programs 5-8% CPU: -1.2 / +2.6 / +3.5%. Below 3% + 2 sigma: reverted. The arena now runs at 28-29 fps, near the 30 fps cap, so it hides small gains; heavy maps (m3200, m3330: ~23 fps) are limited by kernel 0 (notes/findings.md, 2026-12-25) |
 | v0.3-7 | m3330 (Story 02 "Trickster"): skin checks A/B again + K0 command histogram with waits split off | skin dropped for good; diagnosis | 27.86 | 28.86 | skin +3.6%, 0.6 sigma (5 pairs; the scripted scene sits at the 30 fps cap most of the time) | local/diag/k0_cmd_own_wait_hist_diag.patch | Run 20261225-103319, other programs 8%. Kernel 0: ring fetch (iterate) 9.7%, commands 53% of which waiting for the queue / TrySync 33.4%; own work by command: c35 (job batches) 8.1% (~4 us each, ~20k/s), c21 2.6%, c19 2.1%, c34 1.6%, c12 1.5%, the rest < 1%. No single handler holds a large reserve: a native c35 would save at most ~6% of kernel 0 time; the K0-ring (iterate) ~10% |
+| v0.3-8 | m3330 without the frame cap (60 steps/s + uncapped): skin checks A/B a third time | dropped for good | 37.38 | 44.20 | +18.2% paired but 1.8 sigma (5 pairs, 22% other programs; the scene runs 58 -> 23 fps over the run and "on" always leads each pair, so the trend favours it) | local/diag/skin_shorter_overflow_checks_ab.patch | Run 20261225-110214: uncapped works (20-58 fps, median 36), game speed 1.000 except 0.81-0.99 in the slowest stretch (~20-25 fps). Needed regenerated PPU code: local/gen/ppu dated 2026-12-09 lacked the vsync_set / frame_dt hooks, so ACVD_VSYNC_FORCE did nothing in this local build. FPS stage closed |
 
 Baseline: arena ~8.7 fps (2026-12-11, before step 1).
 
