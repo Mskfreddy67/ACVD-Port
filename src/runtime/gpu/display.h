@@ -25,7 +25,7 @@ void wait_next_vblank();
 // open (the system movie player's A/V sync fails above 60 Hz).
 void movie_started();
 void movie_stopped();
-// A mission started / ended (game/frame_policy.cpp): the configured frame rate applies in
+// A mission started / ended (ppu_thread.cpp: the game's CollisionSystem thread): the configured frame rate applies in
 // missions; outside them the vblank runs at up to 60 Hz.
 void gameplay_started();
 void gameplay_stopped();

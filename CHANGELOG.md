@@ -7,6 +7,10 @@ Performance
   results instead of all twelve intermediate values: the same output (bit-exact in the self-test),
   the function 8-10% faster. `ACVD_SKIN_FASTCHECK=0` brings back the full checks.
 
+Fixes
+- The frame rate settings above 60 (120, 144, Uncapped, a faster display's refresh) work in missions
+  again: the port did not notice that a mission had started, so the game stayed at 60 there too.
+
 ## 0.1.2 (2026-12-24)
 
 After the update press Set up once: it rebuilds what changed.

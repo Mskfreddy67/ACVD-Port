@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ppu/ppu_recomp.h"
+#include "runtime/gpu/display.h"
 #include "runtime/hle.h"
 #include "runtime/input.h"
 #include "runtime/log.h"
@@ -19,6 +20,10 @@
 
 namespace rt {
 namespace {
+// The game's collision thread lives exactly while a mission (or the arena) runs: from the sortie
+// to the debriefing (runs 20261225-094357, -110214). The configured frame rate applies only then
+// (gpu/display.cpp: outside missions the vblank stays at up to 60 Hz; some menu fades count frames).
+constexpr const char* kMissionThread = "CollisionSystem";
 
 thread_local PpuThread* t_cur = nullptr;
 std::mutex g_mu;
@@ -61,6 +66,7 @@ DWORD WINAPI thread_main(LPVOID p) {
   }
   t->cv.notify_all();
   LOG_I("thread", "thread 0x%x '%s' exited (status 0x%llx)", t->id, t->name.c_str(), (unsigned long long)status);
+  if (t->name == kMissionThread) gpu::display::gameplay_stopped();
   if (t->tls_block) tls_free(t->tls_block);
   return 0;
 }
@@ -264,6 +270,7 @@ s32 thread_start(u32 id) {
   LOG_I("thread", "thread 0x%x '%s' started (entry opd 0x%x, prio %d, stack 0x%x+0x%x, tls 0x%x)", t->id, t->name.c_str(),
         t->entry_opd, t->prio, t->stack_addr, t->stack_size, t->tls_block);
   input_thread_started(t->name);  // anchors for scripted input
+  if (t->name == kMissionThread) gpu::display::gameplay_started();
   if (handoff) {
     std::unique_lock lk(t->mu);
     if (!t->cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return !t->handoff.load(); })) {

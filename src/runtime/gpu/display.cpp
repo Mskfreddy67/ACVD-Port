@@ -38,7 +38,7 @@ std::atomic<bool> g_locked{false};  // the last vblank came from the display (el
 // opening movie at 120 Hz decoded 4 pictures and stopped; 75 Hz started 13 s late), and the
 // movies are 30 fps: while one plays, the vblank runs at 60 Hz.
 std::atomic<int> g_movies{0};
-std::atomic<int> g_gameplay{0};  // missions running (frame_policy.cpp)
+std::atomic<int> g_gameplay{0};  // missions running (ppu_thread.cpp)
 
 // The game's frame rate target: --fps N (default 60), the display's refresh (--fps display) or
 // uncapped (a vblank every millisecond: the game's own work sets the rate). The game advances its
