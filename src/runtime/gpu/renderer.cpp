@@ -1302,6 +1302,7 @@ void stretch_copy(Surface* from, Surface* to) {
 void update_render_scale() {
   int w = 0, h = 0;
   gpu::window_client_size(&w, &h);
+  if (cfg().headless) w = 1280, h = 720;  // no window: the console's output (tests of the render scale)
   if (w <= 0 || h <= 0) return;  // minimized: keep the scale
   int pct = cfg().render_scale ? cfg().render_scale : settings::display().render_scale;
   float fit_h = std::min(float(h), float(w) * 9.0f / 16.0f);
