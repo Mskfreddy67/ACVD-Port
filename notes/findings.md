@@ -2120,3 +2120,17 @@ What is known (edge_native.cpp, jq_native.cpp, earlier notes); the open points a
    the skinned jobs, and check whether normals and tangents are converted from the skinned
    tables and in what format; if they are packed without the bone index, the side stream is
    mandatory.
+
+## 2026-12-26: FIFO idle and the last skin reserve (code reading only); FPS work paused
+- FIFO idle (rsx_core.cpp fifo_thread) is counted in exactly two places: GET == PUT (nothing new
+  from the PPU / kernel 0) and a jump to itself (the slot an SPU job has not yet written its
+  command block over). Both are the FIFO waiting for its producers, which are the frame's limit
+  (the job threads, then kernel 0); it is not work the FIFO could do. The wait spins 64 pauses,
+  then sleeps 20 us on a high-resolution timer; spinning longer takes a core from the job threads
+  (why the sleep went in), and a late wake mid-frame is absorbed by the FIFO's 10-15 ms of slack.
+  No cheap change shortens the frame there.
+- Skin: the shorter overflow checks are already in (907d35b); normalizing inside the skinning
+  loop was tried on 2026-12-17 and was ~30% slower (local/diag/skin_fuse.patch); note_ls_write is
+  ~1-2% of skin. Nothing left at 2-4% that is bit-exact and cheap.
+- So the remaining reserve is in large changes only (GPU hybrid skinning, native kernel 0
+  handlers, +0x69F0); the user paused the FPS work here (2026-12-26).
