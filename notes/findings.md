@@ -2074,3 +2074,49 @@ given LS base; cmpjobs.py / cmpelf.py compare with the manifest's ranges).
   waits for them), kernel 0's own work (ceiling ~33 fps if the jobs cost nothing), and the FIFO
   thread (~26-30 fps if it never waited). 30 fps in these fights needs the job code ~30% cheaper
   and then kernel 0 and the FIFO trimmed as well; no single step gets there.
+
+## 2026-12-26: SkinVertexes on the GPU? (analysis only, no code)
+What is known (edge_native.cpp, jq_native.cpp, earlier notes); the open points are marked.
+1. Where skinning goes. The Edge job decompresses the vertexes into uniform tables in LS
+   (DecompressVertexes), skins them in place (SkinVertexes: one bone per vertex, the bone index
+   in byte 3 of the normal row, 3x4 matrices DMA'd into LS with the job's input list; position,
+   normal, tangent; then normal and tangent normalized), transforms the skinned positions to
+   screen space (TransformVertexesForCull) and culls triangles on them (cull loop: area, winding,
+   clip flags), then takes space in the output ring (ring transaction at +0x9b28, the native
+   runner keeps those in push order), converts and DMAs the kept vertexes and indexes there
+   and writes the RSX command block (vertex array offsets into that space, the indexed draw).
+   The RSX only ever sees the skinned, converted stream; our FIFO reads it from guest memory at
+   draw time (in the m3200 fight ~2100 draws per frame, ~11 MiB of vertex data uploaded per
+   frame, 0 cached). Open: the output vertex format of the skinned meshes (float3 or packed
+   normals) and whether the bone index survives the conversion (probably not: it rides in the
+   normal's w).
+2. Inputs instead of results: possible only if each draw can be tied to its job. The runner knows
+   the output address of every job, so it could leave {output range -> matrices, bone indexes,
+   format} in a side table that the FIFO looks up by the draw's vertex array offset, and the
+   translated vertex program would get a skinning prologue (shader variants, attribute mapping
+   from the Edge stream description). The ring space is reused, so entries need a generation
+   check.
+3. What is in the way:
+   - Cull needs skinned positions on the CPU: its index output (what gets drawn, how much ring
+     space is taken) depends on them. Skipping skin for positions means culling unskinned
+     triangles (wrong) or not culling (about twice the indexes, more ring space than the game
+     sized, more upload work for the FIFO, which is already at ~25 ms per frame).
+   - So only a hybrid holds: positions skinned on the CPU (about a third of the vertex loop),
+     normal and tangent skinning and both normalizations on the GPU. Those are ~40% (vertex loop)
+     + ~38% (normalizing) of skin time, about 75-80% of it.
+   - The GPU needs per draw the matrix palette and a bone index stream: extra uploads on the FIFO
+     thread (~1000 skinned draws x tens of matrices, ~1-2 MiB per frame), which is close to its
+     own limit.
+   - Not bit-exact any more (GPU float, other rounding): the self-tests and ACVD_JQ_VERIFY no
+     longer cover it; differences show as lighting, not geometry.
+   - Order and sync: the job finishes before its command block runs (the FIFO waits on it), so the
+     side table is filled in time; the risk is reuse of the ring space and jobs with other skin
+     flavors (left to the SPU code).
+4. Gain and work: skin is 33-35% of the job code, so the hybrid takes ~25-27% off the job threads'
+   work. In the m3200 fight that moves the limit to kernel 0 (~33 fps ceiling) and the FIFO
+   (~26-30 fps, more so with the matrix uploads): expect ~21 -> 24-27 fps, not 30 by itself.
+   Work: 1-2 weeks, high risk (output formats per mesh, shader injection, side table lifetime).
+   A cheap first gate (1-2 h, diagnostic): dump the output stream description and the formats of
+   the skinned jobs, and check whether normals and tangents are converted from the skinned
+   tables and in what format; if they are packed without the bone index, the side stream is
+   mandatory.
