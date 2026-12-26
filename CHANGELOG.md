@@ -21,6 +21,11 @@ Game
   faster, the same result to the bit, checked against the original code). ACVD_EDGE_IDX=0 turns it
   off. The decoding algorithm comes from OveredV, the Armored Core V port (MIT; see
   THIRD_PARTY.md).
+- The skinning of the animated models on the job threads computes only the positions (all the
+  culling needs): the game skins its models on the GPU itself, and the normals and tangents the
+  job computed never left it. Any job that goes another way still gets them in full. What the
+  jobs send to the GPU is unchanged (checked against the original code on four scenes).
+  ACVD_SKIN_POSONLY=0 turns it off.
 
 ## 0.1.6 (2026-12-26)
 

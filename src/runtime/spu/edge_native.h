@@ -30,6 +30,12 @@ inline bool candidate(u32 pc) {
 // returned: t.pc is the link register's address. False: nothing was done, run the SPU code.
 bool call(Thread& t);
 
+// SkinVertexes for the positions only: the job runner calls skin_check before each step while
+// t.skin_pend is set; outside the code the job runs after skin when it outputs indexes only (or
+// before the interpreter takes over), the normal and tangent tables are finished first.
+bool skin_path_ok(const Thread& t);
+void skin_finish(Thread& t);
+
 // call() remembers per host thread which code it has checked, for one SPU thread. A host thread that
 // runs several SPU threads in turns (jq_native.cpp) gives each its own memory: bind it before running
 // that one. nullptr: the host thread's own.

@@ -459,6 +459,118 @@ constexpr u64 kGetterHash = 0x7205a0679ee8a62eull;
 
 inline __m128 rot1(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); }
 inline __m128 rot2(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); }
+struct Diag {
+  __m128 m0, m1, m2, t;
+};
+// m0 = (m00 m11 m22 1), m1 = (m01 m12 m20 0), m2 = (m02 m10 m21 0), t = (m03 m13 m23 0) from a
+// matrix in the diagonal layout (big-endian, as skin leaves it in LS).
+Diag diag_from_raw(const u8* m) {
+  const __m128 raw0 = load_be(m), raw1 = load_be(m + 16), raw2 = load_be(m + 32);
+  Diag d;
+  d.m0 = _mm_blend_ps(raw0, _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), 0x8);
+  d.m1 = _mm_blend_ps(raw1, _mm_setzero_ps(), 0x8);
+  d.m2 = _mm_blend_ps(raw2, _mm_setzero_ps(), 0x8);
+  d.t = _mm_setr_ps(_mm_cvtss_f32(_mm_shuffle_ps(raw0, raw0, 0xff)), _mm_cvtss_f32(_mm_shuffle_ps(raw1, raw1, 0xff)),
+                    _mm_cvtss_f32(_mm_shuffle_ps(raw2, raw2, 0xff)), 0.0f);
+  return d;
+}
+// Two vertexes with AVX (a 128-bit half each, with its own bone) only while no matrix element has
+// exponent 255.
+bool wide_ok(const Diag* d, u32 mcnt) {
+  const __m128i e4 = _mm_set1_epi32(0x7f800000);
+  __m128i any = _mm_setzero_si128();
+  for (u32 k = 0; k < mcnt; ++k)
+    for (__m128 v : {d[k].m0, d[k].m1, d[k].m2, d[k].t})
+      any = _mm_or_si128(any, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), e4), e4));
+  return _mm_testz_si128(any, any);
+}
+
+std::atomic<u64> g_skin_calls{0}, g_skin_lazy{0}, g_skin_finished{0};
+
+// The code the job runs from SkinVertexes' return to its end when it outputs indexes only: the
+// chunk entries seen in the m3200 fight (main +0x5410, transform and cull, the index decompression,
+// the index buffer size, the output ring transaction, the index DMA (+0x1350, +0x1f28), the command
+// block (+0x1650, +0x19a8) and their DMA helpers). None of it reads the normal or tangent table
+// (the vertex output, +0x14A8, is not among them). Checked by hash with the rest of the code from
+// +0x60 (the first function; the header words before it change at run time) to +0x9B70.
+constexpr u32 kPathCode = 0x60, kPathLen = 0x9b70;
+constexpr u64 kPathHash = 0xc8cc8220b02a470cull;
+const std::array<u32, kPathLen / 128>& path_bits() {
+  static const std::array<u32, kPathLen / 128> bits = [] {
+    std::array<u32, kPathLen / 128> b{};
+    for (u32 off : {0x00110, 0x00114, 0x00118, 0x00180, 0x00190, 0x00428, 0x01350, 0x01398, 0x013a0, 0x01438, 0x01460,
+                    0x01468, 0x01650, 0x016a0, 0x016b0, 0x016b8, 0x01760, 0x01910, 0x01918, 0x019a8, 0x01c4c, 0x01c54,
+                    0x01f28, 0x01f58, 0x0206c, 0x02074, 0x02118, 0x02478, 0x045e0, 0x049c0, 0x049d0, 0x04fe4, 0x0540c,
+                    0x05610, 0x0561c, 0x05644, 0x0566c, 0x05680, 0x05688, 0x056b4, 0x056e8, 0x05700, 0x05750, 0x05780,
+                    0x05ae0, 0x05c08, 0x069f0, 0x06a08, 0x06edc, 0x07ff8, 0x09160, 0x09218, 0x09228, 0x09330, 0x09398,
+                    0x099a8})
+      b[off >> 7] |= 1u << ((off >> 2) & 31);
+    return b;
+  }();
+  return bits;
+}
+
+// Skins rows 0 .. n4 of one table in place (bone index from byte 3 of the normal table's row, read
+// before the row is written): positions with the translation, normals and tangents without. Two
+// rows with AVX while nothing reaches exponent 255, otherwise those two with the SPU arithmetic;
+// each element's result is the same either way, so the tables can be done one at a time.
+template <bool kPos>
+void skin_rows(const Diag* d, bool wide, bool chk_new, const u8* N, u8* X, u32 n4) {
+  const __m256i bswap8 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
+                                          11, 10, 9, 8, 15, 14, 13, 12);
+  const __m256i fmax8 = _mm256_set1_epi32(0x7f7fffff), abs8 = _mm256_set1_epi32(0x7fffffff);
+  auto ld2 = [&](const u8* q) {
+    return _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), bswap8));
+  };
+  auto st2 = [&](u8* q, __m256 v) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), _mm256_shuffle_epi8(_mm256_castps_si256(v), bswap8));
+  };
+  auto r1 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); };
+  auto r2 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); };
+  auto run2 = [&](u32 i) {
+    const Diag& a = d[N[i * 16 + 3]];
+    const Diag& b = d[N[i * 16 + 19]];
+    const __m256 m0 = _mm256_set_m128(b.m0, a.m0), m1 = _mm256_set_m128(b.m1, a.m1), m2 = _mm256_set_m128(b.m2, a.m2),
+                 mt = _mm256_set_m128(b.t, a.t);
+    const __m256 x = ld2(X + i * 16);
+    if (!chk_new) {  // ACVD_SKIN_FASTCHECK=0: every value checked
+      const __m256i e8 = _mm256_set1_epi32(0x7f800000);
+      __m256i any = _mm256_setzero_si256();
+      auto chk = [&](__m256 v) {
+        any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), e8), e8));
+        return v;
+      };
+      chk(x);
+      const __m256 first = kPos ? _mm256_fmadd_ps(x, m0, mt) : _mm256_mul_ps(x, m0);
+      const __m256 xo = chk(_mm256_fmadd_ps(r2(x), m2, chk(_mm256_fmadd_ps(r1(x), m1, chk(first)))));
+      if (!_mm256_testz_si256(any, any)) return false;
+      st2(X + i * 16, xo);
+      return true;
+    }
+    const __m256 first = kPos ? _mm256_fmadd_ps(x, m0, mt) : _mm256_mul_ps(x, m0);
+    const __m256 xo = _mm256_fmadd_ps(r2(x), m2, _mm256_fmadd_ps(r1(x), m1, first));
+    // Exponent 255 (an IEEE infinity or NaN) in an input or in a step reaches the result: each
+    // input element is a factor of the first step in its own lane, each step is the next one's
+    // addend, and an infinite or NaN addend gives an infinite or NaN result. So the result stands
+    // for all four values. As integers the magnitudes order like the floats, with exponent 255
+    // above the largest finite one.
+    const __m256i over = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_castps_si256(xo), abs8), fmax8);
+    if (!_mm256_testz_si256(over, over)) return false;
+    st2(X + i * 16, xo);
+    return true;
+  };
+  for (u32 i = 0; i < n4; ++i) {
+    if (wide && (i & 1) == 0 && run2(i)) {
+      ++i;
+      continue;
+    }
+    const Diag& m = d[N[i * 16 + 3]];
+    const __m128 x = load_be(X + i * 16);
+    store_be(X + i * 16, kPos ? fma(rot2(x), m.m2, fma(rot1(x), m.m1, fma(x, m.m0, m.t)))
+                              : fma(rot2(x), m.m2, fma(rot1(x), m.m1, fm(x, m.m0))));
+  }
+}
+
 
 bool code_ok(Thread& t, u32 pc, u32 len, u64 hash);
 
@@ -496,11 +608,7 @@ bool skin(Thread& t) {
   if (sp > kLsSize - 0x20) return false;
 
   // The matrices in the diagonal layout, written back in place.
-  struct Diag {
-    __m128 m0, m1, m2, t;
-  };
   Diag d[256];
-  const __m128 one_w = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
   for (u32 k = 0; k < mcnt; ++k) {
     u8* m = t.ls + mats + k * 48;
     const __m128 r0 = load_be(m), r1 = load_be(m + 16), r2 = load_be(m + 32);
@@ -512,92 +620,36 @@ bool skin(Thread& t) {
     store_be(m, raw0);
     store_be(m + 16, raw1);
     store_be(m + 32, raw2);
-    d[k].m0 = _mm_blend_ps(raw0, one_w, 0x8);
-    d[k].m1 = _mm_blend_ps(raw1, _mm_setzero_ps(), 0x8);
-    d[k].m2 = _mm_blend_ps(raw2, _mm_setzero_ps(), 0x8);
-    d[k].t = _mm_setr_ps(_mm_cvtss_f32(_mm_shuffle_ps(raw0, raw0, 0xff)), _mm_cvtss_f32(_mm_shuffle_ps(raw1, raw1, 0xff)),
-                         _mm_cvtss_f32(_mm_shuffle_ps(raw2, raw2, 0xff)), 0.0f);
+    d[k] = diag_from_raw(m);
   }
   u8* const P = t.ls + pos;
   u8* const N = t.ls + nrm;
   u8* const T = t.ls + tan;
-  // Two vertexes with AVX (a 128-bit half each, with its own bone) while no operand or result
-  // has exponent 255; otherwise those two again with the SPU arithmetic.
-  bool wide = true;
-  {
-    const __m128i e4 = _mm_set1_epi32(0x7f800000);
-    __m128i any = _mm_setzero_si128();
-    for (u32 k = 0; k < mcnt; ++k)
-      for (__m128 v : {d[k].m0, d[k].m1, d[k].m2, d[k].t})
-        any = _mm_or_si128(any, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), e4), e4));
-    wide = _mm_testz_si128(any, any);
-  }
-  const __m256i bswap8 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
-                                          11, 10, 9, 8, 15, 14, 13, 12);
-  const __m256i fmax8 = _mm256_set1_epi32(0x7f7fffff), abs8 = _mm256_set1_epi32(0x7fffffff);
-  auto ld2 = [&](const u8* q) {
-    return _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), bswap8));
-  };
-  auto st2 = [&](u8* q, __m256 v) {
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), _mm256_shuffle_epi8(_mm256_castps_si256(v), bswap8));
-  };
-  auto r1 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); };
-  auto r2 = [](__m256 v) { return _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); };
+  const bool wide = wide_ok(d, mcnt);
   const bool chk_new = ab::skinchk_on();
-  auto run2 = [&](u32 i) {
-    const Diag& a = d[N[i * 16 + 3]];
-    const Diag& b = d[N[i * 16 + 19]];
-    const __m256 m0 = _mm256_set_m128(b.m0, a.m0), m1 = _mm256_set_m128(b.m1, a.m1), m2 = _mm256_set_m128(b.m2, a.m2),
-                 mt = _mm256_set_m128(b.t, a.t);
-    const __m256 p = ld2(P + i * 16), n = ld2(N + i * 16), g = ld2(T + i * 16);
-    if (!chk_new) {  // ACVD_SKIN_FASTCHECK=0: every value checked
-      const __m256i e8 = _mm256_set1_epi32(0x7f800000);
-      __m256i any = _mm256_setzero_si256();
-      auto chk = [&](__m256 v) {
-        any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), e8), e8));
-        return v;
-      };
-      chk(p), chk(n), chk(g);
-      const __m256 po = chk(_mm256_fmadd_ps(r2(p), m2, chk(_mm256_fmadd_ps(r1(p), m1, chk(_mm256_fmadd_ps(p, m0, mt))))));
-      const __m256 no = chk(_mm256_fmadd_ps(r2(n), m2, chk(_mm256_fmadd_ps(r1(n), m1, chk(_mm256_mul_ps(n, m0))))));
-      const __m256 go = chk(_mm256_fmadd_ps(r2(g), m2, chk(_mm256_fmadd_ps(r1(g), m1, chk(_mm256_mul_ps(g, m0))))));
-      if (!_mm256_testz_si256(any, any)) return false;
-      st2(P + i * 16, po);
-      st2(N + i * 16, no);
-      st2(T + i * 16, go);
-      return true;
-    }
-    const __m256 po = _mm256_fmadd_ps(r2(p), m2, _mm256_fmadd_ps(r1(p), m1, _mm256_fmadd_ps(p, m0, mt)));
-    const __m256 no = _mm256_fmadd_ps(r2(n), m2, _mm256_fmadd_ps(r1(n), m1, _mm256_mul_ps(n, m0)));
-    const __m256 go = _mm256_fmadd_ps(r2(g), m2, _mm256_fmadd_ps(r1(g), m1, _mm256_mul_ps(g, m0)));
-    // Exponent 255 (an IEEE infinity or NaN) in an input or in a step reaches the result: each
-    // input element is a factor of the first step in its own lane, each step is the next one's
-    // addend, and an infinite or NaN addend gives an infinite or NaN result. So the three results
-    // stand for all twelve values. As integers the magnitudes order like the floats, with
-    // exponent 255 above the largest finite one.
-    const __m256i amax = _mm256_max_epu32(_mm256_max_epu32(_mm256_and_si256(_mm256_castps_si256(po), abs8),
-                                                           _mm256_and_si256(_mm256_castps_si256(no), abs8)),
-                                          _mm256_and_si256(_mm256_castps_si256(go), abs8));
-    const __m256i over = _mm256_cmpgt_epi32(amax, fmax8);
-    if (!_mm256_testz_si256(over, over)) return false;
-    st2(P + i * 16, po);
-    st2(N + i * 16, no);
-    st2(T + i * 16, go);
-    return true;
-  };
-  for (u32 i = 0; i < n4; ++i) {
-    if (wide && (i & 1) == 0 && run2(i)) {
-      ++i;
-      continue;
-    }
-    const Diag& m = d[N[i * 16 + 3]];
-    const __m128 p = load_be(P + i * 16), n = load_be(N + i * 16), g = load_be(T + i * 16);
-    store_be(P + i * 16, fma(rot2(p), m.m2, fma(rot1(p), m.m1, fma(p, m.m0, m.t))));
-    store_be(N + i * 16, fma(rot2(n), m.m2, fma(rot1(n), m.m1, fm(n, m.m0))));
-    store_be(T + i * 16, fma(rot2(g), m.m2, fma(rot1(g), m.m1, fm(g, m.m0))));
+  skin_rows<true>(d, wide, chk_new, N, P, n4);
+  // The normals and tangents only feed a vertex output. The job runner lets them wait (skin_lazy)
+  // while the job stays on the code it runs when it outputs indexes only (skin_path_ok); its
+  // matrices are kept, their LS space is free from here on (+0x58).
+  const bool lazy = t.skin_lazy && ab::skinpos_on() && code_ok(t, base + kPathCode, kPathLen - kPathCode, kPathHash);
+  if (lazy) {
+    t.skin_pend = 1;
+    t.skin_base = base;
+    t.skin_nrm = nrm;
+    t.skin_tan = tan;
+    t.skin_n4 = n4;
+    t.skin_n8 = n8;
+    t.skin_mcnt = mcnt;
+    t.skin_mats.assign(t.ls + mats, t.ls + mats + mcnt * 48);
+    g_skin_lazy.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    skin_rows<false>(d, wide, chk_new, N, T, n4);  // the tangents first: the normal rows hold the bone indexes
+    skin_rows<false>(d, wide, chk_new, N, N, n4);
+    normalize_table(T, n8);
+    normalize_table(N, n8);
+    note_ls_write(t, nrm, n8 * 16);
+    note_ls_write(t, tan, n8 * 16);
   }
-  normalize_table(T, n8);
-  normalize_table(N, n8);
   {
     const u32 v = __builtin_bswap32(mats);
     std::memcpy(c + 0x58, &v, 4);
@@ -605,11 +657,39 @@ bool skin(Thread& t) {
   ops::store_ls(t, sp + 0x10, t.gpr[0]);  // the link register, in the caller's frame
   note_ls_write(t, mats, mcnt * 48);
   note_ls_write(t, pos, n4 * 16);
-  note_ls_write(t, nrm, n8 * 16);
-  note_ls_write(t, tan, n8 * 16);
   note_ls_write(t, eg + 0x50, 16);
+  const u64 n = g_skin_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n >= 65536 && (n & (n - 1)) == 0)
+    LOG_I("edge", "SkinVertexes run natively %llu times, %llu of them for the positions only, %llu of those finished later (ACVD_SKIN_POSONLY=0 turns it off)",
+          (unsigned long long)n, (unsigned long long)g_skin_lazy.load(), (unsigned long long)g_skin_finished.load());
   return true;
 }
+
+}  // namespace
+
+bool skin_path_ok(const Thread& t) {
+  const u32 off = t.pc - t.skin_base;
+  return off < kPathLen && (path_bits()[off >> 7] >> ((off >> 2) & 31) & 1) != 0;
+}
+
+void skin_finish(Thread& t) {
+  Diag d[256];
+  const u32 mcnt = t.skin_mcnt;
+  for (u32 k = 0; k < mcnt; ++k) d[k] = diag_from_raw(t.skin_mats.data() + k * 48);
+  const bool wide = wide_ok(d, mcnt), chk_new = ab::skinchk_on();
+  u8* const N = t.ls + t.skin_nrm;
+  u8* const T = t.ls + t.skin_tan;
+  skin_rows<false>(d, wide, chk_new, N, T, t.skin_n4);
+  skin_rows<false>(d, wide, chk_new, N, N, t.skin_n4);
+  normalize_table(T, t.skin_n8);
+  normalize_table(N, t.skin_n8);
+  note_ls_write(t, t.skin_nrm, t.skin_n8 * 16);
+  note_ls_write(t, t.skin_tan, t.skin_n8 * 16);
+  t.skin_pend = 0;
+  g_skin_finished.fetch_add(1, std::memory_order_relaxed);
+}
+
+namespace {
 
 // ---- edgeGeomCullTriangles: the triangle loop (after the transform) ----
 // The function at +0x49C0 transforms the vertexes (TransformVertexesForCull at +0x45E0, or a
@@ -1722,9 +1802,12 @@ int test_transform(Rig& g, u32 slot, std::mt19937& rng) {
 
 // LS of the two threads equal outside [skip_a, skip_a + skip_n) and [skip_b, skip_b + skip_m)?
 // Prints the first difference.
-bool ls_equal(Thread& a, Thread& b, u32 skip_a, u32 skip_n, u32 skip_b, u32 skip_m, const char* what) {
+bool ls_equal(Thread& a, Thread& b, u32 skip_a, u32 skip_n, u32 skip_b, u32 skip_m, const char* what, u32 skip_c = 0,
+              u32 skip_o = 0, u32 skip_d = 0, u32 skip_p = 0) {
   for (u32 x = 0; x < kLsSize; x += 16) {
-    if ((x >= skip_a && x - skip_a < skip_n) || (x >= skip_b && x - skip_b < skip_m)) continue;
+    if ((x >= skip_a && x - skip_a < skip_n) || (x >= skip_b && x - skip_b < skip_m) || (x >= skip_c && x - skip_c < skip_o) ||
+        (x >= skip_d && x - skip_d < skip_p))
+      continue;
     if (std::memcmp(a.ls + x, b.ls + x, 16) == 0) continue;
     for (u32 k = 0; k < 16; k += 4)
       if (std::memcmp(a.ls + x + k, b.ls + x + k, 4))
@@ -1735,6 +1818,7 @@ bool ls_equal(Thread& a, Thread& b, u32 skip_a, u32 skip_n, u32 skip_b, u32 skip
 }
 
 u32 g_scratch_max = 0;  // the most bytes of the scratch table the SPU code changed
+u64 g_skin_lazy_cases = 0;  // cases run for the positions only and finished afterwards
 
 // Runs skin on both threads from the same state (LS and $0 $1 $3 $4 $5 set already). 1 if they
 // differ, 0 if equal, -1 if the native version declined (then the SPU's result is copied over).
@@ -1753,6 +1837,9 @@ int skin_case(Rig& g, u32 slot, const char* what) {
   if (c[0] == 0x83 && extra == 0x22400)  // the random layout: nothing else in that range
     for (u32 k = 0; k < before.size(); ++k)
       if (before[k] != ref.ls[extra + k] && k >= g_scratch_max) g_scratch_max = k + 1;
+  static u32 turn = 0;
+  nat.skin_lazy = ++turn & 1;  // every other case for the positions only (as in the job runner)
+  nat.skin_pend = 0;
   if (!call(nat)) {
     std::memcpy(nat.ls, ref.ls, kLsSize);
     return -1;
@@ -1761,7 +1848,14 @@ int skin_case(Rig& g, u32 slot, const char* what) {
     std::printf("%s: the native version returned to %05x\n", what, nat.pc);
     return 1;
   }
-  const bool eq = ls_equal(ref, nat, sp - 0x2000, 0x2000, extra, 0x10000, what);
+  bool eq = true;
+  if (nat.skin_pend) {  // positions, matrices and context now; normals and tangents after skin_finish
+    const u32 len = nat.skin_n8 * 16;
+    eq = ls_equal(ref, nat, sp - 0x2000, 0x2000, extra, 0x10000, what, nat.skin_nrm, len, nat.skin_tan, len);
+    skin_finish(nat);
+    ++g_skin_lazy_cases;
+  }
+  eq = eq && ls_equal(ref, nat, sp - 0x2000, 0x2000, extra, 0x10000, what);
   std::memcpy(nat.ls, ref.ls, kLsSize);
   return eq ? 0 : 1;
 }
@@ -1881,8 +1975,8 @@ int test_skin(Rig& g, u32 slot, std::mt19937& rng) {
     verts += count;
     ++cases;
   }
-  std::printf("skin, slot %05x: %llu calls (%zu snapshots), %llu vertexes, %llu left to the SPU code, %llu differ; scratch used: %u bytes\n", slot,
-              (unsigned long long)cases, snaps.size(), (unsigned long long)verts, (unsigned long long)declined,
+  std::printf("skin, slot %05x: %llu calls (%zu snapshots, %llu positions only + finished), %llu vertexes, %llu left to the SPU code, %llu differ; scratch used: %u bytes\n", slot,
+              (unsigned long long)cases, snaps.size(), (unsigned long long)g_skin_lazy_cases, (unsigned long long)verts, (unsigned long long)declined,
               (unsigned long long)bad, g_scratch_max);
   return bad ? 1 : 0;
 }

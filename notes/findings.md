@@ -2187,3 +2187,30 @@ the writes went to a file (m3200 fight, run 20261226-145108, 37,420 skinned jobs
   work). Skipping them changes LS scratch only, not the DMA output; ACVD_JQ_VERIFY (compares the
   writes) would prove it, the LS-level self-test would need to compare the positions and the
   context only.
+
+## 2026-12-26: SkinVertexes for the positions only (ACVD_SKIN_POSONLY=0 turns it off)
+- Why: the skinned jobs output indexes only (stage 1 above); the normals and tangents skin computes
+  never leave LS.
+- Where the decision comes from (job code, eboot.elf 0x1b6fc00): main +0x5410 calls decompress
+  (+0x7388), skin (+0x8060), +0x69F0, the cull (+0x49C0), +0x5C08, then +0x7FF8 (index buffer
+  size), +0x9330 (ring), +0x1F28 (index DMA); on its result either the command block (+0x1650,
+  +0x19A8) or +0x1350 (another index DMA) and +0x1650. The vertex output (+0x14A8, reads the
+  output format id from ctx byte 4 and calls +0x24E8) is not called from main. Every chunk entry
+  the job runs after skin was recorded in the m3200 fight (patch local\diag\gpu_skin_stage2_pcs.patch):
+  56 entries, all in those functions and their helpers.
+- How: skin (edge_native.cpp) skins the positions; with t.skin_lazy (set by the jq runner, whose
+  step() checks every chunk) and the code from +0x60 to +0x9B70 hashing as expected it keeps the
+  matrices (their LS space is free after skin) and leaves normals and tangents pending. step()
+  finishes them (skin_finish: the same per-row arithmetic, tangents first since the normal rows
+  hold the bone indexes, then both normalizations) before any chunk entry outside the recorded set,
+  before the interpreter (it runs on through calls) and so before any code that could read them.
+  The tables are split per table now (skin_rows): each element's result does not depend on which
+  rows went through AVX, so the split is bit-exact.
+- Checks: --edge-selftest all equal (every other skin case positions only: positions, matrices and
+  context compared, then skin_finish and the whole LS). ACVD_JQ_VERIFY (verify_scenes.ps1 in
+  local\diag\perf_tools): garage Workshop/Assembly 847,032 jobs (every job) 4 differ, AC Test
+  1,224,574 (every job) 4, m3200 151,155 (every 8th) 0, m3330 123,500 (every 8th) 0. All 8 have the
+  old signature (reads 3, replayed 2: the native cull's ring size, ~4 per million, 2026-12-18);
+  the same two scenes with ACVD_SKIN_POSONLY=0: 863,639 jobs 1 differ, 1,451,202 jobs 6 differ.
+  Share: every native skin call in all four scenes went positions only, none was finished later.
+  Audio underruns 0, the sorties loaded.

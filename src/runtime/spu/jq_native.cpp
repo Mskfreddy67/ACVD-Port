@@ -153,6 +153,8 @@ bool begin_job(Thread& t, const u8* d) {
   t.gpr[3].u32x[3] = kCtxLs;
   t.gpr[4].u32x[3] = kDescLs;
   t.pc = kBinLs;
+  t.skin_lazy = 1;  // step() checks every chunk: SkinVertexes may leave normals and tangents for later
+  t.skin_pend = 0;
   return true;
 }
 

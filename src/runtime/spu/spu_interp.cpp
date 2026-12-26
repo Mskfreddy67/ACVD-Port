@@ -511,8 +511,10 @@ void interpret(Thread& t) {
 }
 
 bool step(Thread& t) {
+  if (t.skin_pend && !edge::skin_path_ok(t)) edge::skin_finish(t);  // leaving the known path: normals and tangents first
   if (!t.no_native && edge::candidate(t.pc) && edge::call(t)) return true;
   const spu_gen::Chunk* c = lookup(t, t.pc);
+  if (!c && t.skin_pend) edge::skin_finish(t);  // the interpreter runs on through calls: no check per function there
   return c ? c->fn(t) : interpret_block(t, 4096);
 }
 

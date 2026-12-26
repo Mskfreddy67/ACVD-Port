@@ -148,6 +148,12 @@ struct Thread {
   std::vector<VGet> vgets;  // the data the DMA reads returned (shared state like the output ring changes between the runs)
   size_t vgnext = 0;
   u8 vmode = 0;
+  // SkinVertexes for the positions only (edge_native.cpp): the job runner (jq_native) allows it by
+  // skin_lazy and checks every step; while skin_pend is set the normal and tangent tables still
+  // wait to be skinned and normalized (edge::skin_finish), from the matrices kept in skin_mats.
+  u8 skin_lazy = 0, skin_pend = 0;
+  u32 skin_base = 0, skin_nrm = 0, skin_tan = 0, skin_n4 = 0, skin_n8 = 0, skin_mcnt = 0;
+  std::vector<u8> skin_mats;
   bool no_native = false;  // step() skips the native Edge hooks
   std::vector<VPut> vputs;
   std::vector<VAtom> vatoms;
