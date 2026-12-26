@@ -1981,4 +1981,8 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
 - All 57 needles of the 178 are in EBOOT.elf. gen_spu_manifest.py: 5340 records, 0 not found,
   --verify 5340 equal; the manifest gets 178 lines.
 - Map cursor speed with the stick fully pushed: ~0.30 px/ms across, ~0.39 px/ms up/down (1280x720).
+- 2026-12-26, the cursor 35 px higher: m3620 (area 2), m3330 (area 4) and m3520 (area 6) loaded and
+  played (1660-2030 draws per frame). m3620 and m3330 recorded the same 178 records as m3400
+  (already in the manifest on this branch); m3520 recorded none. Nothing new: with the 57 + 178 the
+  manifest covers the six story missions tried, one per open area.
 
