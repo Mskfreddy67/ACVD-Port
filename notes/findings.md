@@ -2058,3 +2058,19 @@ given LS base; cmpjobs.py / cmpelf.py compare with the manifest's ranges).
 - The same session: the heaviest fight (445-525 s, 2400-2700 draws per frame) ran at 18-22 steps/s
   with 19 stalls of 100-190 ms; FIFO thread ~28 ms on CPU per frame (methods ~18 ms): the known
   fight frame rate issue (perf-roadmap), not the SPU code.
+
+## 2026-12-26: m3200 (06-5) uncapped profile: where the heavy-fight frame goes now
+- Runs 20261226-120039 (4 job threads) and -120739 (ACVD_JQ_NATIVE=6), m3200_run.ps1 -Combat 60,
+  --fps uncapped, ACVD_VSYNC_FORCE=1, m3200_profile_diag.patch + ACVD_K0_PROF=1, other programs
+  ~17% CPU. The fight goes from 460 to 2160 draws per frame; at >= 1900 draws: 4 threads 23.6 /
+  19.9 / 19.8 / 21.2 steps/s, 6 threads 23.3 / 18.4 / 20.3 / 21.3: no gain from more threads
+  (as v0.2-8).
+- At >= 1900 draws (4 threads): job threads compute 70-75% of their time, asleep 15-20%, turn
+  wait 4%; kernel 0 at 100% CPU, of it waiting for queue room 35-39% and TrySync 3-6%, so its own
+  work is ~60%. FIFO thread: idle 10-15 ms of a 45-50 ms frame, on CPU 22-27 ms (methods 16 ms,
+  vertices 6-9 ms; ~11 MiB of vertex data uploaded per frame). FMOD's SPU thread 82-91%.
+  The process uses 57-62% of the machine (~7 of 12 logical CPUs).
+- So three parts are close to the limit at once: the job threads (the current limit: kernel 0
+  waits for them), kernel 0's own work (ceiling ~33 fps if the jobs cost nothing), and the FIFO
+  thread (~26-30 fps if it never waited). 30 fps in these fights needs the job code ~30% cheaper
+  and then kernel 0 and the FIFO trimmed as well; no single step gets there.
