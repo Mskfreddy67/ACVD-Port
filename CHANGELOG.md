@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Launcher
+- 100 more pieces of mission code are translated during Set up (story mission 06-5, met later in
+  the fight than the headless run reached; SPURS kernels 1-2, found in EBOOT.elf, libsre and
+  libspurs_jq).
+
 ## 0.1.6 (2026-12-26)
 
 After the update press Set up once: it rebuilds what changed.

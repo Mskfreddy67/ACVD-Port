@@ -1986,3 +1986,14 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   (already in the manifest on this branch); m3520 recorded none. Nothing new: with the 57 + 178 the
   manifest covers the six story missions tried, one per open area.
 
+
+## 2026-12-26: 100 more records from playing m3530 (06-5) with the 0.1.6 launcher
+- The author's own session in story mission 06-5 (run 20261226-092249) recorded 100 records 74-82 s
+  in (DLSpursManagerCellSpursKernel1 59, Kernel2 41; LS 0x0c68..0x8c5c), none of them in the 5340:
+  the fight went further than the headless run, which met only the 57 at LS 0x0a00..0x469c. The
+  launcher's only-new question asked about exactly these 100.
+- gen_spu_manifest.py: 5440 records, 0 not found (ranges in eboot.elf, lle/libsre.elf and
+  lle/libspurs_jq.elf), --verify 5440 equal; the manifest gets 100 lines. Records kept in
+  local/diag/spu_runtime/m3530_play.
+- Which SPU jobs run depends on what happens in the fight, so one headless pass per mission does not
+  find all of its code; players' sessions keep adding a few, fewer each time.
