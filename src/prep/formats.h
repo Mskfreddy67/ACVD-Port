@@ -42,4 +42,11 @@ struct SpuRecordStats {
 };
 SpuRecordStats rebuild_spu_records(const fs::path& manifest, const fs::path& prepared, const fs::path& out_dir);
 
+// ---- SPU code records for the SPURS job binaries in eboot.elf, found statically (spu_jobs.cpp) ----
+struct SpuJobStats {
+  size_t jobs = 0, covered = 0, records = 0, chunks = 0, written = 0, unchanged = 0;
+};
+// `manifest` (may be empty): jobs whose code its records already hold are skipped.
+SpuJobStats write_spu_job_records(const fs::path& prepared, const fs::path& manifest, const fs::path& out_dir);
+
 }  // namespace ac4::prep

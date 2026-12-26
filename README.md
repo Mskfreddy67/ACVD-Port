@@ -99,7 +99,7 @@ warns you if it differs, but lets you continue.
 ## What is not in this repository
 
 Source code only: no game files, no system software, no generated code (`local\gen`), no keys,
-and nothing recorded from the game (`spu_cache`, `spu_collected`, the shader cache, frame
+and nothing recorded from the game (`spu_cache`, `spu_collected`, `spu_jobs`, the shader cache, frame
 captures). All of that is made on your PC and stays there. The files in `data\` hold only
 positions, hashes and patch rules.
 

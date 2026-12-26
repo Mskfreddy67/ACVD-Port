@@ -6,6 +6,9 @@ Launcher
 - 100 more pieces of mission code are translated during Set up (story mission 06-5, met later in
   the fight than the headless run reached; SPURS kernels 1-2, found in EBOOT.elf, libsre and
   libspurs_jq).
+- Set up also finds the game's SPU job programs that no recorded piece covers (10 of the 29 in
+  EBOOT.elf) and translates them, without the game having to run them first. Set up takes about
+  1-1.5 minutes longer the first time.
 
 ## 0.1.6 (2026-12-26)
 

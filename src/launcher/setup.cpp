@@ -127,7 +127,7 @@ std::string stamp(const SetupConfig& c, size_t step) {
     case kSpu:
       return "prepared " + content_hash(prepared(c) / "manifest.txt") + "\nlle " + content_hash(prepared(c) / "lle" / "manifest.txt") +
              "\nmanifest " + content_hash(c.src / "data" / "spu_manifest.txt") + "\nspurecomp " +
-             file_stamp(build_dir(c) / "acvd-spurecomp.exe") + "\ncollected " + collected_stamp(c);
+             file_stamp(build_dir(c) / "acvd-spurecomp.exe") + "\nprep " + file_stamp(build_dir(c) / "acvd-prep.exe") + "\ncollected " + collected_stamp(c);
     default:
       return "";
   }
@@ -523,12 +523,16 @@ void Setup::run(SetupConfig c) {
                      c.data))
              return false;
            fs::create_directories(c.data / "spu_cache", ec);
+           // The SPURS job binaries in eboot.elf that no manifest record covers, found without running the game.
+           if (!exec(prep, {L"spu-jobs", L"--manifest", w(c.src / "data" / "spu_manifest.txt"), L"--out", w(c.data / "spu_jobs"), w(prepared(c))},
+                     c.data))
+             return false;
            const size_t extra = collected_names(c).size();
            if (extra) log("SPU code the game recorded while played: " + std::to_string(extra) + " records");
            // Nothing to translate (no manifest, nothing recorded): the game runs its SPU code in the interpreter (slow).
-           if (!is_file(c.src / "data" / "spu_manifest.txt") && !extra) return true;
-           // The recorded code as a second group: its own units, so adding to it compiles only those.
-           if (!exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache"), w(collected_dir(c))}, c.data))
+           // The recorded code as a second group and the jobs as a third: their own units, so adding to
+           // one compiles only those.
+           if (!exec(build_dir(c) / "acvd-spurecomp.exe", {w(gen_dir(c) / "spu"), w(c.data / "spu_cache"), w(collected_dir(c)), w(c.data / "spu_jobs")}, c.data))
              return false;
            // The recorded records this translation covered: the question after a session counts only newer ones.
            std::ofstream f(translated_file(c), std::ios::binary);

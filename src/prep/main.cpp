@@ -5,6 +5,9 @@
 //   acvd-prep cpu                        (exit code 3 if the CPU lacks x86-64-v3 features)
 //   acvd-prep spu-records --manifest <spu_manifest.txt> --out <spu_cache-dir> <prepared-dir>
 //                                         (SPU code records rebuilt from the player's prepared files)
+//   acvd-prep spu-jobs [--manifest <spu_manifest.txt>] --out <dir> <prepared-dir>
+//                                         (records for the SPURS job binaries in eboot.elf that the
+//                                          manifest does not cover, found statically)
 // Inputs are only read; every write is checked against the protected roots.
 #include <cstdio>
 #include <cstring>
@@ -27,7 +30,7 @@ std::string arg_value(int& i, int argc, char** argv) {
 int main(int argc, char** argv) {
   try {
     if (argc < 2) {
-      std::fprintf(stderr, "usage: acvd-prep import|cpu|spu-records ... (see source header)\n");
+      std::fprintf(stderr, "usage: acvd-prep import|cpu|spu-records|spu-jobs ... (see source header)\n");
       return 2;
     }
     std::string cmd = argv[1];
@@ -81,6 +84,12 @@ int main(int argc, char** argv) {
       std::printf("SPU code records from %s: %zu written, %zu unchanged, %zu skipped; %zu rebuilt in part (code "
                   "shared with another system software version)\n",
                   manifest.c_str(), st.written, st.unchanged, st.skipped, st.partial);
+      return 0;
+    }
+    if (cmd == "spu-jobs" && !out.empty() && pos.size() == 1) {
+      SpuJobStats st = write_spu_job_records(pos[0], manifest, out);
+      std::printf("SPU job binaries in eboot.elf: %zu, %zu covered by the manifest; %zu record(s), %zu chunk(s): %zu written, "
+                  "%zu unchanged\n", st.jobs, st.covered, st.records, st.chunks, st.written, st.unchanged);
       return 0;
     }
     std::fprintf(stderr, "bad arguments for '%s'\n", cmd.c_str());

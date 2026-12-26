@@ -1997,3 +1997,37 @@ arena start; 60 steps/s and --fps uncapped; ~20 s of frame times in the arena) o
   local/diag/spu_runtime/m3530_play.
 - Which SPU jobs run depends on what happens in the fight, so one headless pass per mission does not
   find all of its code; players' sessions keep adding a few, fewer each time.
+
+## 2026-12-26: static survey of the SPU images in eboot.elf, libsre.elf, libspurs_jq.elf (analysis only)
+Scripts in local/diag/spu_static (clos2.cpp: discover_closure from src/spu over a file slice at a
+given LS base; cmpjobs.py / cmpelf.py compare with the manifest's ranges).
+- eboot.elf holds 29 SPURS job binaries ("JOBCRT Ver14" header, code at +0x60; file 0x1b6c580..
+  0x1c1d800) and 24 SPU ELFs (0x1b7a900..0x1c45e80); libsre.elf 2 SPU ELFs (va 0x100) plus the raw
+  SPURS kernel / policy code (LS 0xa00); libspurs_jq.elf no ELF, raw job queue code at LS 0xa00.
+  Every manifest range in these files lies inside one of these images.
+- Coverage by the 5440 records: jobs 19 of 29 (80-90 % of each job's code bytes, i.e. all of its
+  code; the rest is data), 10 jobs not at all (0x1bb0c00, 0x1bb9180, 0x1bc5200, 0x1bd4600,
+  0x1bd8280, 0x1c09180, 0x1c0ff00, 0x1c14800, 0x1c18080, 0x1c1b300; ~116 KB of code). ELFs: the 4
+  at va 0x3000 all covered (92-100 %, 0x1b90200 66 %); of the 20 at va 0x80, 9 covered, 11 not;
+  libsre: 1 of 2. libsre/libspurs_jq raw code covered.
+- Load addresses: jobs are position-independent (the same bytes run at several bases). The main
+  job manager loads a job at 0x7c00 or at (0x3efa0 - size) & ~0x7f (size = header word +0x3c);
+  this rule fits all 13 jobs seen at a high base. Two jobs ran elsewhere (0x1b6c580 at 0x4c00 /
+  0x5800, 0x1bb3b00 at 0x6f20 / 0x37020): another manager. The va 0x3000 ELFs run at their vaddr;
+  the va 0x80 ELFs run at bases the game picks at run time (0x15eb0..0x1df60 seen), not knowable
+  statically.
+- Entry points: a closure from the job entry alone finds 2-4 chunks (crt0 calls main indirectly).
+  Adding every function prologue (stqd $lr,16($sp) = 0x24004080) and every word after bi $lr as
+  starts covers 98-99 % of the recorded bytes of 17 of the 19 jobs (0x1b6fc00 90 %, 0x1b6c580 70 %);
+  ~5 recorded entries per job (mid-function resume points) are not found.
+- Estimate for translating the 10 uncovered jobs at both main slots: ~105 KB of found code per
+  slot, ~53 k instructions in all, +5 % on today's 997 k (5440 records, 82 units); Set up's SPU
+  build ~ +0.5-1 min on a first full build. No manifest change made.
+- Done the same day as acvd-prep spu-jobs (src/prep/spu_jobs.cpp), run by Set up after spu-records:
+  JOBCRT jobs in eboot.elf, those with no manifest range (>= 0x40 bytes) inside them, at both
+  slots; one record per job and slot (named by the record's sha256), in <data>/spu_jobs, given to
+  acvd-spurecomp as a third group (after spu_cache and spu_collected). On BLUS31194: 29 jobs, 19
+  covered, 20 records, 2250 chunks; the build gets +2069 chunks, +96 k instructions (997 k ->
+  1094 k), 8 units of ~83 s CPU each (660 s; the other units ~105 s). Full SPU rebuild in the dev
+  build: 12 min on 11 threads. (All 29 jobs at both slots gave +4063 chunks / +181 k: the covered
+  jobs' code cut into chunks at other entries, duplicates; hence the manifest check.)

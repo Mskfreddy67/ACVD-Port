@@ -146,8 +146,9 @@ add_executable(acvd-prep
   src/prep/prx.cpp
   src/prep/sfo.cpp
   src/prep/spu_records.cpp
+  src/prep/spu_jobs.cpp
   ${AC4_UTF8_RC})
-target_link_libraries(acvd-prep PRIVATE ac4_common)
+target_link_libraries(acvd-prep PRIVATE ac4_spu ac4_common)
 target_compile_options(acvd-prep PRIVATE -Wall -Wextra)
 add_executable(ac4-prep ALIAS acvd-prep)
 
