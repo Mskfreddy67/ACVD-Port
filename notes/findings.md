@@ -2214,3 +2214,16 @@ the writes went to a file (m3200 fight, run 20261226-145108, 37,420 skinned jobs
   the same two scenes with ACVD_SKIN_POSONLY=0: 863,639 jobs 1 differ, 1,451,202 jobs 6 differ.
   Share: every native skin call in all four scenes went positions only, none was finished later.
   Audio underruns 0, the sorties loaded.
+- FPS after it (2026-12-26). The user's session 20261226-170355 (local\build\acvd.exe rebuilt from
+  main; maps m3330, m3530, m3100, no m3200), combat windows from local\diag\perf_tools\combat_compare.py:
+  m3330 25.4 mean / 22.5 min / 23.5 low 10% (0.1.2 notes: 23.7 mean), workers 75%, FIFO idle 8.0
+  ms/frame, 2233 draws; m3530 27.7 / 20.4 / 21.1 (the user's 11:27 session without it: 26.3 / 17.5 /
+  20.8), workers 63% at 34k jobs/s (before 57% at 28k), 1877 draws (before 1629). One headless m3200
+  pair (same script and save): on 25.8 / 16.2 / 22.0 (20261226-172614), off 22.7 / 14.7 / 17.8
+  (-173828), workers 64% both, FIFO idle 10.4 / 12.1 ms per frame. One pair only: a hint (+14% mean),
+  not a measurement by the roadmap rule.
+- The limit now: neither the workers (63-75% of 4 threads, below saturation) nor the FIFO (8-12 ms
+  idle per ~36-40 ms frame, waiting for its producers as found earlier); the PPU main thread is at
+  31-36%. By elimination it is kernel 0, the job dispatcher (its own share cannot be read from the
+  thread load: it spins at ~100% either way); the earlier estimate put its own work at a ~33 fps
+  ceiling.
