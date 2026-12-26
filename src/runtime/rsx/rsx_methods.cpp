@@ -182,17 +182,33 @@ void scaled_image() {
     LOG_E("rsx", "NV3089 blit to unmapped destination 0x%x", dst_base);
     return;
   }
-  renderer_surface_read(src, in_pitch, in_pitch * (in_h - 1) + in_w * in_bpp);
   // Destination rectangle = output rectangle intersected with the clip rectangle.
   s32 x0 = std::max(out_x, clip_x), y0 = std::max(out_y, clip_y);
   s32 x1 = std::min<s32>(out_x + s32(out_w), clip_x + s32(clip_w)), y1 = std::min<s32>(out_y + s32(out_h), clip_y + s32(clip_h));
+  auto src_x = [&](s32 x) {
+    double sx = in_x + (double(x - out_x) + 0.5) * dsdx - (center ? 0.0 : 0.5);
+    return u32(std::clamp(sx, 0.0, double(in_w - 1)));
+  };
+  auto src_y = [&](s32 y) {
+    double sy = in_y + (double(y - out_y) + 0.5) * dtdy - (center ? 0.0 : 0.5);
+    return u32(std::clamp(sy, 0.0, double(in_h - 1)));
+  };
+  const u32 src_bytes = in_pitch * (in_h - 1) + in_w * in_bpp;
+  // A plain copy of 32-bit pixels (each output pixel the next source pixel, the whole image from
+  // 0, 0): on the GPU when the source is a rendered surface (renderer_gpu_blit).
+  bool plain = !swizzled && in_bpp == 4 && src_fmt != 4 && out_bpp == 4 && x0 == 0 && y0 == 0 && x1 > 0 && y1 > 0;
+  for (s32 x = x0; plain && x < x1; ++x) plain = src_x(x) == src_x(x0) + u32(x - x0);
+  for (s32 y = y0; plain && y < y1; ++y) plain = src_y(y) == src_y(y0) + u32(y - y0);
+  if (plain && renderer_gpu_blit(src, in_pitch, src_bytes, src_x(x0), src_y(y0), dst, dst_pitch, u32(x1), u32(y1))) {
+    bump(g.transfers);
+    return;
+  }
+  renderer_surface_read(src, in_pitch, src_bytes);
   u32 lo = ~0u, hi = 0;
   for (s32 y = y0; y < y1; ++y) {
-    double sy = in_y + (double(y - out_y) + 0.5) * dtdy - (center ? 0.0 : 0.5);
-    u32 iy = u32(std::clamp(sy, 0.0, double(in_h - 1)));
+    u32 iy = src_y(y);
     for (s32 x = x0; x < x1; ++x) {
-      double sx = in_x + (double(x - out_x) + 0.5) * dsdx - (center ? 0.0 : 0.5);
-      u32 ix = u32(std::clamp(sx, 0.0, double(in_w - 1)));
+      u32 ix = src_x(x);
       u32 px = read_pixel(gptr(src + iy * in_pitch + ix * in_bpp), src_fmt);
       u32 off = swizzled ? swizzle_offset(u32(x), u32(y), lw, lh) * out_bpp : u32(y) * dst_pitch + u32(x) * out_bpp;
       if (out_bpp == 2) {
@@ -206,6 +222,7 @@ void scaled_image() {
     }
   }
   if (hi > lo) renderer_memory_written(dst + lo, hi - lo);
+  if (plain) renderer_gpu_blit_after_cpu(dst);
   bump(g.transfers);
 }
 

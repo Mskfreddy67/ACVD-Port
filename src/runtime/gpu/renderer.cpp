@@ -1423,6 +1423,351 @@ u64 texture_key(const gpu::TexDesc& t) {
              fnv(&t.remap, 4, fnv(&t.pitch, 4, u64(t.cubemap) * 31 + u64(t.linear) * 7 + t.dim + u64(t.border_color) * 131)))))))));
 }
 
+// ---------------------------------------------------------------------------------------------
+// NV3089 copies of rendered surfaces, done on the GPU. In combat the game copies a rendered
+// surface every frame (512x256 at 0xc389de00 to 0xc391de00, scale 1) and only samples the copy as
+// a texture: no SPU DMA, PPU access or other transfer reads it (notes/findings.md, 2026-12-26).
+// On the CPU the surface is read back first, a wait for the GPU of 4-10 ms per frame. Here the
+// copy is a texture of its own, made by a pass that picks the pixels the surface store and the
+// copy would (bit for bit: store_surfaces' nearest pixel, R, G, B and A kept). The guest memory
+// there is not written: a texture lookup of exactly that image gets the copy; anything else that
+// reads the range first gets the pixels stored to guest memory (gpu_copy_store); a guest write over
+// it drops the copy. Only for a copy the game makes again and again: the first kProbation copies
+// to an address are also made on the CPU while the whole pages under it are protected; any access
+// from another thread (PPU, SPU DMA) sends that address to the CPU path for good. The protection
+// stays on afterwards as a guard. ACVD_GPU_BLIT=0: on the CPU as before; 2: both every time, the
+// copy compared with the texture made from guest memory (no protection).
+bool surface_store_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_SURFACE_STORE");
+    return !e || *e != '0';
+  }();
+  return on;
+}
+int gpu_blit_mode() {
+  static const int mode = [] {
+    const char* e = std::getenv("ACVD_GPU_BLIT");
+    return e && *e ? std::atoi(e) : 1;
+  }();
+  return ab::gpublit_on() ? mode : 0;
+}
+constexpr u32 kProbation = 300;
+struct GpuCopy {
+  u32 ea = 0, pitch = 0, w = 0, h = 0, serial = 0;
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11RenderTargetView* rtv = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  bool live = false;   // holds the latest copy to its range
+  bool check = false;  // guest memory holds it too (ACVD_GPU_BLIT=2, probation)
+  bool cpu_only = false;  // another thread touched the range: the CPU path from now on
+  u32 copies = 0;      // made so far (probation)
+  // Protected whole pages under the range (host addresses), read by the fault handler; hit: it saw
+  // another thread's access.
+  std::atomic<uintptr_t> prot_lo{0}, prot_hi{0};
+  std::atomic<bool> hit{false};
+  std::atomic<u32> hit_tid{0}, hit_ea{0};
+  std::atomic<bool> hit_write{false};
+  u32 bytes() const { return pitch * (h - 1) + w * 4; }
+};
+// Fixed slots (the fault handler reads them from any thread).
+struct GpuCopies {
+  GpuCopy slot[16];
+  u32 n = 0;
+  GpuCopy* begin() { return slot; }
+  GpuCopy* end() { return slot + n; }
+  bool empty() const { return n == 0; }
+} g_gpu_copies;
+
+void gpu_copy_unprotect(GpuCopy& c) {
+  const uintptr_t lo = c.prot_lo.exchange(0);
+  if (!lo) return;
+  DWORD old;
+  VirtualProtect(reinterpret_cast<void*>(lo), c.prot_hi.load() - lo, PAGE_READWRITE, &old);
+}
+void gpu_copy_protect(GpuCopy& c) {
+  if (c.prot_lo.load()) return;
+  const uintptr_t base = uintptr_t(::ppu::mem());
+  const uintptr_t lo = (base + c.ea + 0xfff) & ~uintptr_t(0xfff), hi = (base + c.ea + c.bytes()) & ~uintptr_t(0xfff);
+  if (hi <= lo) return;
+  DWORD old;
+  if (!VirtualProtect(reinterpret_cast<void*>(lo), hi - lo, PAGE_NOACCESS, &old)) {
+    warn_once("gpu-copy-protect", ac4::strprintf("guest memory could not be protected (error %lu): NV3089 copies stay on the CPU", GetLastError()));
+    c.cpu_only = true;
+    return;
+  }
+  c.prot_hi = hi;
+  c.prot_lo = lo;
+}
+// Any thread's access to a protected range: unprotected, noted, and the access goes ahead.
+LONG CALLBACK gpu_copy_fault(PEXCEPTION_POINTERS ep) {
+  if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+  const uintptr_t a = uintptr_t(ep->ExceptionRecord->ExceptionInformation[1]);
+  for (GpuCopy& c : g_gpu_copies.slot) {
+    const uintptr_t lo = c.prot_lo.load();
+    if (!lo || a < lo || a >= c.prot_hi.load()) continue;
+    c.hit_tid = GetCurrentThreadId();
+    c.hit_ea = u32(a - uintptr_t(::ppu::mem()));
+    c.hit_write = ep->ExceptionRecord->ExceptionInformation[0] == 1;
+    c.hit = true;
+    gpu_copy_unprotect(c);
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+void gpu_copy_store(GpuCopy& c);
+// On the FIFO thread: a copy another thread touched goes to the CPU path. After a read its pixels
+// go to guest memory now if they are not there yet; after a write guest memory is the game's.
+void gpu_copy_take_hit(GpuCopy& c) {
+  if (!c.hit.exchange(false)) return;
+  // While guest memory holds the copy too (probation) nothing was missed; afterwards one access saw
+  // older pixels: a warning.
+  if (c.check)
+    LOG_I("gpu", "thread %u %s guest memory under an NV3089 copy on trial (0x%08x, at 0x%08x): copies to there stay on the CPU",
+          c.hit_tid.load(), c.hit_write ? "wrote" : "read", c.ea, c.hit_ea.load());
+  else
+    LOG_W("gpu", "thread %u %s guest memory under a GPU-side NV3089 copy (0x%08x, at 0x%08x): copies to there are made on the CPU from now on",
+          c.hit_tid.load(), c.hit_write ? "wrote" : "read", c.ea, c.hit_ea.load());
+  c.cpu_only = true;
+  if (c.live && !c.check && !c.hit_write) gpu_copy_store(c);
+  c.live = false;
+}
+ID3D11VertexShader* g_gc_vs = nullptr;
+std::unordered_map<std::string, ID3D11PixelShader*> g_gc_ps;  // by source origin and surface size
+u64 g_gc_made = 0, g_gc_stored = 0, g_gc_dropped = 0, g_gc_compared = 0, g_gc_differ = 0;
+const char* kGpuCopyHlsl = R"(
+Texture2D<float4> src : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps_main(float4 pos : SV_Position) : SV_Target0 {
+  uint sw, sh;
+  src.GetDimensions(sw, sh);
+  uint x = uint(pos.x) + PX0, y = uint(pos.y) + PY0;  // the surface pixel in the game's size
+  return src.Load(int3(min(sw - 1, x * sw / GW), min(sh - 1, y * sh / GH), 0));  // as store_surfaces picks it
+}
+)";
+
+// Reads the copy back and writes it to guest memory as the CPU copy would have (bytes A, R, G, B).
+void gpu_copy_store(GpuCopy& c) {
+  c.live = false;
+  gpu_copy_unprotect(c);
+  std::vector<u8> px;
+  u32 w = 0, h = 0;
+  bool ok = false;
+  ID3D11Texture2D* tex = c.tex;
+  tex->AddRef();
+  gpu::rec().call([&, tex](ID3D11DeviceContext*) {
+    ok = gpu::read_back_texture(tex, px, w, h);
+    tex->Release();
+  });
+  gpu::rec().finish();
+  ++g_gc_stored;
+  if (!ok || w != c.w || h != c.h || px.size() < size_t(w) * h * 4) {
+    warn_once("gpu-copy-store", "a GPU-side NV3089 copy could not be read back: its guest memory keeps older pixels");
+    return;
+  }
+  for (u32 y = 0; y < h; ++y) {
+    u8* d = ::ppu::mem() + c.ea + y * c.pitch;
+    const u8* q = &px[size_t(y) * w * 4];
+    for (u32 x = 0; x < w; ++x, d += 4, q += 4) {
+      d[0] = q[3];
+      d[1] = q[0];
+      d[2] = q[1];
+      d[3] = q[2];
+    }
+  }
+  renderer_memory_written(c.ea, c.bytes());
+}
+void gpu_copies_store(u32 ea, u32 bytes) {  // before anything but its texture reads [ea, ea + bytes)
+  for (GpuCopy& c : g_gpu_copies)
+    if (c.live && u64(ea) + bytes > c.ea && ea < u64(c.ea) + c.bytes()) gpu_copy_store(c);
+}
+
+// Whether a texture of format 0x85 under `remap` holds its texels as the surface does (R, G, B, A
+// from the bytes A, R, G, B), asked of the texture conversion itself.
+bool remap_keeps_rgba(u32 remap) {
+  static std::unordered_map<u32, bool> known;
+  auto it = known.find(remap);
+  if (it != known.end()) return it->second;
+  gpu::TexDesc t;
+  t.format = 0x85;
+  t.linear = true;
+  t.width = t.height = 1;
+  t.pitch = 4;
+  t.border_color = true;  // no border texels
+  t.remap = remap;
+  const u8 px[4] = {0x11, 0x22, 0x33, 0x44};
+  gpu::TexData d;
+  bool ok = gpu::convert_texture(t, px, &d) && d.format == DXGI_FORMAT_R8G8B8A8_UNORM && d.levels.size() == 1 &&
+            d.levels[0].data.size() >= 4 && !std::memcmp(d.levels[0].data.data(), "\x22\x33\x44\x11", 4);
+  return known[remap] = ok;
+}
+
+// ACVD_GPU_BLIT=2: the copy against the texture made from guest memory (which the CPU copy wrote).
+void gpu_copy_compare(GpuCopy& c, const gpu::TexDesc& t, u32 ea) {
+  static u32 calls = 0;
+  if (++calls % 8 != 1) return;
+  gpu::TexData d;
+  if (!gpu::convert_texture(t, ::ppu::mem() + ea, &d) || d.levels.empty()) return;
+  std::vector<u8> px;
+  u32 w = 0, h = 0;
+  bool ok = false;
+  ID3D11Texture2D* tex = c.tex;
+  tex->AddRef();
+  gpu::rec().call([&, tex](ID3D11DeviceContext*) {
+    ok = gpu::read_back_texture(tex, px, w, h);
+    tex->Release();
+  });
+  gpu::rec().finish();
+  if (!ok || w != c.w || h != c.h) return;
+  u64 differ = 0;
+  std::string first;
+  const gpu::TexData::Level& L = d.levels[0];
+  for (u32 y = 0; y < h; ++y)
+    for (u32 x = 0; x < w; ++x) {
+      const u8* a = &L.data[size_t(y) * L.row_pitch + x * 4];
+      const u8* b = &px[(size_t(y) * w + x) * 4];
+      if (std::memcmp(a, b, 4)) {
+        if (!differ++) first = ac4::strprintf(" (first at %u,%u: memory %02x%02x%02x%02x, copy %02x%02x%02x%02x)", x, y, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+      }
+    }
+  ++g_gc_compared;
+  if (differ) ++g_gc_differ;
+  if (differ || (g_gc_compared & (g_gc_compared - 1)) == 0)
+    LOG_I("gpu", "GPU-side NV3089 copy check: %llu compared, %llu differ%s", (unsigned long long)g_gc_compared, (unsigned long long)g_gc_differ,
+          differ ? ac4::strprintf("; this one %llu pixels%s", (unsigned long long)differ, first.c_str()).c_str() : "");
+}
+
+// The copy for a texture at [ea, ea + size), or null (any copy there is stored to guest memory
+// first unless the texture is exactly its image).
+ID3D11ShaderResourceView* gpu_copy_view(const gpu::TexDesc& t, u32 ea, u32 size) {
+  for (GpuCopy& c : g_gpu_copies) {
+    gpu_copy_take_hit(c);
+    if (!c.live || u64(ea) + size <= c.ea || ea >= u64(c.ea) + c.bytes()) continue;
+    collect_writes();
+    if (written_since(c.ea, c.bytes(), c.serial)) {  // the game wrote there since: guest memory it is
+      c.live = false;
+      c.cpu_only = true;
+      gpu_copy_unprotect(c);
+      ++g_gc_dropped;
+      static u32 logged = 0;
+      if (++logged <= 8) LOG_I("gpu", "guest memory under a GPU-side NV3089 copy (0x%08x) was written: copies to there are made on the CPU", c.ea);
+      continue;
+    }
+    if (ea == c.ea && t.format == 0x85 && t.linear && t.dim == 2 && !t.cubemap && t.border_color && t.mips == 1 && t.pitch == c.pitch &&
+        t.width == c.w && t.height == c.h && remap_keeps_rgba(t.remap)) {
+      if (c.check && gpu_blit_mode() == 2) gpu_copy_compare(c, t, ea);
+      return c.srv;
+    }
+    gpu_copy_store(c);
+  }
+  return nullptr;
+}
+
+bool gpu_copy_make(u32 src, u32 src_pitch, u32 src_bytes, u32 sx0, u32 sy0, u32 dst, u32 dst_pitch, u32 w, u32 h) {
+  const int mode = gpu_blit_mode();
+  if (!mode || !g_have_device || !surface_store_on() || w > 8192 || h > 8192 || dst_pitch < w * 4) return false;
+  const u64 src_end = u64(src) + src_bytes, dst_end = u64(dst) + u64(dst_pitch) * (h - 1) + w * 4;
+  if (src_end > dst && src < dst_end) return false;
+  for (const GpuCopy& c : g_gpu_copies)
+    if (c.live && src_end > c.ea && src < u64(c.ea) + c.bytes()) return false;  // reads a copy: the CPU, after storing it
+  // The source: one rendered surface, which the CPU path would store now (rendered since its
+  // last store, recently); no surface where the copy goes.
+  Surface* s = nullptr;
+  u32 sea = 0;
+  for (Surface* t : g_surfaces) {
+    const u32 tea = offset_to_ea(t->offset, t->location);
+    if (!tea) continue;
+    const u64 tend = u64(tea) + u64(std::max(t->pitch, t->gw * 4)) * t->gh;
+    if (tend > dst && tea < dst_end) return false;
+    if (tend <= src || tea >= src_end) continue;
+    if (s) return false;
+    s = t;
+    sea = tea;
+  }
+  if (!s || s->depth || !s->tex || !s->srv || s->written == s->in_memory_serial || s->last_frame_written + 2 < g_frame) return false;
+  if ((s->format != 4 && s->format != 5 && s->format != 8) || s->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) return false;
+  const u32 sp = s->pitch;
+  if (sp != src_pitch || sp < s->gw * 4 || sp > 0x10000 || src < sea || (src - sea) % 4) return false;
+  const u32 px0 = (src - sea) % sp / 4 + sx0, py0 = (src - sea) / sp + sy0;
+  if (u64(px0) + w > s->gw || u64(py0) + h > s->gh) return false;
+  auto* dev = device().dev;
+  if (!g_gc_vs) {
+    ID3DBlob* vs = gpu::compile_hlsl(std::string("#define PX0 0u\n#define PY0 0u\n#define GW 1u\n#define GH 1u\n") + kGpuCopyHlsl, "vs_main", "vs_5_0");
+    if (vs) dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_gc_vs);
+    release(vs);
+    if (!g_gc_vs) return false;
+  }
+  const std::string defs = ac4::strprintf("#define PX0 %uu\n#define PY0 %uu\n#define GW %uu\n#define GH %uu\n", px0, py0, s->gw, s->gh);
+  ID3D11PixelShader*& ps = g_gc_ps[defs];
+  if (!ps) {
+    ID3DBlob* b = gpu::compile_hlsl(defs + kGpuCopyHlsl, "ps_main", "ps_5_0");
+    if (b) dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps);
+    release(b);
+    if (!ps) return false;
+  }
+  GpuCopy* c = nullptr;
+  for (GpuCopy& e : g_gpu_copies) {
+    gpu_copy_take_hit(e);
+    if (e.ea == dst) c = &e;
+  }
+  if (c && c->cpu_only) return false;
+  for (GpuCopy& e : g_gpu_copies)  // copies the new one covers in part: stored first
+    if (e.live && e.ea != dst && dst_end > e.ea && dst < u64(e.ea) + e.bytes()) gpu_copy_store(e);
+  if (c && (c->w != w || c->h != h || c->pitch != dst_pitch)) {
+    gpu_copy_store(*c);
+    release(c->srv);
+    release(c->rtv);
+    release(c->tex);
+    c->copies = 0;
+  }
+  if (!c) {
+    if (g_gpu_copies.n == std::size(g_gpu_copies.slot)) return false;
+    static bool veh = (AddVectoredExceptionHandler(1, gpu_copy_fault), true);
+    (void)veh;
+    c = &g_gpu_copies.slot[g_gpu_copies.n++];
+  }
+  if (!c->tex) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &c->tex)) || FAILED(dev->CreateRenderTargetView(c->tex, nullptr, &c->rtv)) ||
+        FAILED(dev->CreateShaderResourceView(c->tex, nullptr, &c->srv))) {
+      release(c->srv);
+      release(c->rtv);
+      release(c->tex);
+      c->live = false;
+      return false;
+    }
+  }
+  c->ea = dst;
+  c->pitch = dst_pitch;
+  c->w = w;
+  c->h = h;
+  fullscreen_pass(c->rtv, w, h, g_gc_vs, ps, s->srv, nullptr, nullptr);
+  watch_range(dst, c->bytes());
+  c->serial = g_mem_serial;
+  c->live = true;
+  c->check = mode == 2 || c->copies < kProbation;  // the CPU makes it too
+  ++c->copies;
+  if (c->check) {
+    gpu_copy_unprotect(*c);  // the CPU copy writes there; protected again after it
+  } else {
+    gpu_copy_protect(*c);
+    if (c->copies == kProbation + 1 && ++g_gc_made <= 8)
+      LOG_I("gpu", "NV3089 copies of a rendered surface made on the GPU: 0x%08x (%ux%u from %u,%u) to 0x%08x (%ux%u), after %u on both with no "
+            "other access (ACVD_GPU_BLIT=0: on the CPU)", sea, s->gw, s->gh, px0, py0, dst, w, h, kProbation);
+  }
+  return !c->check;
+}
+
 // `key` and `size` are texture_key(t) and gpu::texture_size(t), computed once per descriptor change.
 // Whether the last texture_view() returned a texture from guest memory (not a rendered surface,
 // a cube built from surfaces or a depth copy): only those get the player's anisotropic filtering.
@@ -1447,6 +1792,8 @@ ID3D11ShaderResourceView* texture_view(const gpu::TexDesc& t, float* scale, u64 
     return nullptr;
   }
   g_view_from_memory = true;  // every return below is the guest texture's own view (or none)
+  if (!g_gpu_copies.empty())
+    if (ID3D11ShaderResourceView* v = gpu_copy_view(t, ea, size)) return v;  // what guest memory would hold
   TexEntry& e = g_tex[key];
   e.last_used = g_frame;
   collect_writes();
@@ -3566,11 +3913,30 @@ void renderer_store_main_surfaces() {
 }
 
 void renderer_surface_read(u32 ea, u32 /*pitch*/, u32 bytes) {
-  static const bool on = [] {
-    const char* e = std::getenv("ACVD_SURFACE_STORE");
-    return !e || *e != '0';
-  }();
-  if (on && g_have_device && bytes) store_surfaces(ea, bytes, false);
+  if (!g_have_device || !bytes) return;
+  if (!g_gpu_copies.empty()) gpu_copies_store(ea, bytes);
+  if (surface_store_on()) store_surfaces(ea, bytes, false);
+}
+
+bool renderer_gpu_blit(u32 src, u32 src_pitch, u32 src_bytes, u32 sx0, u32 sy0, u32 dst, u32 dst_pitch, u32 w, u32 h) {
+  return gpu_copy_make(src, src_pitch, src_bytes, sx0, sy0, dst, dst_pitch, w, h);
+}
+void renderer_gpu_blit_after_cpu(u32 dst) {  // made on both: guest memory has it too, from the CPU copy
+  for (GpuCopy& c : g_gpu_copies)
+    if (c.ea == dst && c.live) {
+      watch_range(dst, c.bytes());
+      if (g_track_writes && !g_page_serial.empty()) {  // the CPU copy's own writes: taken now, not seen as the game's later
+        static std::vector<u32> pages;
+        pages.clear();
+        const u32 r = dst >> kGranuleShift, e = u32((u64(dst) + c.bytes() + (1u << kGranuleShift) - 1) >> kGranuleShift);
+        if (query_pages(r, e, pages) && !pages.empty()) {
+          ++g_mem_serial;
+          for (u32 a : pages) g_page_serial[a >> 12] = g_mem_serial;
+        }
+      }
+      c.serial = g_mem_serial;
+      if (gpu_blit_mode() == 1) gpu_copy_protect(c);  // probation: watched for other threads
+    }
 }
 
 static void store_surfaces(u32 ea, u32 bytes, bool main_only) {

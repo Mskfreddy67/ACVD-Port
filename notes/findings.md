@@ -2260,3 +2260,29 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
 - Checks: --edge-selftest all equal; ACVD_JQ_VERIFY garage 860,845 jobs 4 differ, m3200 182,086 1,
   all the old cull signature. One headless m3200 pair (20261226-190427 / -191021): on 28.2 mean /
   24.2 min / 24.2 low 10%, off 24.5 / 20.8 / 20.9; workers 57% at 42.5k jobs/s against 67% at 36.4k.
+
+## 2026-12-27: FIFO time per frame; NV3089 copy of a rendered surface on the GPU (ACVD_GPU_BLIT)
+- FIFO profile, m3200 combat (diag local\diag\fifo_nv3089_profile_diag.patch, removed): "methods"
+  12-16 ms per frame was almost all one NV3089 copy per frame, 512x256 from the rendered surface at
+  0xc389de00 to 0xc391de00 (scale 1): renderer_surface_read reads the surface back (rec().finish()
+  and a staging map: 4-10 ms waiting for the GPU) plus ~1 ms of CPU blit. The rest: vertices 5-9,
+  textures ~2, shaders ~2, uploads ~2, constants ~1, surfaces ~1, draw calls ~1 ms. Vertex data:
+  1 stream cached of ~1800 per frame (6.8 MB through the ring, uploads ~2 ms): the element range
+  changes every frame with the jobs' culled indexes; not worth a cache next to the readback.
+- Who reads 0xc391de00: only texture lookups (512x256 0x85, ~4 per frame, also in the garage). No
+  SPU DMA (whole run), no PPU/SPU access in 16 frames under page protection (the FIFO's own reads
+  stepped over).
+- Change (renderer.cpp "NV3089 copies"): such a copy (32-bit pixels, each output pixel the next
+  source pixel, from 0,0; source one rendered surface the CPU path would store now; no surface at
+  the destination) becomes a texture of its own, made by a pass that loads the pixel
+  store_surfaces would pick. A texture lookup of exactly that image (0x85, linear, no border texels,
+  one level, remap that keeps R,G,B,A) gets it; any other read of the range stores it to guest
+  memory first; a guest write drops it. The first 300 copies to an address are made on both (guest
+  memory has it) with the whole pages under it protected: an access by another thread keeps that
+  address on the CPU (m3200: an SPU job writes 0xc5428000 during its trial; the load-time emblem
+  copies are written over). The protection stays as a guard afterwards.
+- Checks: ACVD_GPU_BLIT=2 (both every time, the copy against the texture from guest memory): 1024+
+  compared, 0 differ. Screenshots garage/m3200 with 0 and 1: same picture. No errors in the logs.
+- One headless m3200 pair (20261226-215000 / -215555): on 28.1 mean / 24.4 min / 25.4 low 10%,
+  off 27.4 / 23.8 / 24.1. FIFO methods 13-15 -> 5-7 ms per frame, FIFO idle 8 -> 12 ms: the FIFO
+  is no longer the limit; workers 58%, kernel 0 99%.

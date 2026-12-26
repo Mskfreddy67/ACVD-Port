@@ -59,6 +59,12 @@ void renderer_transform_program(const u8* words, u32 first, u32 count);
 void renderer_memory_written(u32 ea, u32 size);  // CPU-side transfer wrote guest memory
 // A transfer reads [ea, ea + bytes), rows `pitch` apart: rendered surfaces there are stored first.
 void renderer_surface_read(u32 ea, u32 pitch, u32 bytes);
+// An NV3089 copy at scale 1 of the 32-bit pixels [sx0, sx0 + w) x [sy0, sy0 + h) of the image at
+// `src` (pitch src_pitch, src_bytes read) to dst (pitch dst_pitch, pixels from 0, 0): true if the
+// renderer did it on the GPU (the source is a rendered surface; renderer.cpp "NV3089 copies").
+// After a copy done on the CPU anyway, renderer_gpu_blit_after_cpu(dst).
+bool renderer_gpu_blit(u32 src, u32 src_pitch, u32 src_bytes, u32 sx0, u32 sy0, u32 dst, u32 dst_pitch, u32 w, u32 h);
+void renderer_gpu_blit_after_cpu(u32 dst);
 // Before a label or reference write: main-memory surfaces rendered since the last one are stored.
 void renderer_store_main_surfaces();
 // Guest-write collection for the renderer's caches: the FIFO put pointer read right before the

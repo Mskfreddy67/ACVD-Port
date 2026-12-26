@@ -29,6 +29,9 @@ Game
 - The checks that the job code is the expected one no longer run again for every job (each job
   wrote a few header bytes next to the code, which made every check start over). Heavy fights
   gain several frames per second. ACVD_CODE_SEQ=0 turns it off.
+- A screen copy the game makes every frame in fights and in the garage is now made on the graphics
+  card instead of being read back to memory first (the renderer no longer waits 4-10 ms per frame
+  for the graphics card). ACVD_GPU_BLIT=0 turns it off.
 
 ## 0.1.6 (2026-12-26)
 
