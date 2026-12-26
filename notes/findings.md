@@ -2167,3 +2167,23 @@ What is known (edge_native.cpp, jq_native.cpp, earlier notes); the open points a
   on 20.3 21.0 | off 26.8 26.3 fps. The fight's load changes by 30% inside 10 s (draws ramp up,
   the end is light), so three blocks cannot show a few percent: no FPS figure. Kept as a safe
   bit-exact change by the user's decision (2026-12-26), like skin; no longer A/B.
+
+## 2026-12-26: GPU skin hybrid, stage 1: the skinned Edge jobs output indexes only
+Diagnostic (patch local\diag\gpu_skin_stage1_dump.patch, removed): with ACVD_JQ_VERIFY=40 every
+40th job recorded its DMA writes; for those that called SkinVertexes the LS tables after skin and
+the writes went to a file (m3200 fight, run 20261226-145108, 37,420 skinned jobs).
+- No skinned job writes vertex data. Each writes 1-2 blocks: the index buffer (u16, e.g. 6560
+  bytes for 1584 vertexes) and a 128/256-byte RSX command block: SET_INDEX_ARRAY (0x181c, u16),
+  DRAW_INDEX_ARRAY (0x1824), nothing in 0x1680/0x1740. The skinned positions (searched in every
+  write) never leave LS: they are only for the cull.
+- So the vertex arrays of these draws are the game's own buffers and the vertex program skins on
+  the GPU already (draw formats: float3 position, ub4 attributes, CMP 11-11-10 normals). The
+  planned hybrid (normals and tangents on the GPU) has nothing left to move.
+- The "normal" table holds only the bone index (byte 3; all 37,420 tables are zero after skin);
+  the "tangent" table holds other data (unit vectors in ~90%, junk in the rest), transformed and
+  normalized for nothing: only the positions feed the cull.
+- Consequence: the normal/tangent transform and both normalizations in SkinVertexes are dead work
+  for this game (~75-80% of skin time, skin ~33-35% of the job code: ~25% of the job threads'
+  work). Skipping them changes LS scratch only, not the DMA output; ACVD_JQ_VERIFY (compares the
+  writes) would prove it, the LS-level self-test would need to compare the positions and the
+  context only.
