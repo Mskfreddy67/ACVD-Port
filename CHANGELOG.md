@@ -1,29 +1,30 @@
 # Changelog
 
-## 0.1.6 (2026-12-25)
+## 0.1.6 (2026-12-26)
 
 After the update press Set up once: it rebuilds what changed.
 
 Fixed
-- A mission could hang on NOW LOADING, most likely in the first session (the launcher plays with
-  the recording of new SPU code on). The mission jobs' code, loaded again and again, was analysed
-  anew at every load before the game checked whether it was already recorded, and the load never
-  finished (seen with story mission 06-5). A piece already recorded is now recognised at once.
-  Checked on a copy of the author's save: hung before; loads, plays and reaches the Mission Report
-  after.
+- A mission could hang on NOW LOADING while the game recorded SPU code (the launcher always plays
+  with that on, so most likely in the first session). The mission jobs' code, loaded again and
+  again, was analysed anew at every load before the game checked whether it was already recorded,
+  and the load never finished (seen with story mission 06-5). A piece already recorded is now
+  recognised at once. Checked on a copy of the author's save: hung before; after, six story
+  missions (one per open area) load and play with recording on.
+
+Launcher
+- 235 more pieces of the game's mission code are translated during Set up: 178 found in EBOOT.elf
+  and 57 in the system library libsre (SPURS kernels 1-3; found by playing six story missions, one
+  per open area). Fights in these missions no longer slow down in the first session (before: 17-23
+  fps until the translation after the session). With the 63 pieces found earlier (also new in this
+  version), 298 in all.
+- The question after a session ("translate the SPU code met in play?") counts only new pieces, not
+  yet translated; before it gave the total of all recorded pieces.
 
 Controls
 - Workshop / Garage: hold the right mouse button and move the mouse to turn the camera around the
-  AC (as with the middle button or I / J / K / L). A right click without movement is still "back",
-  sent when the button is let go.
-
-Launcher
-- The question after a session ("translate the SPU code met in play?") counts only pieces not yet
-  translated; before it gave the total of all recorded pieces.
-- The SPU code of the game's mission jobs is translated by Set up: 241 pieces found in EBOOT.elf
-  (63 from story mission m3100, 178 more from m3400) and 57 met while a mission loads, found in the
-  system library libsre (SPURS kernels 1-3). A first mission no longer runs them slowly (fights at 17-23 fps until the
-  translation after the session).
+  AC (as with the middle button or I / J / K / L; see README, Controls). A right click without
+  movement is still "back", sent when the button is let go.
 
 ## 0.1.5 (2026-12-25)
 
