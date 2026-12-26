@@ -26,6 +26,9 @@ Game
   job computed never left it. Any job that goes another way still gets them in full. What the
   jobs send to the GPU is unchanged (checked against the original code on four scenes).
   ACVD_SKIN_POSONLY=0 turns it off.
+- The checks that the job code is the expected one no longer run again for every job (each job
+  wrote a few header bytes next to the code, which made every check start over). Heavy fights
+  gain several frames per second. ACVD_CODE_SEQ=0 turns it off.
 
 ## 0.1.6 (2026-12-26)
 

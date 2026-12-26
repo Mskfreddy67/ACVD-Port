@@ -492,9 +492,10 @@ std::atomic<u64> g_skin_calls{0}, g_skin_lazy{0}, g_skin_finished{0};
 // the index buffer size, the output ring transaction, the index DMA (+0x1350, +0x1f28), the command
 // block (+0x1650, +0x19a8) and their DMA helpers). None of it reads the normal or tangent table
 // (the vertex output, +0x14A8, is not among them). Checked by hash with the rest of the code from
-// +0x60 (the first function; the header words before it change at run time) to +0x9B70.
-constexpr u32 kPathCode = 0x60, kPathLen = 0x9b70;
-constexpr u64 kPathHash = 0xc8cc8220b02a470cull;
+// +0x60 (the first function) to +0x9B70: +0x60..+0x80 every time (its line also holds header words
+// the job writes), the rest once per change of its lines (code_ok).
+constexpr u32 kPathCode = 0x60, kPathLine = 0x80, kPathLen = 0x9b70;
+constexpr u64 kPathHeadHash = 0x08152c5f7f4e6dd9ull, kPathHash = 0x5093ed4d1478a884ull;
 const std::array<u32, kPathLen / 128>& path_bits() {
   static const std::array<u32, kPathLen / 128> bits = [] {
     std::array<u32, kPathLen / 128> b{};
@@ -631,7 +632,7 @@ bool skin(Thread& t) {
   // The normals and tangents only feed a vertex output. The job runner lets them wait (skin_lazy)
   // while the job stays on the code it runs when it outputs indexes only (skin_path_ok); its
   // matrices are kept, their LS space is free from here on (+0x58).
-  const bool lazy = t.skin_lazy && ab::skinpos_on() && code_ok(t, base + kPathCode, kPathLen - kPathCode, kPathHash);
+  const bool lazy = t.skin_lazy && ab::skinpos_on() && code_hash(t.ls + base + kPathCode, kPathLine - kPathCode) == kPathHeadHash && code_ok(t, base + kPathLine, kPathLen - kPathLine, kPathHash);
   if (lazy) {
     t.skin_pend = 1;
     t.skin_base = base;
@@ -1503,10 +1504,13 @@ constexpr Fn kFns[] = {{kNormalizeOff, kNormalizeLen, kNormalizeHash, normalize}
                        {kFillOff, kFillLen, kFillHash, zero_fill},
                        {kIdxOff, kIdxLen, kIdxHash, decomp_idx}};
 
-// Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen.
+// Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen, and
+// the write sequence number then (Thread::line_seq): a job writes into the image's first line every
+// time (data before the first function), which bumps code_gen; code none of whose lines was written
+// since is still the same and is not hashed again.
 struct Checked {
   u32 pc = 0;
-  u64 gen = 0;
+  u64 gen = 0, seq = 0;
   bool ok = false;
 };
 constexpr size_t kChecked = 16;  // the hooked functions and their callees, both slots
@@ -1521,11 +1525,27 @@ bool enabled() {
   return on && rt::ab::edge_on();  // ACVD_AB: on and off in turns for paired measurements
 }
 
+bool seq_check_on() {  // ACVD_CODE_SEQ=0: hash again after every code_gen change
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_CODE_SEQ");
+    return !e || std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
 bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
   Checked* slot = nullptr;
   for (size_t i = 0; i < kChecked; ++i)
     if (t_checked[i].pc == pc) slot = &t_checked[i];
   if (slot && slot->gen == t.code_gen) return slot->ok;
+  if (slot && slot->ok && seq_check_on()) {
+    bool same = true;
+    for (u32 l = pc >> 7; l <= (pc + len - 1) >> 7 && same; ++l) same = t.line_seq[l] <= slot->seq;
+    if (same) {
+      slot->gen = t.code_gen;
+      return true;
+    }
+  }
   if (!slot) {
     slot = &t_checked[0];
     for (size_t i = 0; i < kChecked; ++i)
@@ -1535,7 +1555,7 @@ bool code_ok(Thread& t, u32 pc, u32 len, u64 hash) {
   // Mark the function's lines as code, so a job image loaded over it bumps code_gen.
   if (ok)
     for (u32 l = pc >> 7; l <= (pc + len - 1) >> 7; ++l) t.code_lines[l >> 6] |= 1ull << (l & 63);
-  *slot = {pc, t.code_gen, ok};
+  *slot = {pc, t.code_gen, t.write_seq, ok};
   return ok;
 }
 

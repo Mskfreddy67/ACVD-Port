@@ -2239,3 +2239,24 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
 - So at the worst moments kernel 0 is not the limit: it waits ~40% for the jobs to finish. A native
   c35 (its own part ~18% of kernel 0 time, ~6 us per call) would mostly turn into more waiting
   there; the K0-ring (PR #2) has less to win (iterate ~18%, the small commands ~0.4 us each).
+
+## 2026-12-26: dead work in the jobs? None left; the code checks were the waste (ACVD_CODE_SEQ=0 turns the fix off)
+- Profile after the positions-only skin (run 20261226-180931, m3200_profile_diag.patch): skin still
+  37% of the job threads' step time. Cause: code_ok re-hashed every hooked function about 9 times a
+  job (~53 KB per job; counted in run 20261226-182342): each job writes header words at +0x3C..+0x44,
+  in the image's first 128-byte line, which also holds code, so code_gen moved every job and every
+  cached check was redone; the positions-only skin's 39 KB path hash made it much worse.
+- Fix (edge_native.cpp code_ok): keep the write sequence number of the check; after a code_gen
+  change the code is the same if none of its lines was written since (Thread::line_seq, the way
+  compiled chunks are kept, spu_interp.cpp unchanged_since). The path check is split: +0x60..+0x80
+  (the shared line) hashed every time, +0x80..+0x9B70 through code_ok.
+- After it (run 20261226-184508, uncapped): job code by function: cull 21%, transform 16%, +0x69F0
+  14%, decompress 11%, skin 11% (was 37%), main 5%; job threads' steps 73% -> 57%, kernel 0
+  waiting for the queue 34% -> 21%, FIFO idle 9 -> 4 ms per frame.
+- Dead work of the skin kind: none. DecompressVertexes writes only the positions and the bone
+  indexes for flavor 5 (the weights table, ut2, only for flavors 1-3: why the "tangent" table holds
+  stale data); transform's screen x, y and clip flags all feed the cull; +0x69F0's triangles feed
+  the cull; the cull's indexes are the output.
+- Checks: --edge-selftest all equal; ACVD_JQ_VERIFY garage 860,845 jobs 4 differ, m3200 182,086 1,
+  all the old cull signature. One headless m3200 pair (20261226-190427 / -191021): on 28.2 mean /
+  24.2 min / 24.2 low 10%, off 24.5 / 20.8 / 20.9; workers 57% at 42.5k jobs/s against 67% at 36.4k.
