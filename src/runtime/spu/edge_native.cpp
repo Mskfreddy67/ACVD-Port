@@ -1198,7 +1198,7 @@ bool decomp_idx(Thread& t) {
     const char* e = std::getenv("ACVD_EDGE_IDX");
     return !e || std::strcmp(e, "0") != 0;
   }();
-  if (!on) return false;
+  if (!on || !rt::ab::idx_on()) return false;  // ACVD_EDGE_IDX=0, or the off phase of ACVD_AB_SCOPE=idx
   const u32 eg = t.gpr[3].u32x[3], src = t.gpr[4].u32x[3];
   if ((eg & 15) || eg > kLsSize - 0x1a0 || (src & 15) || src > kLsSize - 16) return false;
   u8* const ls = t.ls;

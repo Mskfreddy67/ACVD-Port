@@ -2161,3 +2161,9 @@ What is known (edge_native.cpp, jq_native.cpp, earlier notes); the open points a
   SPU code (2.7x; a straight scalar version was only 1.2x: random bits and codes, branches).
   The function was 12-14% of the job code in combat, so ~8% of the job threads' work. FPS is
   measured once with the next steps together (the user's plan, 2026-12-26).
+- One uncapped m3200 run with an in-run switch (run 20261226-141621: ACVD_AB=1, ACVD_AB_SCOPE=idx
+  (new), ACVD_AB_PERIOD=10, --fps uncapped, ACVD_VSYNC_FORCE=1; other programs ~24% CPU). Combat
+  268-339 s, 5-s windows by phase: on 38.1 27.9 | off 35.7 31.7 | on 21.4 22.8 | off 22.2 19.9 |
+  on 20.3 21.0 | off 26.8 26.3 fps. The fight's load changes by 30% inside 10 s (draws ramp up,
+  the end is light), so three blocks cannot show a few percent: no FPS figure. Kept as a safe
+  bit-exact change by the user's decision (2026-12-26), like skin; no longer A/B.

@@ -4,7 +4,7 @@
 // window). ACVD_AB_SCOPE: "edge" (default: the Edge hooks: normalize, transform, skin, cull, fill),
 // "all" (also the render ring and the FMOD hooks), or one of the newer optimizations while the rest
 // stays on: "fifo" (rsx-fifo/renderer, fifo_on()), "decomp" (native DecompressVertexes), "combined"
-// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). "idle" (idle SPURS kernels 1-3 sleep, spu_channels.cpp). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
+// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). "idle" (idle SPURS kernels 1-3 sleep, spu_channels.cpp). "idx" (native DecompressIndexes, edge_native.cpp). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
 // only the fifo ones; ACVD_EDGE_DECOMP=0: only DecompressVertexes).
 #pragma once
 #include <atomic>
@@ -15,7 +15,7 @@ namespace rt::ab {
 
 struct State {
   bool active = false, all = false, fifo = false, fifo_env = true, decomp_env = true, only_new = false, new_decomp = false;
-  bool skinchk = false, skinchk_env = true;
+  bool skinchk = false, skinchk_env = true, idx = false;
   bool park = false, park_env = true, idle = false, idle_env = true, cdepth = false, cdepth_env = true;
   double half = 30;
   std::atomic<int> on{1};
@@ -32,7 +32,8 @@ struct State {
       idle = !std::strcmp(s, "idle");
       cdepth = !std::strcmp(s, "cdepth");
       skinchk = !std::strcmp(s, "skinchk");
-      only_new = fifo || new_decomp || park || idle || cdepth || skinchk;
+      idx = !std::strcmp(s, "idx");
+      only_new = fifo || new_decomp || park || idle || cdepth || skinchk || idx;
     }
     if (const char* f = std::getenv("ACVD_FIFO_OPT")) fifo_env = !*f || std::atoi(f) != 0;
     if (const char* p = std::getenv("ACVD_JQ_PARK"); p && *p) park_env = std::atoi(p) != 0;
@@ -71,6 +72,10 @@ inline bool color_depth_on() {  // a color surface bound as depth keeps its byte
 inline bool skinchk_on() {  // the shorter overflow checks in skin / normalize8 (edge_native.cpp); ACVD_SKIN_FASTCHECK=0: the full ones
   State& s = state();
   return s.active && s.skinchk ? s.on.load(std::memory_order_relaxed) != 0 : s.skinchk_env;
+}
+inline bool idx_on() {  // native DecompressIndexes (edge_native.cpp); ACVD_EDGE_IDX=0 keeps it off
+  State& s = state();
+  return !s.active || !s.idx || s.on.load(std::memory_order_relaxed) != 0;
 }
 inline bool park_on() {  // jobs set aside while they wait for their ring turn (jq_native.cpp)
   State& s = state();
