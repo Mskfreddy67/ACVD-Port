@@ -30,3 +30,8 @@ Thumbs.db
 
 # Analysis output (frames captured from the game)
 acvd-recomp/diag-out/
+
+# The game's icon and pictures (made from the player's own PS3_GAME/ICON0.PNG; never tracked)
+*.ico
+ICON0.PNG
+icon0.png

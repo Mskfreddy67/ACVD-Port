@@ -15,6 +15,7 @@
 #include "common/known_inputs.h"
 #include "common/privacy.h"
 #include "launcher/download.h"
+#include "launcher/icon.h"
 #include "launcher/inputs.h"
 
 namespace launcher {
@@ -180,7 +181,8 @@ bool step_current(const SetupConfig& c, size_t step) { return outputs_present(c,
 // What the game was built from beyond the generated code: also the release's sources (SOURCE.txt
 // names their commit; a development tree has none), so a newer release builds the game again.
 std::string built_stamp(const SetupConfig& c) {
-  return stamp(c, kRecompile) + "\n" + stamp(c, kSpu) + "\nsource " + content_hash(c.src / "SOURCE.txt");
+  return stamp(c, kRecompile) + "\n" + stamp(c, kSpu) + "\nsource " + content_hash(c.src / "SOURCE.txt") + "\nicon " +
+         file_stamp(game_icon_source(c.disc));
 }
 
 std::wstring tool_path_prefix(const SetupConfig& c) {
@@ -465,12 +467,20 @@ void Setup::run(SetupConfig c) {
       fs::remove(zip, ec);  // the unpacked tools stay; the archive is not needed again
     }
     finish_step(kToolchain, !fetched);
+    // The game's icon from the player's ICON0.PNG (icon.h): in acvd.exe, the shortcuts and the
+    // launcher's window. Not fatal: without it the neutral icon stays.
+    {
+      std::string why;
+      if (!make_game_icon(c.disc, c.data, &why)) log("game icon: " + why + " (the neutral icon stays)");
+      else if (is_file(game_icon_file(c.data))) log("game icon: " + narrow(game_icon_file(c.data).wstring()));
+    }
     // 2. Preparation tools (configure: the generated code is picked up when it exists).
     auto configure = [&] {
       return exec(cmake_exe(c),
                   {L"-S", fwd(c.src), L"-B", fwd(build_dir(c)), L"-G", L"Ninja", L"-DCMAKE_BUILD_TYPE=Release", L"-DCMAKE_C_COMPILER=clang",
                    L"-DCMAKE_CXX_COMPILER=clang++", L"-DACVD_GEN_DIR=" + fwd(gen_dir(c) / "ppu"),
-                   L"-DACVD_SPU_GEN_DIR=" + fwd(gen_dir(c) / "spu")},
+                   L"-DACVD_SPU_GEN_DIR=" + fwd(gen_dir(c) / "spu"),
+                   L"-DACVD_ICON=" + (is_file(game_icon_file(c.data)) ? fwd(game_icon_file(c.data)) : std::wstring())},
                   c.data);
     };
     set_step(kTools, StepState::Running);

@@ -2031,3 +2031,20 @@ given LS base; cmpjobs.py / cmpelf.py compare with the manifest's ranges).
   1094 k), 8 units of ~83 s CPU each (660 s; the other units ~105 s). Full SPU rebuild in the dev
   build: 12 min on 11 threads. (All 29 jobs at both slots gave +4063 chunks / +181 k: the covered
   jobs' code cut into chunks at other entries, duplicates; hence the manifest check.)
+
+## 2026-12-26: the game's icon from the player's ICON0.PNG (feature/game-icon)
+- src/launcher/icon.cpp (WIC decode, box-filter scale, ICO of 32-bit DIBs 16/32/48/256; 32 px and
+  up the whole 320x176 logo letterboxed on black, 16 px the middle square, as tools/make_icon.ps1).
+  Set up writes <data>/icon/game.ico before configuring (rewritten only when it changes, else the
+  game would relink every time; removed when ICON0.PNG is gone) and passes -DACVD_ICON=. CMake
+  writes build/game_icon.rc ("1 ICON <path>", or none) in place of src/runtime/game.rc; empty
+  ACVD_ICON falls back to local/acvd.ico (dev). built_stamp includes ICON0.PNG's stamp.
+- Shortcuts: create_link takes the icon (game.ico when present, else the launcher exe); after a
+  Set up update_shortcut_icons() redoes the ones the launcher made. The launcher window gets the
+  icon by WM_SETICON (startup, after Set up, after a data folder change); the release exe has no
+  ICON resource (launcher.rc only with local/acvd.ico, absent in the exported tree).
+- Checked: harness on D:/ACVD_disc (4 entries, 256 px viewed), missing PNG removes game.ico; acvd.exe
+  with -DACVD_ICON has ICON 1-4 + GROUP_ICON, with a missing file none; the launcher's Set up made
+  local/icon/game.ico and relinked acvd; WM_GETICON gives icons other than the class icon; a
+  create_link harness: icon location game.ico, or the exe without it.
+- .gitignore: *.ico, ICON0.PNG; export.py refuses tracked .ico / .png.

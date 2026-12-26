@@ -9,6 +9,10 @@ Launcher
 - Set up also finds the game's SPU job programs that no recorded piece covers (10 of the 29 in
   EBOOT.elf) and translates them, without the game having to run them first. Set up takes about
   1-1.5 minutes longer the first time.
+- The game's own icon: Set up makes it from your game folder's PS3_GAME\ICON0.PNG
+  (<data>\icon\game.ico, 16-256 px) and puts it into the game it builds, the game window, the
+  desktop and Start menu shortcuts and the launcher's window. Without ICON0.PNG the neutral icon
+  stays. The picture never leaves your PC: the release launcher file keeps the neutral icon.
 
 ## 0.1.6 (2026-12-26)
 

@@ -141,7 +141,9 @@ void save_record(const ac4::Ini& r) {
 
 fs::path path_of(const ac4::Ini& ini, const char* section, const char* key) { return fs::path(widen(ini.get_or(section, key, ""))); }
 
-std::string create_link(const fs::path& lnk, const fs::path& exe) {
+// The icon: the game's (<data>\icon\game.ico, made by Set up from the player's ICON0.PNG) when it
+// exists, else the launcher's own.
+std::string create_link(const fs::path& lnk, const fs::path& exe, const fs::path& icon) {
   std::error_code ec;
   fs::create_directories(lnk.parent_path(), ec);
   IShellLinkW* sl = nullptr;
@@ -149,7 +151,7 @@ std::string create_link(const fs::path& lnk, const fs::path& exe) {
   sl->SetPath(exe.c_str());
   sl->SetWorkingDirectory(exe.parent_path().c_str());
   sl->SetDescription(L"ARMORED CORE: VERDICT DAY PC port: the launcher (PLAY starts the game)");
-  sl->SetIconLocation(exe.c_str(), 0);
+  sl->SetIconLocation(!icon.empty() && is_file(icon) ? icon.c_str() : exe.c_str(), 0);
   IPersistFile* pf = nullptr;
   HRESULT hr = sl->QueryInterface(IID_PPV_ARGS(&pf));
   if (SUCCEEDED(hr)) {
@@ -346,10 +348,10 @@ void record_shortcut_answer(const std::string& answer) {
   save_record(r);
 }
 
-std::string make_shortcuts(const fs::path& exe, const std::string& version, bool want_desktop, bool want_start_menu) {
+std::string make_shortcuts(const fs::path& exe, const std::string& version, bool want_desktop, bool want_start_menu, const fs::path& icon) {
   fs::path desktop = known_folder(UserFolder::Desktop) / kShortcutName, start = known_folder(UserFolder::StartMenuPrograms) / kShortcutName;
-  std::string err = want_desktop ? create_link(desktop, exe) : "";
-  std::string err2 = want_start_menu ? create_link(start, exe) : "";
+  std::string err = want_desktop ? create_link(desktop, exe, icon) : "";
+  std::string err2 = want_start_menu ? create_link(start, exe, icon) : "";
   ac4::Ini r = load_record();
   r.set("shortcuts", "answer", "yes");
   r.set("shortcuts", "desktop", want_desktop && err.empty() ? narrow(desktop.wstring()) : "");
@@ -385,18 +387,25 @@ int compare_versions(const std::string& a, const std::string& b) {
   return 0;
 }
 
-bool retarget_shortcuts(const fs::path& exe, const std::string& version) {
+bool retarget_shortcuts(const fs::path& exe, const std::string& version, const fs::path& icon) {
   Shortcuts s = read_shortcuts();
   if (!s.made() || same_path(s.target, exe)) return false;
   if (compare_versions(version, s.version) <= 0 && is_file(s.target)) return false;  // an older or equal launcher: theirs stay
   bool changed = false;
   for (const fs::path& lnk : {s.desktop, s.start_menu})
-    if (ours(lnk) && create_link(lnk, exe).empty()) changed = true;  // one the player deleted stays deleted
+    if (ours(lnk) && create_link(lnk, exe, icon).empty()) changed = true;  // one the player deleted stays deleted
   ac4::Ini r = load_record();
   r.set("shortcuts", "target", narrow(exe.wstring()));
   r.set("shortcuts", "version", version);
   save_record(r);
   return changed;
+}
+
+void update_shortcut_icons(const fs::path& icon) {
+  Shortcuts s = read_shortcuts();
+  if (!s.made() || !is_file(s.target)) return;
+  for (const fs::path& lnk : {s.desktop, s.start_menu})
+    if (ours(lnk)) create_link(lnk, s.target, icon);
 }
 
 unsigned long long path_bytes(const fs::path& p) {

@@ -123,11 +123,26 @@ if(ACVD_GEN_SRC)
   target_compile_options(acvd_spu_gen PRIVATE -O2 ${AC4_CPU_FLAGS} -fno-strict-aliasing -frounding-math -w)
   add_library(ac4_spu_gen ALIAS acvd_spu_gen)
 
-  add_executable(acvd ${ACVD_RT_SRC} ${AC4_UTF8_RC} src/runtime/game.rc)
-  # The game's icon, when tools/make_icon.ps1 has made it from the disc (local/, not in git).
-  if(EXISTS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
-    set_source_files_properties(src/runtime/game.rc PROPERTIES COMPILE_DEFINITIONS ACVD_HAVE_ICON
-                                OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+  add_executable(acvd ${ACVD_RT_SRC} ${AC4_UTF8_RC})
+  # The game's icon (icon 1: the file's and the game window's, gpu/window.cpp): made from the
+  # player's own PS3_GAME/ICON0.PNG, by the launcher's Set up (<data>/icon/game.ico, passed here) or
+  # for development builds by tools/make_icon.ps1 (local/acvd.ico). Never in git or a release.
+  set(ACVD_ICON "" CACHE FILEPATH "The game's icon (.ico) for acvd.exe; empty: local/acvd.ico when it exists")
+  set(acvd_icon "${ACVD_ICON}")
+  if(NOT acvd_icon AND EXISTS ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+    set(acvd_icon ${CMAKE_SOURCE_DIR}/local/acvd.ico)
+  endif()
+  if(acvd_icon AND EXISTS "${acvd_icon}")
+    file(TO_CMAKE_PATH "${acvd_icon}" acvd_icon)
+    file(WRITE ${CMAKE_BINARY_DIR}/game_icon.rc.new "1 ICON \"${acvd_icon}\"\n")
+  else()
+    file(WRITE ${CMAKE_BINARY_DIR}/game_icon.rc.new "// no game icon: Windows' default\n")
+    set(acvd_icon "")
+  endif()
+  configure_file(${CMAKE_BINARY_DIR}/game_icon.rc.new ${CMAKE_BINARY_DIR}/game_icon.rc COPYONLY)  # rewritten only when it changes
+  target_sources(acvd PRIVATE ${CMAKE_BINARY_DIR}/game_icon.rc)
+  if(acvd_icon)
+    set_source_files_properties(${CMAKE_BINARY_DIR}/game_icon.rc PROPERTIES OBJECT_DEPENDS "${acvd_icon}")
   endif()
   if(NOT AC4_DEV)  # players' builds open no console window (the run log holds every message)
     set_target_properties(acvd PROPERTIES WIN32_EXECUTABLE ON)
@@ -164,6 +179,7 @@ add_executable(acvd-launcher WIN32
   src/launcher/download.cpp
   src/launcher/source.cpp
   src/launcher/install.cpp
+  src/launcher/icon.cpp
   src/launcher/launcher.rc)
 # The launcher's file version (its properties): the numbers of VERSION, for its resource file only.
 string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" ac4_version_numbers "${AC4_VERSION}")
@@ -182,7 +198,7 @@ if(AC4_SOURCE_ZIP)
   set_source_files_properties(${CMAKE_BINARY_DIR}/launcher_source.rc PROPERTIES OBJECT_DEPENDS "${ac4_source_zip}")
 endif()
 target_include_directories(acvd-launcher PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 ole32 uuid advapi32 dwmapi uxtheme)
+target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 ole32 uuid advapi32 dwmapi uxtheme windowscodecs)
 target_link_options(acvd-launcher PRIVATE -municode)
 target_compile_options(acvd-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 set_target_properties(acvd-launcher PROPERTIES OUTPUT_NAME ACVD-Launcher)

@@ -1,5 +1,5 @@
 # Builds local\acvd.ico (the game's own icon) from the disc's PS3_GAME\ICON0.PNG, for the build to
-# put in acvd.exe and its window (src/runtime/game.rc). The picture is the game's: it stays in
+# put in acvd.exe and its window (CMakeLists: game_icon.rc). The picture is the game's: it stays in
 # local\ (not in git), made from the user's own disc.
 #   .\tools\make_icon.ps1 [-Disc D:\ACVD_disc]
 param([string]$Disc = "D:\ACVD_disc")

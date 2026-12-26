@@ -23,7 +23,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # Developer-only: analysis dumps, screenshots, internal notes, the README's picture.
 EXCLUDE_PREFIXES = ("acvd-recomp/diag-out/", "notes/", "docs/", ".claude/")
 # Game-derived or secret things must never be tracked; refuse to pack them if they are.
-FORBIDDEN_SUFFIXES = (".elf", ".self", ".sprx", ".bdt", ".bhd", ".rap", ".spurec", ".shrec", ".dxbc", ".key")
+FORBIDDEN_SUFFIXES = (".elf", ".self", ".sprx", ".bdt", ".bhd", ".rap", ".spurec", ".shrec", ".dxbc", ".key",
+                      # pictures: the game's icon (ICON0.PNG, game.ico) is made on the player's PC only
+                      ".ico", ".png")
 
 
 def git(*args: str) -> bytes:

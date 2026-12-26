@@ -33,6 +33,7 @@
 #include "common/known_inputs.h"
 #include "common/settings_file.h"
 #include "launcher/inputs.h"
+#include "launcher/icon.h"
 #include "launcher/install.h"
 #include "launcher/process.h"
 #include "launcher/resource.h"
@@ -736,6 +737,8 @@ fs::path rebase(const fs::path& p, const fs::path& from, const fs::path& to) {
   return ec ? p : to / rel;
 }
 
+void apply_window_icon();
+
 // The game data goes to p from now on (moved already, or a new install there).
 void set_data(const fs::path& p) {
   std::error_code ec;
@@ -745,6 +748,7 @@ void set_data(const fs::path& p) {
   g_place_ok.clear();
   g_data_counted = false;
   save_paths();
+  apply_window_icon();
   if (g_embedded && !g_cfg.disc.empty()) ensure_source(true);
   move_to_user_dir();
   load_settings_controls();
@@ -910,6 +914,30 @@ INT_PTR CALLBACK shortcuts_proc(HWND d, UINT msg, WPARAM wp, LPARAM) {
   return FALSE;
 }
 
+// The game's icon made by Set up (icon.h), or empty: the shortcuts then show the launcher's.
+fs::path shortcut_icon() {
+  std::error_code ec;
+  fs::path ico = g_cfg.data.empty() ? fs::path() : game_icon_file(g_cfg.data);
+  return !ico.empty() && fs::is_regular_file(ico, ec) ? ico : fs::path();
+}
+
+// The window shows the game's icon once Set up has made it; the launcher file itself keeps its own
+// (a release launcher has no game picture in it).
+void apply_window_icon() {
+  static HICON big = nullptr, small = nullptr;
+  HICON b = nullptr, sm = nullptr;
+  if (fs::path ico = shortcut_icon(); !ico.empty()) {
+    b = static_cast<HICON>(LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE));
+    sm = static_cast<HICON>(LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE));
+  }
+  SendMessageW(g_wnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(b));  // null: the class icon again
+  SendMessageW(g_wnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(sm));
+  if (big) DestroyIcon(big);
+  if (small) DestroyIcon(small);
+  big = b;
+  small = sm;
+}
+
 // After the first successful Set up (once per Windows user; More... offers them again).
 void offer_shortcuts() {
   if (!read_shortcuts().answer.empty()) return;
@@ -920,7 +948,7 @@ void offer_shortcuts() {
     record_shortcut_answer("no");
     return;
   }
-  std::string err = make_shortcuts(g_self, AC4_VERSION, (chosen & 1) != 0, (chosen & 2) != 0);
+  std::string err = make_shortcuts(g_self, AC4_VERSION, (chosen & 1) != 0, (chosen & 2) != 0, shortcut_icon());
   if (!err.empty()) message(widen(err), MB_ICONWARNING);
 }
 
@@ -1500,6 +1528,8 @@ void on_setup_update() {
       g_data_counted = false;
       refresh_data_row();
       FlashWindow(g_wnd, TRUE);
+      apply_window_icon();
+      update_shortcut_icons(shortcut_icon());
       if (g_embedded && read_shortcuts().answer.empty()) offer_shortcuts();
     }
   }
@@ -1508,7 +1538,8 @@ void on_setup_update() {
 // At the start, with the window up: shortcuts of an older launcher open this one; a new copy of
 // the launcher offers the earlier install.
 void on_startup() {
-  if (g_embedded) retarget_shortcuts(g_self, AC4_VERSION);  // the shortcuts it made open this launcher from now on
+  apply_window_icon();  // the game's, when a Set up of this data folder made it
+  if (g_embedded) retarget_shortcuts(g_self, AC4_VERSION, shortcut_icon());  // the shortcuts it made open this launcher from now on
   if (g_offer_pending) offer_earlier_install();
   note_install();
   refresh_data_row();
@@ -1682,7 +1713,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kMenuShortcuts:
           if (read_shortcuts().made()) remove_shortcuts();
-          else if (std::string err = make_shortcuts(g_self, AC4_VERSION); !err.empty()) message(widen(err), MB_ICONWARNING);
+          else if (std::string err = make_shortcuts(g_self, AC4_VERSION, true, true, shortcut_icon()); !err.empty()) message(widen(err), MB_ICONWARNING);
           update_buttons();
           break;
         case kMenuRemove:
