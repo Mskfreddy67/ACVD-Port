@@ -2048,3 +2048,13 @@ given LS base; cmpjobs.py / cmpelf.py compare with the manifest's ranges).
   local/icon/game.ico and relinked acvd; WM_GETICON gives icons other than the class icon; a
   create_link harness: icon location game.ico, or the exe without it.
 - .gitignore: *.ico, ICON0.PNG; export.py refuses tracked .ico / .png.
+
+## 2026-12-26: 12 records from a movie (libdmuxpamf), the author's session 20261226-112701
+- The session (19 min; m3310, m3300, m3230, m3530 and the garage) recorded nothing in the fights;
+  12 records at 973 s, right after vdec opened an MPEG-2 stream (a movie): DLSpursManagerCellSpurs
+  Kernel1, LS 0x30e0..0x6cc8, code in lle/libdmuxpamf.elf (97 ranges) and eboot.elf (9 ranges).
+- gen_spu_manifest.py: 5452 records, 0 not found, --verify 5452 equal; the manifest gets 12 lines.
+  Records kept in local/diag/spu_runtime/movie_dmux.
+- The same session: the heaviest fight (445-525 s, 2400-2700 draws per frame) ran at 18-22 steps/s
+  with 19 stalls of 100-190 ms; FIFO thread ~28 ms on CPU per frame (methods ~18 ms): the known
+  fight frame rate issue (perf-roadmap), not the SPU code.
