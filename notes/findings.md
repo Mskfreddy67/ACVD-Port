@@ -2134,3 +2134,30 @@ What is known (edge_native.cpp, jq_native.cpp, earlier notes); the open points a
   ~1-2% of skin. Nothing left at 2-4% that is bit-exact and cheap.
 - So the remaining reserve is in large changes only (GPU hybrid skinning, native kernel 0
   handlers, +0x69F0); the user paused the FPS work here (2026-12-26).
+
+## 2026-12-26: native edgeGeomDecompressIndexes (+0x69F0), bit-exact (ACVD_EDGE_IDX=0 turns it off)
+- The algorithm is OveredV's (port/acv_edge_hooks.c section 6, MIT): delta lanes, the 1-bit stream,
+  the 2-bit triangle codes. Done as SIMD/branch-free code: deltas 8 lanes at a time, the merge one
+  1-bit-stream byte at a time with pshufb tables, triangles with the corners picked by shift.
+- What the SPU code writes besides the indexes, all reproduced (ACVD_JQ_VERIFY found the first
+  two: a small index buffer goes out in a 128-byte DMA write, so its junk is output):
+  - the delta buffer at src + align16(8 + n1 + n2), 32 deltas (64 bytes) at a time, the running
+    sums as stored; deltas read past the stream come from the bytes after it;
+  - the triangles to the end of the last 8-triangle group, decoded on from the scratch; they go
+    over the delta buffer;
+  - its scratch in the uniform table ctx[0] & 15: the merged list (16 entries at a time) and a copy
+    of 16 * ceil(n2 / 16) bytes from s2, made after the delta buffer was written (so its end may
+    hold deltas). The padding triangles read past that copy, i.e. what the table held, so the
+    native version writes the scratch too: otherwise the SPU code's junk would depend on which
+    path ran before.
+- Declines (the SPU code runs) only on stream shapes no real call had (byte 7, first code, 1-bit
+  stream length, bits vs deltas, n < 12, overlaps).
+- Self-test (--edge-selftest): 6000 random calls per slot and 150 snapshots of real m3200 calls
+  (local/diag/idx_dump), the whole LS compared except the stack frame below $1: 0 differ, 0 real
+  calls declined. ACVD_JQ_VERIFY=20 in the m3200 fight (run 20261226-135928): 64,255 jobs, 0
+  differ (with ACVD_EDGE_IDX=0: 62,936 jobs, 0 differ; the first version without the junk: 1453
+  differ). One mismatch at exit had the old replay signature (reads 3, replayed 2; 2026-12-18).
+- Speed on the real snapshots, warm: ~4.5 us per 1000 indexes against ~12 us for the recompiled
+  SPU code (2.7x; a straight scalar version was only 1.2x: random bits and codes, branches).
+  The function was 12-14% of the job code in combat, so ~8% of the job threads' work. FPS is
+  measured once with the next steps together (the user's plan, 2026-12-26).

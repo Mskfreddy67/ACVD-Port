@@ -13,6 +13,7 @@
 // the recompiled code's, bit for bit (selftest() checks it on a million elements per function).
 #include "runtime/spu/edge_native.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <atomic>
@@ -28,6 +29,7 @@
 
 #include <immintrin.h>
 
+#include "common/bytes.h"
 #include "runtime/ab_switch.h"
 #include "runtime/log.h"
 #include "spu/spu_ops.h"
@@ -121,6 +123,10 @@ inline u32 be32(const u8* p) {
   return __builtin_bswap32(v);
 }
 inline u16 be16(const u8* p) { return u16((u16(p[0]) << 8) | p[1]); }
+inline void put_be16(u8* p, u16 v) {
+  p[0] = u8(v >> 8);
+  p[1] = u8(v);
+}
 inline void put_be32(u8* p, u32 v) {
   v = __builtin_bswap32(v);
   std::memcpy(p, &v, 4);
@@ -1154,6 +1160,256 @@ bool decomp(Thread& t) {
   return true;
 }
 
+// ---- edgeGeomDecompressIndexes(EdgeGeomSpuContext* ctx, void* src) at +0x69F0 ----
+// The algorithm is OveredV's (shameless-vibecoder/OveredV, port/acv_edge_hooks.c, section 6,
+// MIT license): the same function at the same offset in ACV's job. Edge's compressed triangle
+// list at src (16-aligned), decoded in place: header be16 num_deltas, be16 base_delta, be16
+// bytes of the 1-bit stream, u8 bits per delta; then the 1-bit stream, the 2-bit stream (one code
+// per triangle, 4 per byte, high bits first) and the packed deltas (high bits first).
+//  1. deltas: d - base_delta summed in 8 interleaved lanes (delta i goes to lane i & 7);
+//  2. the 1-bit stream, high bit first: 0 = the next sequential index (0, 1, 2, ...), 1 = the next
+//     delta;
+//  3. per triangle code 0/1/2: a new triangle on two of the previous one's corners plus one new
+//     index; code 3: three new indexes.
+// ctx: +0x06 high nibble = index flavor (only 2 and 3 are compressed; others just set +0x50),
+// +0x190 be16 index count. Writes the indexes over src, ctx+0x50 = src, ctx+0x58 = the free
+// pointer (end of the indexes, rounded up to 16). It was 12-14% of the job code in combat
+// (a pipelined integer loop of ~520 SPU instructions). Declines (the SPU code runs) on streams of
+// a shape no real call had (see below).
+// Every byte the SPU code writes is written here too, the same (the self-test compares the whole LS
+// but the stack frame below $1): the delta buffer (src + align16(8 + n1 + n2), 32 deltas at a
+// time, the running sums as stored), its scratch in the uniform table ctx[0] & 15 (the merged list
+// and a copy of the 2-bit stream), and the triangles to the end of the last 8-triangle group, over
+// the delta buffer. Past the indexes those are junk, but a small index buffer goes out in a 128-byte
+// DMA write, so they are output (ACVD_JQ_VERIFY found them).
+constexpr u32 kIdxLen = 0x948;  // through the loop's last branch and an lnop (+0x7334)
+constexpr u64 kIdxHash = 0x91f131e776048440ull;
+std::atomic<u64> g_idx_native{0};
+
+struct IdxScratch {
+  u16 deltas[16384 + 64];
+  u16 pre[16384 + 64];
+  u16 out[16384 + 64];
+  u8 copy[4096];
+};
+
+bool decomp_idx(Thread& t) {
+  static const bool on = [] {
+    const char* e = std::getenv("ACVD_EDGE_IDX");
+    return !e || std::strcmp(e, "0") != 0;
+  }();
+  if (!on) return false;
+  const u32 eg = t.gpr[3].u32x[3], src = t.gpr[4].u32x[3];
+  if ((eg & 15) || eg > kLsSize - 0x1a0 || (src & 15) || src > kLsSize - 16) return false;
+  u8* const ls = t.ls;
+  const u32 n_idx = be16(ls + eg + 0x190);
+  const u32 lr_slot = (t.gpr[1].u32x[3] + 16) & 0x3fff0;  // the prologue's stqd $0, 16($1), on every path
+  if (n_idx == 0) {  // the SPU code returns at once
+    ops::store_ls(t, lr_slot, t.gpr[0]);
+    return true;
+  }
+  const u32 flavor = ls[eg + 6] >> 4;
+  if (flavor != 2 && flavor != 3) {
+    ops::store_ls(t, lr_slot, t.gpr[0]);
+    put_be32(ls + eg + 0x50, src);
+    note_ls_write(t, eg + 0x50, 4);
+    return true;
+  }
+  if (n_idx % 3 || n_idx > 16383 || n_idx < 12) return false;  // under 4 triangles the SPU code's pipeline reads past the streams
+  // Its triangle stores go 8 triangles (48 bytes) at a time: the last group runs on past the end.
+  const u32 n_tris = n_idx / 3, out_bytes = (n_idx * 2 + 15) & ~15u, tris_pad = (n_tris + 7) & ~7u;
+  if (6 * tris_pad > kLsSize - src) return false;
+  const u32 n_deltas = be16(ls + src), n1_bytes = be16(ls + src + 4), bits = ls[src + 6];
+  const u16 base_delta = be16(ls + src + 2);
+  // It unpacks the deltas 32 at a time into a buffer right after the 1-bit and 2-bit streams.
+  const u32 n2_bytes = (2 * n_tris + 7) >> 3, n1_bits = n1_bytes * 8, nd32 = (n_deltas + 31) & ~31u;
+  // 0..12 bits, and 0 bits exactly when there are no deltas, in the real calls; other values made
+  // the SPU code run past its streams in the self-test.
+  if (bits > 12 || (bits == 0) != (n_deltas == 0) || nd32 > 16384 || n1_bits > 16384) return false;
+  const u32 s1 = src + 8, s2 = s1 + n1_bytes, sd = s2 + n2_bytes, sd_bytes = (nd32 * bits + 7) >> 3;
+  const u32 dbuf = src + ((8 + n1_bytes + n2_bytes + 15) & ~15u), dbuf_end = dbuf + 2 * nd32;
+  if (sd > kLsSize || sd_bytes + 8 > kLsSize - sd || dbuf_end > kLsSize) return false;
+  // Only streams of the shape every real one had (400 snapshots of m3200, 2026-12-26) are decoded
+  // here: header byte 7 zero, the first triangle code 3, the 1-bit stream exactly as long as the
+  // triangles need (whole bytes, the bits after zero), and one delta per 1 bit. On other bytes the
+  // SPU code reads further than this version does (a nonzero byte 7 changes its result).
+  if (ls[src + 7] != 0 || ((ls[s2] >> 6) & 3) != 3) return false;
+  // Codes 3 (both bits set), counted 32 at a time: bit pairs of v & v >> 1 at the even bits.
+  u32 code3 = 0;
+  {
+    const u32 full = n_tris >> 2;
+    u32 b = 0;
+    for (; b + 8 <= full; b += 8) {
+      u64 w;
+      std::memcpy(&w, ls + s2 + b, 8);
+      code3 += u32(__builtin_popcountll(w & (w >> 1) & 0x5555555555555555ull));
+    }
+    for (; b < full; ++b) code3 += u32(__builtin_popcount(ls[s2 + b] & (ls[s2 + b] >> 1) & 0x55));
+    if (n_tris & 3) {
+      const u32 v = ls[s2 + full] & (0xff00u >> (2 * (n_tris & 3)));
+      code3 += u32(__builtin_popcount(v & (v >> 1) & 0x55));
+    }
+  }
+  const u32 need = n_tris + 2 * code3;
+  if (n1_bytes != (need + 7) / 8) return false;
+  // The SPU code merges the 1-bit stream two bytes at a time, so for an odd length it merges one
+  // byte more (the 2-bit stream's first byte), with up to 8 deltas past the last.
+  const u32 n_merge = (n1_bytes + 1) & ~1u;
+  if (need & 7 && (ls[s1 + n1_bytes - 1] & ((1u << (8 - (need & 7))) - 1))) return false;
+  u32 ones = 0;
+  {
+    u32 b = 0;
+    for (; b + 8 <= n1_bytes; b += 8) {
+      u64 w;
+      std::memcpy(&w, ls + s1 + b, 8);
+      ones += u32(__builtin_popcountll(w));
+    }
+    for (; b < n1_bytes; ++b) ones += u32(__builtin_popcount(ls[s1 + b]));
+  }
+  if (ones != n_deltas) return false;
+  // The SPU code's scratch (the uniform table ctx[0] & 15) must be aligned and clear of the streams,
+  // the context and the indexes, as in every real call, or its result would depend on the overlap.
+  const u32 sc = be32(ls + eg + 0x10 + 4 * (ls[eg] & 15)), sc_end = sc + 16 * n_merge + ((n2_bytes + 15) & ~15u) + 16;
+  const u32 in_end = std::max({sd + sd_bytes + 4, src + 6 * tris_pad, dbuf_end});
+  auto overlap = [](u32 a0, u32 a1, u32 b0, u32 b1) { return a0 < b1 && b0 < a1; };
+  if ((sc & 15) || sc_end > kLsSize || overlap(sc, sc_end, src, in_end) || overlap(sc, sc_end, eg, eg + 0x1a0)) return false;
+  if (overlap(src, in_end, eg, eg + 0x1a0) || overlap(src, in_end, lr_slot, lr_slot + 16)) return false;
+  // The merge reads deltas on past the buffer (from LS), the padding reads on past the copy.
+  const u32 list = 8 * n_merge, copy = sc + 2 * list, copied = (n2_bytes + 15) & ~15u;
+  if (dbuf + 2 * list + 16 > kLsSize || copy + copied + 128 > kLsSize || overlap(sc, copy + copied, lr_slot, lr_slot + 16)) return false;
+
+  thread_local std::unique_ptr<IdxScratch> scratch = std::make_unique<IdxScratch>();
+  u16* const deltas = scratch->deltas;
+  u16* const pre = scratch->pre;
+  u16* const out = scratch->out;
+  // 1. Deltas (host order), 8 interleaved running sums.
+  {
+    __m128i acc = _mm_setzero_si128();
+    const __m128i base = _mm_set1_epi16(s16(base_delta));
+    const u8* p = ls + sd;
+    const u64 mask = (1u << bits) - 1;
+    u32 pos = 0;
+    alignas(16) u16 d[8];
+    for (u32 i = 0; i < nd32; i += 8) {
+      for (u32 k = 0; k < 8; ++k) {
+        u64 raw;
+        std::memcpy(&raw, p + (pos >> 3), 8);
+        d[k] = bits ? u16((__builtin_bswap64(raw) >> (64 - bits - (pos & 7))) & mask) : 0;
+        pos += bits;
+      }
+      acc = _mm_add_epi16(acc, _mm_sub_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(d)), base));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(deltas + i), acc);
+    }
+  }
+  // 2. The 1-bit stream: sequential indexes or the next delta (no branches: the bits are random).
+  // Past its buffer the SPU code's deltas are what LS holds there.
+  for (u32 i = nd32; i < n_deltas + 16; ++i) deltas[i] = be16(ls + dbuf + 2 * i);
+  {
+    // Per byte: the 8 deltas from di shuffled to the 1 bits, seq + (zeros before) at the 0 bits.
+    struct MergeTables {
+      alignas(16) u8 shuf[256][16];
+      alignas(16) u16 zeros[256][8], ones[256][8];
+    };
+    static const MergeTables tab = [] {
+      MergeTables t{};
+      for (u32 v = 0; v < 256; ++v) {
+        u32 o = 0;
+        for (u32 k = 0; k < 8; ++k) {
+          const u32 bit = (v >> (7 - k)) & 1;
+          t.shuf[v][2 * k] = u8(2 * o), t.shuf[v][2 * k + 1] = u8(2 * o + 1);
+          t.zeros[v][k] = u16(k - o);
+          t.ones[v][k] = bit ? 0xffff : 0;
+          o += bit;
+        }
+      }
+      return t;
+    }();
+    u32 seq = 0, di = 0;
+    for (u32 b = 0; b < n_merge; ++b) {
+      const u32 v = ls[s1 + b];
+      const __m128i dv = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(deltas + di)),
+                                          _mm_load_si128(reinterpret_cast<const __m128i*>(tab.shuf[v])));
+      const __m128i sv = _mm_add_epi16(_mm_set1_epi16(s16(seq)), _mm_load_si128(reinterpret_cast<const __m128i*>(tab.zeros[v])));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(pre + 8 * b),
+                       _mm_blendv_epi8(sv, dv, _mm_load_si128(reinterpret_cast<const __m128i*>(tab.ones[v]))));
+      const u32 o = u32(__builtin_popcount(v));
+      di += o;
+      seq += 8 - o;
+    }
+  }
+  // 3. Triangles (no branches either: the codes are random). Codes 0/1/2 take two of the previous
+  // corners and one new index, code 3 three new ones.
+  {
+    // First corner by code: pa, pc, pb, new; second: pc, pb, pa, new + 1 (16-bit lanes, picked by shift).
+    u64 pa = 0, pb = 0, pc = 0;
+    u32 pi = 0;
+    for (u32 tr = 0; tr < n_tris; ++tr) {
+      const u32 c = (ls[s2 + (tr >> 2)] >> (6 - 2 * (tr & 3))) & 3, three = (c + 1) >> 2;
+      const u64 p0 = pre[pi], p1 = pre[pi + 1];
+      const u64 la = pa | pc << 16 | pb << 32 | p0 << 48, lb = pc | pb << 16 | pa << 32 | p1 << 48;
+      const u64 a = (la >> (16 * c)) & 0xffff, b = (lb >> (16 * c)) & 0xffff, cc = pre[pi + 2 * three];
+      pi += 1 + 2 * three;
+      pa = a, pb = b, pc = cc;
+      out[3 * tr] = u16(a), out[3 * tr + 1] = u16(b), out[3 * tr + 2] = u16(cc);
+    }
+  }
+  // Its scratch: the merged list (8 * n_merge entries), then a copy of 16 * ceil(n2 / 16) bytes from
+  // s2, made after the delta buffer was written (so it may hold some of it).
+  u8* const cp = scratch->copy;
+  for (u32 j = 0; j < copied; ++j) {
+    const u32 a = s2 + j;
+    cp[j] = a >= dbuf && a < dbuf_end ? u8((a - dbuf) & 1 ? deltas[(a - dbuf) >> 1] : deltas[(a - dbuf) >> 1] >> 8) : ls[a];
+  }
+  auto cbyte = [&](u32 j) -> u32 { return j < copied ? cp[j] : ls[copy + j]; };  // past the copy: what the table held
+  // The rest of the last 8-triangle group: the SPU code's stores run on with more triangles, their
+  // codes and indexes read on from its scratch. The job's output DMA of a small index buffer takes
+  // more than the indexes (a 128-byte write), so these bytes, and the delta buffer's, are output.
+  const u32 n_pad = 3 * tris_pad;
+  if (n_pad > n_idx) {
+    u16 pa = out[n_idx - 3], pb = out[n_idx - 2], pc = out[n_idx - 1];
+    u32 pi = need;
+    auto pre_at = [&](u32 i) -> u16 {
+      if (i < list) return pre[i];
+      const u32 j = 2 * (i - list);
+      return u16((cbyte(j) << 8) | cbyte(j + 1));
+    };
+    for (u32 tr = n_tris; tr < tris_pad; ++tr) {
+      const u32 c = (cbyte(tr >> 2) >> (6 - 2 * (tr & 3))) & 3;
+      u16 a, b, cc;
+      switch (c) {
+        case 0: a = pa, b = pc, cc = pre_at(pi++); break;
+        case 1: a = pc, b = pb, cc = pre_at(pi++); break;
+        case 2: a = pb, b = pa, cc = pre_at(pi++); break;
+        default: a = pre_at(pi), b = pre_at(pi + 1), cc = pre_at(pi + 2), pi += 3; break;
+      }
+      pa = a, pb = b, pc = cc;
+      out[3 * tr] = a, out[3 * tr + 1] = b, out[3 * tr + 2] = cc;
+    }
+  }
+  // Its delta buffer, its scratch, then the triangles over the delta buffer.
+  auto put_be16s = [](u8* dst, const u16* v, u32 n) {
+    const __m128i bswap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8)
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 2 * i), _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v + i)), bswap));
+    for (; i < n; ++i) put_be16(dst + 2 * i, v[i]);
+  };
+  put_be16s(ls + dbuf, deltas, nd32);
+  put_be16s(ls + sc, pre, list);
+  std::memcpy(ls + copy, cp, copied);
+  note_ls_write(t, sc, copy + copied - sc);
+  put_be16s(ls + src, out, n_pad);
+  note_ls_write(t, src, std::max(dbuf_end, src + 2 * n_pad) - src);
+  ops::store_ls(t, lr_slot, t.gpr[0]);
+  put_be32(ls + eg + 0x50, src);
+  put_be32(ls + eg + 0x58, src + out_bytes);
+  note_ls_write(t, eg + 0x50, 12);
+  const u64 n = g_idx_native.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || (n >= 65536 && (n & (n - 1)) == 0))
+    LOG_I("edge", "DecompressIndexes run natively %llu times (ACVD_EDGE_IDX=0 turns it off)", (unsigned long long)n);
+  return true;
+}
+
 // ---- dispatch ----
 struct Fn {
   u32 off, len;
@@ -1164,7 +1420,8 @@ constexpr Fn kFns[] = {{kNormalizeOff, kNormalizeLen, kNormalizeHash, normalize}
                        {kTransformOff, kTransformLen, kTransformHash, transform},
                        {kDecompOff, kDecompLen, kDecompHash, decomp},
                        {kSkinOff, kSkinLen, kSkinHash, skin},
-                       {kFillOff, kFillLen, kFillHash, zero_fill}};
+                       {kFillOff, kFillLen, kFillHash, zero_fill},
+                       {kIdxOff, kIdxLen, kIdxHash, decomp_idx}};
 
 // Per SPU thread: whether the code at a hooked address was the expected one, as of code_gen.
 struct Checked {
@@ -1901,9 +2158,215 @@ int test_decomp(Rig& g, u32 slot, std::mt19937& rng) {
   return bad ? 1 : 0;
 }
 
+// DecompressIndexes, the SPU code's side: run from the entry (t.pc) to the return at kSentinel
+// (where the caller put "br ."), doing the three-instruction store of +0x190, which has no
+// compiled version in this harness, by hand when the decoding path calls it.
+bool idx_run_spu(Thread& r, u32 slot) {
+  const u32 eg = r.gpr[3].u32x[3] & 0x3fff0;
+  const u32 flavor = r.ls[eg + 6] >> 4, n_idx = be16(r.ls + eg + 0x190);
+  if (n_idx && (flavor == 2 || flavor == 3)) {
+    if (!run_to(r, slot + kCullStoreEnd, 1u << 22)) return false;
+    put_be32(r.ls + (r.gpr[3].u32x[3] & 0x3fff0) + 0x58, r.gpr[4].u32x[3]);
+    r.pc = r.gpr[0].u32x[3] & 0x3fffc;
+  }
+  return run_to(r, kSentinel, 1u << 22);
+}
+
+// Compares the SPU code's result with the native one: $0, $1, $80-$127 and the whole LS except
+// the stack frame below $1, which the native version leaves alone. `before` is the LS at the entry.
+bool idx_equal(const Thread& ref, const Thread& nat, const u8* before, u32 eg, u32 src, u32 r1, const char* what, u64& bad) {
+  bool diff = false;
+  for (int i = 0; i < 128; ++i)
+    if ((i < 2 || i >= 80) && std::memcmp(&ref.gpr[i], &nat.gpr[i], 16)) {
+      if (bad < 6) std::printf("%s: register $%d differs\n", what, i);
+      diff = true;
+    }
+  const u32 n_idx = be16(before + eg + 0x190);
+  auto masked = [&](u32 i) { return i + 80 >= r1 && i < r1; };
+  u32 rs = 0, re = 0, count = 0;
+  std::string ranges;
+  for (u32 i = 0; i <= kLsSize; ++i) {
+    const bool d = i < kLsSize && !masked(i) && ref.ls[i] != nat.ls[i];
+    if (d) {
+      ++count;
+      if (!rs || i > re + 64) {
+        if (rs) ranges += ac4::strprintf(" %05x..%05x", rs, re);
+        rs = i;
+      }
+      re = i;
+    }
+  }
+  if (rs) ranges += ac4::strprintf(" %05x..%05x", rs, re);
+  if (count) {
+    if (bad < 6) std::printf("%s: eg %05x src %05x n %u: %u LS bytes differ:%s\n", what, eg, src, n_idx, count, ranges.c_str());
+    diff = true;
+  }
+  if (diff) ++bad;
+  return !diff;
+}
+
+// DecompressIndexes on snapshots of real calls (local/diag/idx_dump/idx_*.bin: the whole LS, the
+// 128 registers and the pc at the function's entry), if they are there.
+int test_idx_real(Rig& g, u32 slot) {
+  u64 n = 0, bad = 0, declined = 0, idx_total = 0;
+  double t_spu = 0, t_nat = 0;
+  using clk = std::chrono::steady_clock;
+  std::vector<u8> d(kLsSize + 2048 + 4);
+  for (u32 k = 0; k < 1000; ++k) {
+    char name[64];
+    std::snprintf(name, sizeof name, "local/diag/idx_dump/idx_%03u.bin", k);
+    FILE* f = std::fopen(name, "rb");
+    if (!f) break;
+    const size_t got = std::fread(d.data(), 1, d.size(), f);
+    std::fclose(f);
+    if (got != d.size()) continue;
+    u32 pc;
+    std::memcpy(&pc, &d[kLsSize + 2048], 4);
+    const u32 base = pc >= kSlotB ? kSlotB : kSlotA;
+    if (pc - base != kIdxOff || base != slot) continue;
+    for (Thread* t : {g.ref.get(), g.nat.get()}) {
+      std::memcpy(t->ls, d.data(), kLsSize);
+      std::memcpy(t->gpr, &d[kLsSize], 2048);
+      put_be32(t->ls + kSentinel, 0x32000000);  // br .
+      t->gpr[0] = ops::scalar(kSentinel);
+      t->pc = pc;
+    }
+    std::vector<u8> before(g.ref->ls, g.ref->ls + kLsSize);
+    const u32 eg = g.ref->gpr[3].u32x[3], src = g.ref->gpr[4].u32x[3], r1 = g.ref->gpr[1].u32x[3];
+    ++n;
+    const auto t0 = clk::now();
+    const bool took = call(*g.nat);
+    const auto t1 = clk::now();
+    if (!took) {
+      ++declined;
+      continue;
+    }
+    if (!idx_run_spu(*g.ref, slot)) {
+      std::printf("idx real %u: the SPU code did not return\n", k);
+      return 1;
+    }
+    t_nat += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    t_spu += std::chrono::duration<double, std::micro>(clk::now() - t1).count();
+    idx_total += be16(before.data() + eg + 0x190);
+    char what[48];
+    std::snprintf(what, sizeof what, "idx real %u", k);
+    idx_equal(*g.ref, *g.nat, before.data(), eg, src, r1, what, bad);
+  }
+  std::printf("DecompressIndexes, real calls, slot %05x: %llu snapshots (%llu declined), %llu differ", slot, (unsigned long long)n,
+              (unsigned long long)declined, (unsigned long long)bad);
+  if (idx_total)  // one cold call each: a rough figure
+    std::printf("; per 1000 indexes: SPU code %.1f us, native %.1f us", 1000 * t_spu / double(idx_total), 1000 * t_nat / double(idx_total));
+  std::printf("\n");
+  return bad ? 1 : 0;
+}
+
+// DecompressIndexes: random well-formed streams (every flavor, counts, bit widths, densities of
+// the 1-bit stream, triangle codes) and junk around them.
+int test_idx(Rig& g, u32 slot, std::mt19937& rng) {
+  constexpr u32 kCtx = 0x13000, kSrc = 0x13400, kScratch = 0x20000, kLo = 0x12f00, kHi = 0x30000;
+  u64 cases = 0, bad = 0, declined = 0, idx_total = 0;
+  std::vector<u8> win(kHi - kLo);
+  while (cases < 6000) {
+    for (size_t i = 0; i < win.size(); i += 4) {
+      const u32 w = rng();
+      std::memcpy(&win[i], &w, 4);
+    }
+    u8* ctx = &win[kCtx - kLo];
+    u8* src = &win[kSrc - kLo];
+    u32 n_tris = cases < 60 ? u32(cases) : 1 + rng() % (cases % 9 == 0 ? 5461 : 400);
+    const u32 kind = cases < 60 ? 0 : rng() % 16;
+    u32 n_idx = 3 * n_tris;
+    u32 flavor = 2 + rng() % 2;
+    if (kind == 1) flavor = rng() % 16;               // any flavor
+    if (kind == 2 && n_idx) n_idx += 1 + rng() % 2;   // not a multiple of 3: declined
+    ctx[6] = u8((flavor << 4) | (rng() & 15));
+    ctx[0x190] = u8(n_idx >> 8), ctx[0x191] = u8(n_idx);
+    const u32 tbl = kind == 15 ? rng() % 16 : 3;  // the scratch table (3 in every real call)
+    ctx[0] = u8((ctx[0] & 0xf0) | tbl);
+    for (u32 k = 0; k < 16; ++k) put_be32(ctx + 0x10 + 4 * k, 0x2e000 + 0x80 * k);  // aligned, out of the way
+    put_be32(ctx + 0x10 + 4 * tbl, kScratch);
+    const u32 n2 = (2 * n_tris + 7) >> 3;
+    std::vector<u8> s2(n2 + 1);
+    const u32 p3 = kind == 3 ? 100 : kind == 4 ? 0 : rng() % 101;  // percent of code 3
+    u32 code3 = 0;
+    for (u32 tr = 0; tr < n_tris; ++tr) {
+      const u32 c = (tr == 0 || u32(rng() % 100) < p3) ? 3 : rng() % 3;
+      code3 += c == 3;
+      s2[tr >> 2] |= u8(c << (6 - 2 * (tr & 3)));
+    }
+    if (n_tris & 3) s2[n_tris >> 2] |= u8(rng() & ((1u << (8 - 2 * (n_tris & 3))) - 1));  // junk in the last byte
+    const u32 need = n_tris + 2 * code3;
+    u32 n1 = (need + 7) / 8 + (kind == 5 ? rng() % 4 : 0);  // longer: declined
+    if (n1 > 2048) n1 = 2048;
+    const u32 dens = kind == 6 ? 0 : kind == 7 ? 100 : rng() % 101;  // percent of ones
+    std::vector<u8> s1(n1);
+    u32 ones = 0;
+    for (u32 b = 0; b < n1; ++b) {
+      if (rng() % 8 == 0) continue;  // whole zero bytes
+      for (int k = 0; k < 8; ++k)
+        if (u32(rng() % 100) < dens && (8 * b + 7 - k < need || kind == 14)) s1[b] |= u8(1 << k), ++ones;  // 14: bits past the end
+    }
+    u32 n_deltas = ones + (kind == 8 ? rng() % 9 : 0);
+    if (kind == 9 && ones) n_deltas = ones - 1;  // one delta short: declined
+    const u32 bits = n_deltas == 0 ? 0 : kind == 11 ? 12 : 1 + rng() % 12;
+    const u16 base = u16(kind == 12 ? 0 : rng());
+    src[0] = u8(n_deltas >> 8), src[1] = u8(n_deltas);
+    src[2] = u8(base >> 8), src[3] = u8(base);
+    src[4] = u8(n1 >> 8), src[5] = u8(n1);
+    src[6] = u8(bits);
+    src[7] = kind == 13 ? u8(1 + rng() % 255) : 0;  // 13: a nonzero header byte 7, declined
+    std::memcpy(src + 8, s1.data(), n1);
+    std::memcpy(src + 8 + n1, s2.data(), n2);  // the deltas follow (random bytes already there)
+    if (kSrc + 8 + n1 + n2 + (n_deltas * bits + 7) / 8 + 64 > kScratch || kSrc + 2 * n_idx + 32 > kScratch) {
+      ++cases;
+      continue;
+    }
+    for (Thread* t : {g.ref.get(), g.nat.get()}) {
+      std::memcpy(t->ls + kLo, win.data(), win.size());
+      std::mt19937 r2(u32(cases) * 7919u + 3);
+      for (int i = 2; i < 128; ++i)
+        for (int k = 0; k < 4; ++k) t->gpr[i].u32x[k] = r2();
+      put_be32(t->ls + kSentinel, 0x32000000);  // br .
+      t->gpr[3] = ops::scalar(kCtx);
+      t->gpr[4] = ops::scalar(kSrc);
+      t->gpr[0] = ops::scalar(kSentinel);
+      t->gpr[1] = ops::scalar(0x3fe00);
+      t->pc = slot + kIdxOff;
+    }
+    std::memcpy(g.nat->ls, g.ref->ls, kLsSize);  // the bytes left apart on purpose by the last case
+    std::vector<u8> before(g.ref->ls, g.ref->ls + kLsSize);
+    if (!call(*g.nat)) {
+      ++declined;
+      if (g.nat->pc != slot + kIdxOff || std::memcmp(g.nat->ls, before.data(), kLsSize)) {
+        std::printf("idx: a declined call changed something (tris %u kind %u)\n", n_tris, kind);
+        return 1;
+      }
+      if (n_tris >= 4 && kind != 2 && kind != 5 && kind != 8 && kind != 9 && kind != 13 && kind != 14 && bad++ < 6) std::printf("idx: declined unexpectedly (tris %u kind %u flavor %u)\n", n_tris, kind, flavor);
+      ++cases;
+      continue;
+    }
+    if (g.nat->pc != kSentinel) {
+      std::printf("idx: the native version did not return\n");
+      return 1;
+    }
+    if (!idx_run_spu(*g.ref, slot)) {
+      std::printf("idx: the SPU code did not return (tris %u kind %u)\n", n_tris, kind);
+      return 1;
+    }
+    char what[80];
+    std::snprintf(what, sizeof what, "idx case %llu (tris %u kind %u flavor %u bits %u)", (unsigned long long)cases, n_tris, kind, flavor, bits);
+    idx_equal(*g.ref, *g.nat, before.data(), kCtx, kSrc, 0x3fe00, what, bad);
+    idx_total += n_idx;
+    ++cases;
+  }
+  std::printf("DecompressIndexes, slot %05x: %llu calls (%llu declined), %llu indexes, %llu differ\n", slot, (unsigned long long)cases,
+              (unsigned long long)declined, (unsigned long long)idx_total, (unsigned long long)bad);
+  return bad ? 1 : 0;
+}
 }  // namespace
 
 int selftest(const std::string& eboot, u64 job_offset) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // the lines before a fatal stop must not be lost
   _mm_setcsr(_mm_getcsr() | 0xE040);  // the SPU host thread's FTZ + DAZ + round toward zero
   std::ifstream f(eboot, std::ios::binary);
   if (!f) {
@@ -1954,6 +2417,11 @@ int selftest(const std::string& eboot, u64 job_offset) {
       std::printf("the job image at 0x%llx is not the expected one\n", (unsigned long long)job_offset);
       return 2;
     }
+    if (only && std::string(only) == "idx") {
+      if (!std::getenv("ACVD_SELFTEST_REAL_ONLY")) rc |= test_idx(g, slot, rng);
+      rc |= test_idx_real(g, slot);
+      continue;
+    }
     if (only && std::string(only) == "skin") {
       rc |= test_skin(g, slot, rng);
       continue;
@@ -1966,6 +2434,8 @@ int selftest(const std::string& eboot, u64 job_offset) {
     }
     rc |= test_cull(g, slot, rng);
     if (!only) rc |= test_fill(g, slot, rng);  // last: the other tests' random sequences stay as they were
+    if (!only) rc |= test_idx(g, slot, rng);
+    if (!only) rc |= test_idx_real(g, slot);
   }
   std::printf(rc ? "FAILED\n" : "all equal\n");
   return rc;

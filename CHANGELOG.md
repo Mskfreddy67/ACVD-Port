@@ -16,6 +16,11 @@ Launcher
   desktop and Start menu shortcuts and the launcher's window. Without ICON0.PNG the neutral icon
   stays. The picture never leaves your PC: the release launcher file keeps the neutral icon.
 
+Game
+- The job code that unpacks the 3D models' triangle lists runs as native code (about 2.7 times
+  faster, the same result to the bit, checked against the original code). ACVD_EDGE_IDX=0 turns it
+  off.
+
 ## 0.1.6 (2026-12-26)
 
 After the update press Set up once: it rebuilds what changed.
