@@ -19,7 +19,8 @@ Launcher
 Game
 - The job code that unpacks the 3D models' triangle lists runs as native code (about 2.7 times
   faster, the same result to the bit, checked against the original code). ACVD_EDGE_IDX=0 turns it
-  off.
+  off. The decoding algorithm comes from OveredV, the Armored Core V port (MIT; see
+  THIRD_PARTY.md).
 
 ## 0.1.6 (2026-12-26)
 
