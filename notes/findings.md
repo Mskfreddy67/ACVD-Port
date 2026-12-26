@@ -2227,3 +2227,15 @@ the writes went to a file (m3200 fight, run 20261226-145108, 37,420 skinned jobs
   31-36%. By elimination it is kernel 0, the job dispatcher (its own share cannot be read from the
   thread load: it spins at ~100% either way); the earlier estimate put its own work at a ~33 fps
   ceiling.
+
+## 2026-12-26: kernel 0 after the positions-only skin (headless m3200, uncapped)
+Run 20261226-180931 (diag patch local\diag\k0_profile_after_skinpos_diag.patch, removed: jq thread
+timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-345 s.
+- Heavy windows (19-22 fps): kernel 0 iterate ~18%, own command work ~36% (c35 ~18%, c21 ~6%,
+  c12/c19 ~3% each, c34 2-4%), waiting for room in the job queue (full) 33-35% + TrySync 5-8%, so
+  ~54% own work, ~40% waiting. Job threads: steps 65-75%, asleep 16-29%, asleep with the start
+  window full only ~3.5%.
+- Lighter windows (31-42 fps): kernel 0 waits 21-28%, job threads asleep 26-35%.
+- So at the worst moments kernel 0 is not the limit: it waits ~40% for the jobs to finish. A native
+  c35 (its own part ~18% of kernel 0 time, ~6 us per call) would mostly turn into more waiting
+  there; the K0-ring (PR #2) has less to win (iterate ~18%, the small commands ~0.4 us each).
