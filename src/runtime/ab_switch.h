@@ -4,7 +4,7 @@
 // window). ACVD_AB_SCOPE: "edge" (default: the Edge hooks: normalize, transform, skin, cull, fill),
 // "all" (also the render ring and the FMOD hooks), or one of the newer optimizations while the rest
 // stays on: "fifo" (rsx-fifo/renderer, fifo_on()), "decomp" (native DecompressVertexes), "combined"
-// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). "idle" (idle SPURS kernels 1-3 sleep, spu_channels.cpp). "idx" (native DecompressIndexes, edge_native.cpp). "skinpos" (SkinVertexes for the positions only, edge_native.cpp). "gpublit" (NV3089 copies of rendered surfaces on the GPU, renderer.cpp). "drawcmd" (kernel 0's draw command body, draw_native.cpp). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
+// (both), "park" (jq_native.cpp: jobs set aside while they wait for their ring turn). "idle" (idle SPURS kernels 1-3 sleep, spu_channels.cpp). "idx" (native DecompressIndexes, edge_native.cpp). "skinpos" (SkinVertexes for the positions only, edge_native.cpp). "gpublit" (NV3089 copies of rendered surfaces on the GPU, renderer.cpp). Off unless ACVD_AB is set. ACVD_V02_OPT=0 keeps both off for the whole run (ACVD_FIFO_OPT=0:
 // only the fifo ones; ACVD_EDGE_DECOMP=0: only DecompressVertexes).
 #pragma once
 #include <atomic>
@@ -15,7 +15,7 @@ namespace rt::ab {
 
 struct State {
   bool active = false, all = false, fifo = false, fifo_env = true, decomp_env = true, only_new = false, new_decomp = false;
-  bool skinchk = false, skinchk_env = true, idx = false, skinpos = false, skinpos_env = true, gpublit = false, drawcmd = false;
+  bool skinchk = false, skinchk_env = true, idx = false, skinpos = false, skinpos_env = true, gpublit = false;
   bool park = false, park_env = true, idle = false, idle_env = true, cdepth = false, cdepth_env = true;
   double half = 30;
   std::atomic<int> on{1};
@@ -35,8 +35,7 @@ struct State {
       idx = !std::strcmp(s, "idx");
       skinpos = !std::strcmp(s, "skinpos");
       gpublit = !std::strcmp(s, "gpublit");
-      drawcmd = !std::strcmp(s, "drawcmd");
-      only_new = fifo || new_decomp || park || idle || cdepth || skinchk || idx || skinpos || gpublit || drawcmd;
+      only_new = fifo || new_decomp || park || idle || cdepth || skinchk || idx || skinpos || gpublit;
     }
     if (const char* f = std::getenv("ACVD_FIFO_OPT")) fifo_env = !*f || std::atoi(f) != 0;
     if (const char* p = std::getenv("ACVD_JQ_PARK"); p && *p) park_env = std::atoi(p) != 0;
@@ -88,11 +87,6 @@ inline bool skinpos_on() {  // SkinVertexes for the positions only (edge_native.
 inline bool gpublit_on() {  // NV3089 copies of rendered surfaces on the GPU (renderer.cpp); ACVD_GPU_BLIT=0 keeps them on the CPU
   State& s = state();
   return !s.active || !s.gpublit || s.on.load(std::memory_order_relaxed) != 0;
-}
-inline bool drawcmd_on() {  // kernel 0's draw command body natively (draw_native.cpp); ACVD_DRAW_NATIVE=0 keeps it off
-  State& s = state();
-  if (s.active && s.drawcmd) return s.on.load(std::memory_order_relaxed) != 0;
-  return !s.active || !s.all || s.on.load(std::memory_order_relaxed) != 0;  // as other_on()
 }
 inline bool park_on() {  // jobs set aside while they wait for their ring turn (jq_native.cpp)
   State& s = state();

@@ -2317,3 +2317,11 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
   garage 131,072 calls, m3200 65,536, 0 differ. VERIFY garage 837,752 / 4, m3200 193,572 / 2 (old
   cull signature). m3200 run 20261227-090341 with it on: sortie, combat, sound fine, 27.4 / 23.1 /
   24.6 with background load (not a comparison). FPS pair pending (needs the background closed).
+- Per-call time (ACVD_DRAW_CHECK with TSC timers, run 20261227-093736, local\diag\
+  draw_native_cycles_diag.patch): the body 0xbd00..0xc378 costs ~2200-2600 cycles a call in the
+  recompiled code, ~1000 native (both warm). Saved ~0.45 us x ~20k calls/s: ~1% of kernel 0, below
+  what a pair can show. So the ~6 us "c35 own" of the K0 profile is not the body: it is 0x6178
+  (room in the command buffer) and the handler around it. Dropped and reverted (patch
+  local\diag\draw_native_c35.patch). The m3200 pairs of 09:12-09:30 were unusable anyway (one run
+  desynced in the menus; background load up to 20-40%: 29.5 off in the clean run, 17.9 / 26.0 in
+  the loaded pair).
