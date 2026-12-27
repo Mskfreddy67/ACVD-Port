@@ -2286,3 +2286,13 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
 - One headless m3200 pair (20261226-215000 / -215555): on 28.1 mean / 24.4 min / 25.4 low 10%,
   off 27.4 / 23.8 / 24.1. FIFO methods 13-15 -> 5-7 ms per frame, FIFO idle 8 -> 12 ms: the FIFO
   is no longer the limit; workers 58%, kernel 0 99%.
+
+## 2026-12-27: SPU registers in locals in the recompiled chunks: dropped
+- Recompiler change (local\diag\spurecomp_local_regs.patch): chunks of >= 64 instructions without
+  STOP copy the registers they can name into a local array on entry and back at every exit
+  (SPU_EXIT redefined per chunk), so the compiler could keep them in host registers. 3017 chunks,
+  c35's (0xbd00..0xc62c, 588 instructions) among them. Generator with it off: byte-identical to
+  before (9360 common chunks). VERIFY garage 809,282 / 4, m3200 179,930 / 2 (old cull signature).
+- One m3200 pair (20261227-075634 new / -080229 old): 23.8 / 14.7 / 18.0 against 26.6 / 20.7 /
+  22.5, with 25-40% background CPU (Firefox, AyuGram, Wallpaper Engine). Not repeated: the second
+  minus for this idea after B' (2026-12-17); dropped, local/gen/spu regenerated without it.
