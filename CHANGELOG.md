@@ -23,6 +23,11 @@ Launcher
   are gone.
 
 Game
+- In the game's menus moving the mouse no longer moves the selection: the wheel steps up and down,
+  the left button chooses, the right one goes back, so a mouse moved while you choose changes
+  nothing. SYSTEM > PC SETTINGS > MOUSE MOVES MENU CURSOR (settings.ini [mouse] menu_move = true)
+  brings the old way back (the mouse also moves the Sortie map's cursor then). Missions are as
+  before.
 - The job code that unpacks the 3D models' triangle lists runs as native code (about 2.7 times
   faster, the same result to the bit, checked against the original code). ACVD_EDGE_IDX=0 turns it
   off. The decoding algorithm comes from OveredV, the Armored Core V port (MIT; see

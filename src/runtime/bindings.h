@@ -36,6 +36,9 @@ struct MouseSettings {
   // The stick deflection the slowest movement gets (past the game's dead zone), and the curve on
   // the speed (below 1: small movements answer more strongly, for fine aim).
   double deadzone = 0.2, curve = 0.65;
+  // In the game's menus: moving the mouse steps the selection (and the Sortie map's cursor). Off:
+  // only the wheel, the buttons and the keys do; the mouse moved while choosing changes nothing.
+  bool menu_move = false;
 };
 
 // Input codes: Windows virtual-key codes 1-255, mouse buttons kMouse + 0..4, wheel up/down.

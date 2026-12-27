@@ -97,13 +97,14 @@ std::atomic<double> g_sensitivity_x{1.0}, g_sensitivity_y{1.0};
 std::atomic<bool> g_invert_x{false}, g_invert_y{false};
 std::atomic<MouseMode> g_mouse_mode{MouseMode::Stick};
 std::atomic<double> g_mouse_deadzone{0.2}, g_mouse_curve{0.65};
+std::atomic<bool> g_menu_move{false};  // [mouse] menu_move
 std::chrono::steady_clock::time_point g_wheel_up_until, g_wheel_down_until;
 // The mouse as the right stick: the deflection the game's last read got (-1..1 per axis), and when.
 double g_mouse_rx = 0, g_mouse_ry = 0;
 std::chrono::steady_clock::time_point g_mouse_read;
-// In the game's menus (scene_started) the mouse drives the cursor instead: every kMenuStep counts of
-// movement are one step, a short push of the left stick (the menus and the sortie map both take it),
-// the wheel steps up and down, the left button is CROSS and the right one CIRCLE. With the middle
+// In the game's menus (scene_started) the wheel steps up and down; with [mouse] menu_move = true the
+// movement drives the cursor too: every kMenuStep counts of movement are one step, a short push of
+// the left stick (the menus and the sortie map both take it); off (the default) it changes nothing, the left button is CROSS and the right one CIRCLE. With the middle
 // button held the mouse is the right stick, as in missions (turns the AC in the Workshop). So it is
 // with the right button held and moved (a drag): a right click without movement is still CIRCLE,
 // sent when the button is let go.
@@ -274,6 +275,7 @@ void load(const ac4::Ini& ini) {
   };
   unit("deadzone", 0.0, 0.6, &m.deadzone);
   unit("curve", 0.3, 1.5, &m.curve);
+  if (auto v = ini.get("mouse", "menu_move")) m.menu_move = equal_ci(trim(*v), "true") || trim(*v) == "1";
   set_mouse(m);
   size_t bound = 0;
   std::string bound_list, unbound_list;
@@ -293,6 +295,7 @@ void load(const ac4::Ini& ini) {
   LOG_I("input", "keyboard/mouse: %zu of %zu controls bound; mouse as the %s, sensitivity %.3f x, %.3f y, dead zone %.2f, curve %.2f%s%s",
         bound, kControlCount, m.mode == MouseMode::Camera ? "camera" : "right stick", m.sensitivity_x, m.sensitivity_y, m.deadzone, m.curve,
         m.invert_x ? ", X inverted" : "", m.invert_y ? ", Y inverted" : "");
+  LOG_I("input", "menus: %s", m.menu_move ? "the mouse movement steps the selection (menu_move = true)" : "the wheel steps the selection, the mouse movement does not");
   LOG_I("input", "key map: %zu bound controls:%s", bound, bound_list.c_str());
   LOG_I("input", "key map: %zu unbound controls:%s", kControlCount - bound, unbound_list.c_str());
 }
@@ -317,6 +320,7 @@ void store(ac4::Ini& ini) {
   ini.set("mouse", "mode", mouse_mode_name(g_mouse_mode.load()));
   ini.set("mouse", "deadzone", ac4::strprintf("%.2f", g_mouse_deadzone.load()));
   ini.set("mouse", "curve", ac4::strprintf("%.2f", g_mouse_curve.load()));
+  ini.set("mouse", "menu_move", g_menu_move.load() ? "true" : "false");
 }
 
 std::vector<u32> get(size_t c, Layer l) {
@@ -444,7 +448,7 @@ PadOut sample(bool deliver) {
     }
     if (in_menu && !menu_look) {
       g_mouse_rx = g_mouse_ry = 0;
-      const bool c = input_mouse_captured();
+      const bool c = input_mouse_captured() && g_menu_move.load(std::memory_order_relaxed);
       menu_mouse(c ? double(dx) * g_sensitivity_x.load(std::memory_order_relaxed) : 0,
                  c ? double(dy) * g_sensitivity_y.load(std::memory_order_relaxed) : 0, now);
     } else if (input_mouse_captured()) {
@@ -502,7 +506,7 @@ MouseSettings mouse() {
   return {g_sensitivity_x.load(std::memory_order_relaxed), g_sensitivity_y.load(std::memory_order_relaxed),
           g_invert_x.load(std::memory_order_relaxed), g_invert_y.load(std::memory_order_relaxed),
           g_mouse_mode.load(std::memory_order_relaxed), g_mouse_deadzone.load(std::memory_order_relaxed),
-          g_mouse_curve.load(std::memory_order_relaxed)};
+          g_mouse_curve.load(std::memory_order_relaxed), g_menu_move.load(std::memory_order_relaxed)};
 }
 
 void set_mouse(const MouseSettings& m) {
@@ -513,6 +517,7 @@ void set_mouse(const MouseSettings& m) {
   g_mouse_mode = m.mode;
   g_mouse_deadzone = m.deadzone;
   g_mouse_curve = m.curve;
+  g_menu_move = m.menu_move;
 }
 
 }  // namespace rt::bindings

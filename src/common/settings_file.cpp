@@ -55,7 +55,10 @@ const char* const kMouse =
     "sensitivity_x = 1.0\n"
     "sensitivity_y = 1.0\n"
     "invert_x = false\n"
-    "invert_y = false\n";
+    "invert_y = false\n"
+    "# In the game's menus: true lets moving the mouse step the selection (and the Sortie map's\n"
+    "# cursor); false: only the wheel (up and down), the buttons and the keys do\n"
+    "menu_move = false\n";
 
 const char* const kKeyboardHead =
     "[keyboard]\n"
@@ -132,7 +135,7 @@ const char* const kMenuHead =
     "[menu]\n"
     "# Keys in the game's menus (where a menu item is highlighted), as in [keyboard]: an input listed\n"
     "# here drives this control in menus; inputs not listed keep their [keyboard] control there. The\n"
-    "# mouse points and clicks (left: choose, right: back, wheel: up and down). On screens without a\n"
+    "# mouse clicks (left: choose, right: back) and the wheel steps up and down ([mouse] menu_move). On screens without a\n"
     "# menu (title, movies, the mission report) the confirm and back keys and a click press Start;\n"
     "# the confirm keys and a click then press Cross unless a menu opened (the report waits for it).\n";
 

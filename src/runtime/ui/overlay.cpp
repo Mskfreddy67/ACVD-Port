@@ -34,7 +34,7 @@ using Clock = std::chrono::steady_clock;
 // ---------------------------------------------------------------------------------------------
 // Model: two pages of rows, rebuilt from the live settings after every change.
 enum class Kind { Choice, Slider, Binding, Buttons };
-enum Id { kFps, kMode, kMonitor, kWindow, kFsResolution, kFsRefresh, kRenderScale, kMouseMode, kSensitivityX, kSensitivityY, kInvertX, kInvertY, kBind, kButtons };
+enum Id { kFps, kMode, kMonitor, kWindow, kFsResolution, kFsRefresh, kRenderScale, kMouseMode, kSensitivityX, kSensitivityY, kInvertX, kInvertY, kMenuMove, kBind, kButtons };
 
 struct Row {
   Kind kind = Kind::Choice;
@@ -319,6 +319,15 @@ std::vector<Row> build_rows(int page) {
       inv.index = (axis ? ms.invert_y : ms.invert_x) ? 1 : 0;
       rows.push_back(inv);
     }
+    if (page == 1) {  // in the game's menus: the selection follows the mouse movement, or only the wheel
+      Row mv;
+      mv.kind = Kind::Choice;
+      mv.id = kMenuMove;
+      mv.label = "MOUSE MOVES MENU CURSOR";
+      mv.options = {"OFF", "ON"};
+      mv.index = ms.menu_move ? 1 : 0;
+      rows.push_back(mv);
+    }
     const bool menu = page == 2;
     std::vector<size_t> order;  // the MENU KEYS page in its own order (directions, choose, back, ...)
     if (menu) {
@@ -552,6 +561,13 @@ void apply_choice(Row& r, int index) {
     case kInvertY: {
       bindings::MouseSettings m = bindings::mouse();
       (r.id == kInvertX ? m.invert_x : m.invert_y) = index == 1;
+      bindings::set_mouse(m);
+      settings::save_bindings();
+      break;
+    }
+    case kMenuMove: {
+      bindings::MouseSettings m = bindings::mouse();
+      m.menu_move = index == 1;
       bindings::set_mouse(m);
       settings::save_bindings();
       break;
