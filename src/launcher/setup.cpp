@@ -1,5 +1,7 @@
 #include "launcher/setup.h"
 
+#include "common/cpu_check.h"
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -201,12 +203,6 @@ fs::path cmake_exe(const SetupConfig& c) {
 std::wstring w(const fs::path& p) { return p.wstring(); }
 std::wstring fwd(const fs::path& p) { return p.generic_wstring(); }  // CMake prefers forward slashes
 
-bool x86_64_v3() {
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("avx") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-         __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("sse4.2") &&
-         __builtin_cpu_supports("popcnt");
-}
 
 unsigned long long free_space(fs::path p) {
   std::error_code ec;
@@ -404,9 +400,9 @@ void Setup::run(SetupConfig c) {
   };
   auto run_steps = [&]() -> bool {
     // Checks first: CPU, disk space.
-    if (!x86_64_v3()) {
+    if (!ac4::cpu_x86_64_v3()) {
       step_ = kToolchain;
-      fail("This CPU lacks AVX2/FMA3/BMI2 (x86-64-v3). The port needs an Intel Haswell (2013) or AMD Excavator/Zen CPU or newer.");
+      fail(ac4::cpu_requirement_text());
       return false;
     }
     unsigned long long need = space_needed(c), have = free_space(c.data);

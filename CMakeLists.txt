@@ -48,6 +48,7 @@ add_library(acvd_zlib ALIAS ac4_zlib)
 # ---- common ----
 add_library(ac4_common STATIC
   src/common/bytes.cpp
+  src/common/cpu_check.cpp
   src/common/crypto.cpp
   src/common/known_inputs.cpp
   src/common/file.cpp
@@ -149,6 +150,9 @@ if(ACVD_GEN_SRC)
   endif()
   target_include_directories(acvd PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_compile_options(acvd PRIVATE ${AC4_CPU_FLAGS} -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -g)
+  # The CPU check runs before the game's code and must itself run on any x86-64 CPU (after the
+  # target's -march=haswell on the command line, so this one wins).
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/src/runtime/cpu_gate.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mtune=generic")
   # Whole-archive: the function table references everything anyway; keeps HLE registrars alive.
   target_link_libraries(acvd PRIVATE acvd_ppu_gen acvd_spu_gen ac4_spu ac4_ppu ac4_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
                         synchronization hid setupapi)

@@ -39,6 +39,7 @@
 #include "launcher/resource.h"
 #include "launcher/finder.h"
 #include "launcher/rpcs3.h"
+#include "common/cpu_check.h"
 #include "launcher/setup.h"
 #include "launcher/source.h"
 
@@ -598,6 +599,7 @@ bool data_row_bad() { return !data_ok() || (place_risk(g_cfg.data) != Risk::None
 // What the status line says when setup is not running: the next step, a problem, or nothing (ready:
 // PLAY is enabled; a folder that is not right says why in its own row).
 std::wstring idle_status() {
+  if (!ac4::cpu_x86_64_v3()) return widen(ac4::cpu_requirement_text());
   if (!g_note.empty()) return g_note;
   if (g_removing) return L"Removing the game data...";
   if (g_ready) return L"Ready: PLAY starts the game.";
@@ -619,12 +621,13 @@ void update_buttons() {
   show(kPrepFiles, !g_prep.running());
   EnableWindow(item(kPrepFiles), !busy && !playing && step == 2);
   show(kPrepare, !g_setup.running());
-  EnableWindow(item(kPrepare), !busy && !playing && step == 3 && data_ok());
+  static const bool cpu_ok = ac4::cpu_x86_64_v3();
+  EnableWindow(item(kPrepare), !busy && !playing && step == 3 && data_ok() && cpu_ok);
   show(kCancel, g_setup.running() || g_prep.running());
   if (g_setup.running() || g_prep.running()) place_like(kCancel, g_prep.running() ? kPrepFiles : kPrepare);
   show(kProgress, g_setup.running());
   show(kSkip, g_setup.running() && g_collecting);
-  EnableWindow(item(kPlay), !busy && !playing && g_ready && inputs_ok());
+  EnableWindow(item(kPlay), !busy && !playing && g_ready && inputs_ok() && cpu_ok);
   for (int id : {kDiscBrowse, kFilesBrowse, kDiscEdit, kFilesEdit, kDataBrowse}) EnableWindow(item(id), !busy && !playing);
   // Step 1's hint: the folder taken from above the chosen one, or a game found by the search.
   const bool offer = step == 1 && !g_found.empty() && !same_path(g_found.front(), g_cfg.disc);
