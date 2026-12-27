@@ -2352,3 +2352,20 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
   Not fixed for 0.1.7 (a follow-up: let the waiting kernels sleep instead of spin).
 - The open-loop m3200 route missed the mission in 3 of ~12 runs at full speed (not the game);
   sim_run.ps1 retries up to 3 times.
+
+## 2026-12-27: the first start of a new install stopped at "Could not detect system storage"
+- Found on the newcomer path (release launcher 0.1.7 in an empty folder, clean Set up 38.5 min, then
+  a first session with an empty profile; local/diag/launcher_test/newbie_setup.ps1, newbie_first.ps1).
+- The game copies dvdbnd5_layer0.bhd / dvdbnd_layer0.bdt to /dev_hdd0/game/BLUS31194_INSTALL/USRDIR/bind
+  at its first start and writes install.dat. cellGameDataCheck answered CELL_GAME_RET_NONE for the
+  missing folder: the game then shows "Could not detect system storage". With the folder present
+  the copy failed anyway: stat of USRDIR/bind/ succeeds through the vfs fallback to the disc, so the
+  game makes no folder and its O_CREAT open fails ("An error occurred while saving game data").
+- The author's install had the copy since 2026-11-15 (install.dat holds a 2013 stamp the game writes),
+  so this never showed on the development PC.
+- Fix: cellGameDataCheck makes /dev_hdd0/game/<dir>/USRDIR for a missing *_INSTALL and returns OK;
+  vfs open with O_CREAT under /dev_hdd0/game/*_INSTALL/USRDIR/ makes the missing parent folders.
+  After: the game's install notice, its progress bar, 5.5 GB copied in 25 s, install.dat written,
+  sign-in notices, offline start, ACV save import ("not found"), Welcome, the pilot Setup screen;
+  sound without dropouts, 0 new SPU records.
+

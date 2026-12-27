@@ -336,6 +336,11 @@ s32 open(const std::string& path, s32 flags, u32* fd) {
   else if (flags & TRUNC) disp = TRUNCATE_EXISTING;
   std::error_code ec;
   if (fs::is_directory(r.host, ec)) return CELL_EISDIR;
+  // The game's install data (/dev_hdd0/game/*_INSTALL/USRDIR/...): its folders read as present (they
+  // fall back to the disc's, above), so the game makes no folder before it writes its copy there.
+  if ((flags & CREAT) && path.rfind("/dev_hdd0/game/", 0) == 0 && path.find("_INSTALL/USRDIR/") != std::string::npos &&
+      !fs::exists(r.host.parent_path(), ec))
+    fs::create_directories(r.host.parent_path(), ec);
   HANDLE h = CreateFileW(r.host.wstring().c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, disp,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {

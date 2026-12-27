@@ -8,6 +8,15 @@ Heavy fights are faster: in story mission 06-5 (map m3200) about 27-28 fps on th
 before about 21 (the four changes under Game below). On 4-core CPUs heavy fights stay at about
 11-15 fps (README, Performance).
 
+Fixed
+- A new install could not get past the first start: the game stopped at "Could not detect system
+  storage" (and, with its folder made by hand, at "An error occurred while saving game data"). At
+  its first start the game copies its data from the disc to its install folder (5.5 GB, a progress
+  bar, less than a minute on an SSD); the port did not make that folder the way the PS3 does, and
+  the copy found no folder to write into. Installs that already had the copy (made earlier, as on
+  the author's PC) were not affected. Checked from a clean Set up: the game installs its data, starts
+  offline and reaches the new pilot's Setup.
+
 Launcher
 - 100 more pieces of mission code are translated during Set up (story mission 06-5, met later in
   the fight than the headless run reached; SPURS kernels 1-2, found in EBOOT.elf, libsre and

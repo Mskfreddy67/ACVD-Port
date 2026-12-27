@@ -88,7 +88,17 @@ s32 cellGameDataCheck(u32 type, Ptr<char> dirName, Ptr<CellGameContentSize> size
     g_last_usr_path = "/dev_hdd0/game/" + d + "/USRDIR";
     std::string path = g_last_info_path + "/PARAM.SFO";
     vfs::Stat st;
-    if (vfs::stat(path, &st) != CELL_OK) {
+    if (vfs::stat(path, &st) != CELL_OK && vfs::stat(g_last_usr_path, &st) != CELL_OK) {
+      // The game's install data (BLUS31194_INSTALL: a copy of the disc's archives the game makes at its
+      // first start). Answered with CELL_GAME_RET_NONE the game stops at "Could not detect system
+      // storage"; the folders made (as the PS3 makes them for new game data), the game sees no
+      // install.dat and copies its data itself, as on the console (~5.5 GB, a few minutes, once).
+      auto made = [](const std::string& p) { const s32 e = vfs::mkdir(p); return e == CELL_OK || e == CELL_EEXIST; };
+      if (d.size() > 8 && d.compare(d.size() - 8, 8, "_INSTALL") == 0 && made("/dev_hdd0/game") && made(g_last_info_path) &&
+          made(g_last_usr_path)) {
+        LOG_I("game", "cellGameDataCheck: '%s' not installed: folders made, the game installs its data", dirName.get());
+        return CELL_GAME_RET_OK;
+      }
       LOG_I("game", "cellGameDataCheck: '%s' not installed -> returning CELL_GAME_RET_NONE", dirName.get());
       return CELL_GAME_RET_NONE;
     }
