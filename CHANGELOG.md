@@ -32,6 +32,10 @@ Game
 - A screen copy the game makes every frame in fights and in the garage is now made on the graphics
   card instead of being read back to memory first (the renderer no longer waits 4-10 ms per frame
   for the graphics card). ACVD_GPU_BLIT=0 turns it off.
+- The draw commands the game's command dispatcher writes for every draw call (vertex streams,
+  index array, draw) are written by native code instead of the translated SPU code; the result is
+  the same byte for byte (checked against the original code in the garage and a mission).
+  ACVD_DRAW_NATIVE=0 turns it off.
 
 ## 0.1.6 (2026-12-26)
 

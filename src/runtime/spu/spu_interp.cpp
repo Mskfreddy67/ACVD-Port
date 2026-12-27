@@ -22,6 +22,7 @@
 #include "runtime/config.h"
 #include "runtime/log.h"
 #include "runtime/lv2/lv2.h"
+#include "runtime/spu/draw_native.h"
 #include "runtime/spu/edge_native.h"
 #include "runtime/spu/ring_native.h"
 #include "runtime/spu/fmod_native.h"
@@ -494,6 +495,7 @@ void interpret(Thread& t) {
     if (edge::candidate(t.pc) && edge::call(t)) continue;  // a native Edge function ran and returned
     if ((t.pc == fmod::kMix8Pc || t.pc == fmod::kLowpassPc) && fmod::call(t)) continue;  // FMOD code ran natively and returned
     if ((t.pc == ring::kLoopPc || t.pc == ring::kReturnPc) && ring::call(t)) continue;  // a render ring command fetched natively
+    if (t.pc == draw::kBodyPc && draw::call(t)) continue;  // kernel 0's draw command written natively
     const spu_gen::Chunk* c = lookup(t, t.pc);
     if ((++runs & 1023) == 0) {
       t.last_exec_time_us.store(lv2::system_time_us(), std::memory_order_relaxed);

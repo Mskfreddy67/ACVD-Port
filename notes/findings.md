@@ -2296,3 +2296,24 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
 - One m3200 pair (20261227-075634 new / -080229 old): 23.8 / 14.7 / 18.0 against 26.6 / 20.7 /
   22.5, with 25-40% background CPU (Firefox, AyuGram, Wallpaper Engine). Not repeated: the second
   minus for this idea after B' (2026-12-17); dropped, local/gen/spu regenerated without it.
+
+## 2026-12-27: kernel 0's draw command (ring command 35) natively (ACVD_DRAW_NATIVE=0 turns it off)
+- The function at 0xbcd0 (called only from 0x5f5c: $3 = 0x16950 the command buffer context, word
+  2 the write pointer; $4 = 0x16a80: word 0 the 16-byte command, word 16 the vertex state, word 20
+  the state shadow) calls 0x6178 (room in the buffer, may wait), then, without calls or channels:
+  for the 16 vertex attributes in pairs, format 0x1740+4i / offset 0x1680+4i when enabled (bit i of
+  the upper half of state +0x484, descriptor at +0x27d0+8i names a stream entry at +880+16*byte)
+  and different from the shadow (+0x1ba0+16i), else the disabled pair (2, 0) once, as a 16-byte
+  unaligned store; then 0x1714 = 0, SET_INDEX_ARRAY (offset = (A2 << index size) + state +0x470,
+  type | location), BEGIN_END (A1 & 0xff), DRAW_INDEX_ARRAY runs of 256 (a first run up to the
+  index data's 128-byte boundary when the count allows; 0x5ffc1824 headers above 0x7ff00
+  indices), BEGIN_END = 0. Command words: A1 = first vertex << 8 | primitive, A2 = first index,
+  A3 = index count.
+- draw_native.cpp runs the body (0xbd00..0xc378) natively, the same loads and stores in the same
+  order (the write pointer re-read after each store) and the return; $2..$79 are left as they were
+  (compiled code; the caller sets $3..$5 before reading them). Code hash over 0xbcd0..0xc630 and the
+  five lqr constants checked.
+- ACVD_DRAW_CHECK=1 (SPU code first, then native from the same state; LS, $0, $1, $80..$127, pc):
+  garage 131,072 calls, m3200 65,536, 0 differ. VERIFY garage 837,752 / 4, m3200 193,572 / 2 (old
+  cull signature). m3200 run 20261227-090341 with it on: sortie, combat, sound fine, 27.4 / 23.1 /
+  24.6 with background load (not a comparison). FPS pair pending (needs the background closed).
