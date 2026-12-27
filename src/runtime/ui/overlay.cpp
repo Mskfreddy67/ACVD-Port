@@ -34,7 +34,7 @@ using Clock = std::chrono::steady_clock;
 // ---------------------------------------------------------------------------------------------
 // Model: two pages of rows, rebuilt from the live settings after every change.
 enum class Kind { Choice, Slider, Binding, Buttons };
-enum Id { kFps, kMode, kMonitor, kWindow, kFsResolution, kFsRefresh, kRenderScale, kMouseMode, kSensitivityX, kSensitivityY, kInvertX, kInvertY, kMenuMove, kBind, kButtons };
+enum Id { kFps, kMode, kMonitor, kWindow, kFsResolution, kFsRefresh, kRenderScale, kMouseMode, kSensitivityX, kSensitivityY, kInvertX, kInvertY, kMenuMove, kMapMove, kBind, kButtons };
 
 struct Row {
   Kind kind = Kind::Choice;
@@ -327,6 +327,11 @@ std::vector<Row> build_rows(int page) {
       mv.options = {"OFF", "ON"};
       mv.index = ms.menu_move ? 1 : 0;
       rows.push_back(mv);
+      Row mp = mv;  // the mission select map's cursor
+      mp.id = kMapMove;
+      mp.label = "MOUSE MOVES MAP CURSOR";
+      mp.index = ms.map_move ? 1 : 0;
+      rows.push_back(mp);
     }
     const bool menu = page == 2;
     std::vector<size_t> order;  // the MENU KEYS page in its own order (directions, choose, back, ...)
@@ -568,6 +573,13 @@ void apply_choice(Row& r, int index) {
     case kMenuMove: {
       bindings::MouseSettings m = bindings::mouse();
       m.menu_move = index == 1;
+      bindings::set_mouse(m);
+      settings::save_bindings();
+      break;
+    }
+    case kMapMove: {
+      bindings::MouseSettings m = bindings::mouse();
+      m.map_move = index == 1;
       bindings::set_mouse(m);
       settings::save_bindings();
       break;

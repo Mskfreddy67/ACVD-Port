@@ -36,9 +36,11 @@ struct MouseSettings {
   // The stick deflection the slowest movement gets (past the game's dead zone), and the curve on
   // the speed (below 1: small movements answer more strongly, for fine aim).
   double deadzone = 0.2, curve = 0.65;
-  // In the game's menus: moving the mouse steps the selection (and the Sortie map's cursor). Off:
-  // only the wheel, the buttons and the keys do; the mouse moved while choosing changes nothing.
+  // In the game's menu lists: moving the mouse steps the selection. Off: only the wheel, the buttons
+  // and the keys do; the mouse moved while choosing changes nothing.
   bool menu_move = false;
+  // On the mission select map (Sortie > Story / Hardcore): moving the mouse moves the map's cursor.
+  bool map_move = true;
 };
 
 // Input codes: Windows virtual-key codes 1-255, mouse buttons kMouse + 0..4, wheel up/down.
