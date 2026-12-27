@@ -15,7 +15,8 @@ Fixed
   bar, less than a minute on an SSD); the port did not make that folder the way the PS3 does, and
   the copy found no folder to write into. Installs that already had the copy (made earlier, as on
   the author's PC) were not affected. Checked from a clean Set up: the game installs its data, starts
-  offline and reaches the new pilot's Setup.
+  offline and reaches the new pilot's Setup. The launcher's disk space check counts those 5.5 GB
+  too, until the copy is there.
 
 Launcher
 - 100 more pieces of mission code are translated during Set up (story mission 06-5, met later in

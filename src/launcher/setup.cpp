@@ -266,6 +266,8 @@ unsigned long long Setup::space_needed(const SetupConfig& c) {
   if (!is_file(gen_dir(c) / "ppu" / "ppu_functab.cpp")) need += 0.2;
   if (!is_file(game_exe(c))) need += 0.5;
   need += 1.8;  // the system cache (emptied at every start)
+  // The game's first start copies its data from the disc into its install folder (5.14 GB).
+  if (!is_file(c.data / "hdd0" / "game" / "BLUS31194_INSTALL" / "USRDIR" / "install.dat")) need += 5.2;
   return (unsigned long long)(need * gb);
 }
 

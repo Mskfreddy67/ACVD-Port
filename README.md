@@ -146,7 +146,9 @@ positions, hashes and patch rules.
    this records it so it is translated before you play. On the development PC this added about
    4 minutes and covered 263 of the 266 pieces a first session met. **Skip** leaves it for the
    first session; without `keys.txt` the step is skipped.
-4. Press **Play**. While you play, the game records the SPU code that is still not translated (it
+4. Press **Play**. At its first start the game copies its data from the disc into the data folder
+   (5.5 GB, with its own progress bar; less than a minute on an SSD), as it does on the console.
+   While you play, the game records the SPU code that is still not translated (it
    runs slowly the first time). When you quit, the launcher offers to translate it (one more
    rebuild); you can decline and use More > Rebuild the game later.
 5. **Set up** also compiles the game's shaders and keeps them in a cache. If some are missing, the game
