@@ -2325,3 +2325,17 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
   local\diag\draw_native_c35.patch). The m3200 pairs of 09:12-09:30 were unusable anyway (one run
   desynced in the menus; background load up to 20-40%: 29.5 off in the clean run, 17.9 / 26.0 in
   the loaded pair).
+
+## 2026-12-27: mouse in the menus: lists by the wheel, the mission map by the movement
+- 39d7784: in the menu lists the mouse movement no longer steps the selection ([mouse] menu_move,
+  off by default); the wheel and the buttons do.
+- The map has no thread or scene of its own (the threads 'StoryMission' / 'MapBackLoad' start only
+  when a mission is chosen). Guest memory dumps on the area list and the map (3 each, a temporary
+  ctl "dump" command; local/diag/map_mouse/dump_and_help_id_diag.patch): one word differs
+  consistently, 0x1de024c in EBOOT.elf's data: the id of the help line at the bottom of the screen
+  (Workshop items 0x384/0x387/0x38d, Sortie 0x3b03, area list 0x3b09, map 0x3b1b, also with the
+  mission's box over the map; Hardcore 0x5eb1/0x5e92). Same address in two runs.
+- e910925, [mouse] map_move (on by default): on 0x3b1b the movement moves the map's cursor as
+  before. Headless (local/diag/map_mouse/split_test.ps1): Workshop does not follow the movement,
+  the wheel steps it, the area list does not follow, the map's cursor goes onto mission 06-5.
+
