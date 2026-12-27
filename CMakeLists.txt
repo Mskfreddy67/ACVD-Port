@@ -202,4 +202,9 @@ target_link_libraries(acvd-launcher PRIVATE ac4_common comctl32 winhttp shell32 
 target_link_options(acvd-launcher PRIVATE -municode)
 target_compile_options(acvd-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 set_target_properties(acvd-launcher PROPERTIES OUTPUT_NAME ACVD-Launcher)
+# Tests only: AC4_LAUNCHER_HOME stands in for the user's profile (install.h). Never in a release.
+option(ACVD_LAUNCHER_TEST_HOME "Launcher honours AC4_LAUNCHER_HOME (tests)" OFF)
+if(ACVD_LAUNCHER_TEST_HOME)
+  target_compile_definitions(acvd-launcher PRIVATE ACVD_LAUNCHER_TEST_HOME)
+endif()
 add_executable(ac4-launcher ALIAS acvd-launcher)

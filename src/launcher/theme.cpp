@@ -167,6 +167,33 @@ void draw_button(const DRAWITEMSTRUCT& di, bool hot, bool big, const Fonts& f, i
   SelectObject(dc, old);
 }
 
+void draw_check(const DRAWITEMSTRUCT& di, bool checked, bool hot, const Fonts& f, int dpi) {
+  HDC dc = di.hDC;
+  RECT r = di.rcItem;
+  const bool off = di.itemState & ODS_DISABLED, focus = di.itemState & ODS_FOCUS;
+  fill(dc, r, kBg);
+  const int b = px(16, dpi);
+  RECT box{r.left, (r.top + r.bottom - b) / 2, r.left + b, (r.top + r.bottom - b) / 2 + b};
+  fill(dc, box, off ? kBg : checked ? kCyan : hot ? kFieldHot : kField);
+  frame(dc, box, off ? kEdgeOff : (checked || hot || focus) ? kCyan : kEdge, 1);
+  if (checked) {
+    HPEN tick = CreatePen(PS_SOLID, std::max(2, px(2, dpi)), off ? kEdge : kBg);
+    HGDIOBJ op = SelectObject(dc, tick);
+    POINT pts[3] = {{box.left + px(4, dpi), box.top + px(8, dpi)}, {box.left + px(7, dpi), box.top + px(11, dpi)}, {box.left + px(12, dpi), box.top + px(4, dpi)}};
+    Polyline(dc, pts, 3);
+    SelectObject(dc, op);
+    DeleteObject(tick);
+  }
+  wchar_t text[64] = {};
+  GetWindowTextW(di.hwndItem, text, 64);
+  RECT tr{box.right + px(8, dpi), r.top, r.right, r.bottom};
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, off ? kTextOff : hot ? kText : kLabel);
+  HGDIOBJ old = SelectObject(dc, f.body);
+  DrawTextW(dc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+  SelectObject(dc, old);
+}
+
 void track_hover(HWND button) { SetWindowSubclass(button, hover_proc, 1, 0); }
 HWND hot_button() { return g_hot; }
 

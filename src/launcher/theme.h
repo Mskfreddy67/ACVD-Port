@@ -45,6 +45,8 @@ void paint_background(HDC dc, const RECT& client, int band_h, int dpi, const Fon
 void frame_box(HDC dc, RECT r, bool focused);
 // An owner-drawn button; big: the PLAY button (cyan, corner brackets).
 void draw_button(const DRAWITEMSTRUCT& di, bool hot, bool big, const Fonts& f, int dpi);
+// An owner-drawn check box: a framed box (cyan with a tick when checked) and its text.
+void draw_check(const DRAWITEMSTRUCT& di, bool checked, bool hot, const Fonts& f, int dpi);
 // Hover tracking for owner-drawn buttons (comctl32 subclass); the button repaints on enter/leave.
 void track_hover(HWND button);
 HWND hot_button();

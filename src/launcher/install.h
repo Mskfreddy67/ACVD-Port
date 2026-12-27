@@ -11,7 +11,7 @@ namespace launcher {
 
 namespace fs = std::filesystem;
 
-// This Windows user's folders. Development builds: the environment variable AC4_LAUNCHER_HOME=DIR
+// This Windows user's folders. Test builds (CMake option ACVD_LAUNCHER_TEST_HOME): AC4_LAUNCHER_HOME=DIR
 // stands in for the user's profile in tests (DIR\AppData\Local, DIR\Desktop, DIR\Start Menu\Programs,
 // DIR\Downloads, DIR\Saved Games; DIR\OneDrive is then the only cloud-synced folder), so a test never
 // touches the real desktop, Start menu, saves or install record.
@@ -63,6 +63,12 @@ void record_shortcut_answer(const std::string& answer);  // "no": asked, decline
 // `icon`: the game's icon file when there is one (icon.h), else they show the launcher's.
 std::string make_shortcuts(const fs::path& exe, const std::string& version, bool desktop = true, bool start_menu = true,
                            const fs::path& icon = {});
+// One shortcut, as the launcher window's boxes show them: there and opening a launcher of the port.
+enum class ShortcutPlace { Desktop, StartMenu };
+bool shortcut_present(ShortcutPlace where);
+// Makes (on) or deletes (off; only one that opens a launcher of the port) the shortcut at once and
+// records what is there. Returns "" or what went wrong.
+std::string set_shortcut(ShortcutPlace where, bool on, const fs::path& exe, const std::string& version, const fs::path& icon = {});
 // Deletes the ones it made (left alone when the player pointed them elsewhere); the answer becomes "no".
 void remove_shortcuts();
 // The shortcuts it made open exe from now on when this launcher is newer than the one they open,

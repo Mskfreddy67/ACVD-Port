@@ -31,7 +31,11 @@ std::wstring lower(std::wstring s) {
 
 bool same_path(const fs::path& a, const fs::path& b) { return !a.empty() && !b.empty() && inside(a, b) && inside(b, a); }
 
+std::wstring env(const wchar_t* name);
 fs::path test_home_dir() {
+#ifdef ACVD_LAUNCHER_TEST_HOME  // CMake option ACVD_LAUNCHER_TEST_HOME (off in releases)
+  if (std::wstring h = env(L"AC4_LAUNCHER_HOME"); !h.empty()) return fs::path(h);
+#endif
   return {};
 }
 
@@ -360,6 +364,42 @@ std::string make_shortcuts(const fs::path& exe, const std::string& version, bool
   r.set("shortcuts", "version", version);
   save_record(r);
   return !err.empty() ? err : err2;
+}
+
+namespace {
+fs::path shortcut_path(ShortcutPlace where) {
+  return known_folder(where == ShortcutPlace::Desktop ? UserFolder::Desktop : UserFolder::StartMenuPrograms) / kShortcutName;
+}
+}  // namespace
+
+bool shortcut_present(ShortcutPlace where) { return ours(shortcut_path(where)); }
+
+std::string set_shortcut(ShortcutPlace where, bool on, const fs::path& exe, const std::string& version, const fs::path& icon) {
+  const fs::path lnk = shortcut_path(where);
+  std::string err;
+  if (on) {
+    err = create_link(lnk, exe, icon);
+  } else if (ours(lnk)) {
+    std::error_code ec;
+    if (!fs::remove(lnk, ec) || ec) err = "The shortcut " + narrow(lnk.wstring()) + " could not be deleted.";
+  }
+  // The record follows what is there now (the retargeting and Remove the game data use it).
+  const bool desk = shortcut_present(ShortcutPlace::Desktop), start = shortcut_present(ShortcutPlace::StartMenu);
+  ac4::Ini r = load_record();
+  r.set("shortcuts", "answer", desk || start ? "yes" : "no");
+  r.set("shortcuts", "desktop", desk ? narrow(shortcut_path(ShortcutPlace::Desktop).wstring()) : "");
+  r.set("shortcuts", "start_menu", start ? narrow(shortcut_path(ShortcutPlace::StartMenu).wstring()) : "");
+  if (desk || start) {
+    if (on) {
+      r.set("shortcuts", "target", narrow(exe.wstring()));
+      r.set("shortcuts", "version", version);
+    }
+  } else {
+    r.remove("shortcuts", "target");
+    r.remove("shortcuts", "version");
+  }
+  save_record(r);
+  return err;
 }
 
 void remove_shortcuts() {

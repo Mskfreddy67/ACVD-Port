@@ -15,6 +15,12 @@ Launcher
   (<data>\icon\game.ico, 16-256 px) and puts it into the game it builds, the game window, the
   desktop and Start menu shortcuts and the launcher's window. Without ICON0.PNG the neutral icon
   stays. The picture never leaves your PC: the release launcher file keeps the neutral icon.
+- Two boxes in the launcher window, under Frame rate: "Desktop shortcut" and "Start menu shortcut".
+  Ticking one makes the shortcut at once (with the game's icon when Set up has made it, else the
+  launcher's), unticking deletes it. They show the shortcuts that are really there, also ones you
+  deleted or made yourself, and stay greyed out until Set up has built the game ("Available after
+  Set up"). The question about shortcuts after the first Set up and the More menu's shortcut item
+  are gone.
 
 Game
 - The job code that unpacks the 3D models' triangle lists runs as native code (about 2.7 times

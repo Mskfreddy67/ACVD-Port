@@ -1,12 +1,12 @@
 // ACVD-Launcher: the player's way in. Takes the game's folder and the folder with the files the
 // player decrypted (checked by SHA-256; the port decrypts nothing), or prepares those files with
 // the player's own RPCS3 in one step (rpcs3.h: a private copy of RPCS3 does it), proposes a good
-// place for the game data, runs the first-time setup (setup.h), offers shortcuts, the display mode,
+// place for the game data, runs the first-time setup (setup.h), the shortcut boxes, the display mode,
 // resolution and frame rate (the shared settings file, also changed in game under SYSTEM > PC
 // SETTINGS) and starts the game. A newer launcher extracted into another folder finds the earlier
 // install (install.h) and only rebuilds what changed. The More menu holds the rest: render scale,
-// monitor, presets, saves (open, back up, restore), safe mode, settings reset, rebuild, the log,
-// shortcuts and removing the game data. Settings and saves are the player's own: they live in
+// monitor, presets, saves (open, back up, restore), safe mode, settings reset, rebuild, the log
+// and removing the game data. Settings and saves are the player's own: they live in
 // Saved Games\ARMORED CORE VERDICT DAY, the game data folder holds the rest.
 // Contains no game data or game-derived code.
 #define WIN32_LEAN_AND_MEAN
@@ -63,6 +63,7 @@ enum Id {
   kFps = 150, kMode, kResolution,
   kMore = 160,
   kPlay = 170,
+  kShortDesktop = 180, kShortStart,  // the shortcut boxes
   kLabel = 200,
   // the More menu
   kMenuScale = 300,    // + index into g_scale_items
@@ -71,7 +72,7 @@ enum Id {
   kMenuAniso = 350,    // + index into ac4::settings::kAnisoChoices
   kMenuSavesOpen = 360, kMenuSavesBackup, kMenuSavesRestore,
   kMenuSafePlay = 370, kMenuResetSettings,
-  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuShortcuts, kMenuRemove, kMenuKeys, kMenuSim60, kMenuFxaa,
+  kMenuRebuild = 381, kMenuOpenLog, kMenuWhichFiles, kMenuRemove, kMenuKeys, kMenuSim60, kMenuFxaa,
 };
 // The buttons of the launcher's questions (task dialogs; tools/test/launcher_drive.py presses them by these ids).
 enum Answer {
@@ -88,6 +89,7 @@ int S(int v) { return MulDiv(v, int(g_dpi), 96); }
 
 fs::path g_src, g_ini_path, g_self;
 bool g_embedded = false;  // a release launcher: the port's sources come from inside it (source.h)
+HWND g_tip = nullptr;     // "Available after Set up" over the shortcut boxes while they are off
 fs::path g_user_override;  // launcher.ini [paths] user
 fs::path g_place_ok;       // launcher.ini [paths] place_ok: the player keeps the game data in this folder despite its risk
 bool g_offer_pending = false;  // a new copy of the launcher: an earlier install may be offered (launcher.ini waits for the answer)
@@ -641,6 +643,11 @@ void update_buttons() {
   }
   InvalidateRect(g_wnd, nullptr, FALSE);  // the step marks
   for (int id : {kFps, kMode, kResolution}) EnableWindow(item(id), !playing && !g_cfg.data.empty());
+  {  // the shortcut boxes: once Set up has built the game (the shortcuts open this launcher)
+    const bool built = !g_cfg.data.empty() && has_build(g_cfg.data);
+    for (int id : {kShortDesktop, kShortStart}) EnableWindow(item(id), built && !busy);
+    if (g_tip) SendMessageW(g_tip, TTM_ACTIVATE, !built, 0);
+  }
   if (ac4::settings::Mode m = read_display().mode; m == ac4::settings::Mode::Borderless) EnableWindow(item(kResolution), FALSE);
   if (!g_setup.running()) set_text(kStatus, idle_status());
 }
@@ -893,27 +900,6 @@ void offer_earlier_install() {
   set_data(i.data);
 }
 
-// The shortcut question's dialog (launcher.rc IDD_SHORTCUTS): both boxes ticked; OK returns them
-// (bit 0 desktop, bit 1 Start menu), closing it returns none.
-INT_PTR CALLBACK shortcuts_proc(HWND d, UINT msg, WPARAM wp, LPARAM) {
-  switch (msg) {
-    case WM_INITDIALOG:
-      CheckDlgButton(d, IDC_SHORTCUT_DESKTOP, BST_CHECKED);
-      CheckDlgButton(d, IDC_SHORTCUT_START_MENU, BST_CHECKED);
-      return TRUE;
-    case WM_COMMAND:
-      if (LOWORD(wp) == IDOK)
-        EndDialog(d, (IsDlgButtonChecked(d, IDC_SHORTCUT_DESKTOP) == BST_CHECKED ? 1 : 0) |
-                         (IsDlgButtonChecked(d, IDC_SHORTCUT_START_MENU) == BST_CHECKED ? 2 : 0));
-      else if (LOWORD(wp) == IDCANCEL)
-        EndDialog(d, 0);
-      else
-        break;
-      return TRUE;
-  }
-  return FALSE;
-}
-
 // The game's icon made by Set up (icon.h), or empty: the shortcuts then show the launcher's.
 fs::path shortcut_icon() {
   std::error_code ec;
@@ -938,17 +924,19 @@ void apply_window_icon() {
   small = sm;
 }
 
-// After the first successful Set up (once per Windows user; More... offers them again).
-void offer_shortcuts() {
-  if (!read_shortcuts().answer.empty()) return;
-  log_question(L"dialog: shortcuts | Set up is done. | Add a desktop shortcut | Add a Start menu entry");
-  INT_PTR chosen = DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_SHORTCUTS), g_wnd, shortcuts_proc, 0);
-  if (!read_shortcuts().answer.empty()) return;  // answered meanwhile (More...)
-  if (chosen <= 0) {
-    record_shortcut_answer("no");
-    return;
-  }
-  std::string err = make_shortcuts(g_self, AC4_VERSION, (chosen & 1) != 0, (chosen & 2) != 0, shortcut_icon());
+// The shortcut boxes show the shortcuts that are there (the player may have deleted or made them
+// outside the launcher): read at the start, when the window becomes active and after a change.
+bool g_short_on[2] = {};
+void refresh_shortcut_boxes() {
+  g_short_on[0] = shortcut_present(ShortcutPlace::Desktop);
+  g_short_on[1] = shortcut_present(ShortcutPlace::StartMenu);
+  for (int id : {kShortDesktop, kShortStart}) InvalidateRect(item(id), nullptr, FALSE);
+}
+void toggle_shortcut(int id) {
+  if (!IsWindowEnabled(item(id))) return;  // BM_CLICK reaches a disabled box too
+  const int i = id == kShortStart;
+  std::string err = set_shortcut(i ? ShortcutPlace::StartMenu : ShortcutPlace::Desktop, !g_short_on[i], g_self, AC4_VERSION, shortcut_icon());
+  refresh_shortcut_boxes();
   if (!err.empty()) message(widen(err), MB_ICONWARNING);
 }
 
@@ -1257,6 +1245,7 @@ const Place kPlaces[] = {
     // the display, More, PLAY
     {kMode, 124, 272, 190, 300, kBelowAdv}, {kResolution, 320, 272, 224, 300, kBelowAdv}, {kFps, 124, 306, 190, 300, kBelowAdv},
     {kMore, 16, 352, 98, 30, kBelowAdv},    {kPlay, 334, 340, 210, 50, kBelowAdv},
+    {kShortDesktop, 124, 341, 196, 22, kBelowAdv}, {kShortStart, 124, 366, 196, 22, kBelowAdv},
 };
 struct Label {
   int x, y, w, h;
@@ -1305,6 +1294,13 @@ void layout() {
     }
     SetWindowPos(item(p.id), nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
     if (p.g == kInAdv) show(p.id, g_advanced);
+    if (g_tip && (p.id == kShortDesktop || p.id == kShortStart)) {
+      TOOLINFOW ti{sizeof ti};
+      ti.hwnd = g_wnd;
+      ti.uId = UINT_PTR(p.id);
+      ti.rect = r;
+      SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, LPARAM(&ti));
+    }
   }
   for (size_t i = 0; i < std::size(kLabels); ++i) {
     const Label& l = kLabels[i];
@@ -1398,7 +1394,22 @@ void create_controls() {
   for (int id : {kMode, kResolution, kFps}) make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, id);
   make(L"BUTTON", L"More...", WS_TABSTOP | BS_OWNERDRAW, kMore);
   make(L"BUTTON", L"PLAY", WS_TABSTOP | BS_OWNERDRAW, kPlay);
-  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kSkip, kMore, kPlay, kUseFound, kAdvanced}) theme::track_hover(item(id));
+  make(L"BUTTON", L"Desktop shortcut", WS_TABSTOP | BS_OWNERDRAW, kShortDesktop);
+  make(L"BUTTON", L"Start menu shortcut", WS_TABSTOP | BS_OWNERDRAW, kShortStart);
+  // A disabled box gets no mouse messages (they go to the window): the tips are the window's, over
+  // the boxes' rectangles (layout() moves them).
+  g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+                          CW_USEDEFAULT, CW_USEDEFAULT, g_wnd, nullptr, g_inst, nullptr);
+  for (int id : {kShortDesktop, kShortStart}) {
+    TOOLINFOW ti{sizeof ti};
+    ti.uFlags = TTF_SUBCLASS;
+    ti.hwnd = g_wnd;
+    ti.uId = UINT_PTR(id);
+    ti.lpszText = const_cast<wchar_t*>(L"Available after Set up");
+    SendMessageW(g_tip, TTM_ADDTOOLW, 0, LPARAM(&ti));
+  }
+  for (int id : {kDiscBrowse, kFilesBrowse, kDataBrowse, kPrepFiles, kPrepare, kCancel, kSkip, kMore, kPlay, kUseFound, kAdvanced, kShortDesktop, kShortStart})
+    theme::track_hover(item(id));
   for (int id : {kMode, kResolution, kFps}) theme::dark_control(item(id));
   theme::flat_progress(item(kProgress));
   show(kUseFound, false);
@@ -1466,8 +1477,6 @@ void more_menu() {
   AppendMenuW(m, MF_STRING, kMenuWhichFiles, L"Which files does the port need?");
   AppendMenuW(m, MF_STRING | (data ? 0 : MF_GRAYED), kMenuKeys, L"Choose keys.txt...");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING | (g_embedded && !busy ? 0 : MF_GRAYED), kMenuShortcuts,
-              read_shortcuts().made() ? L"Remove the desktop shortcut and Start menu entry" : L"Add a desktop shortcut and Start menu entry");
   // A launcher built from a source tree (development) uses that tree's own folders: nothing to remove.
   AppendMenuW(m, MF_STRING | (g_embedded && !busy && !playing && data ? 0 : MF_GRAYED), kMenuRemove, L"Remove game data...");
   RECT r{};
@@ -1530,7 +1539,8 @@ void on_setup_update() {
       FlashWindow(g_wnd, TRUE);
       apply_window_icon();
       update_shortcut_icons(shortcut_icon());
-      if (g_embedded && read_shortcuts().answer.empty()) offer_shortcuts();
+      refresh_shortcut_boxes();  // the boxes become active (update_buttons)
+      update_buttons();
     }
   }
 }
@@ -1607,6 +1617,10 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (code != BN_CLICKED && lp != 0) break;  // menu items arrive with lp 0
+      if ((id == kShortDesktop || id == kShortStart) && lp != 0) {
+        toggle_shortcut(id);
+        return 0;
+      }
       if (id >= kMenuScale && id < kMenuScale + int(g_scale_items.size())) {
         int pct = g_scale_items[size_t(id - kMenuScale)];
         edit_settings([&](ac4::Ini& ini) { ini.set("display", "render_scale", std::to_string(pct)); });
@@ -1711,11 +1725,6 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           if (fs::exists(log)) ShellExecuteW(g_wnd, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
           break;
         }
-        case kMenuShortcuts:
-          if (read_shortcuts().made()) remove_shortcuts();
-          else if (std::string err = make_shortcuts(g_self, AC4_VERSION, true, true, shortcut_icon()); !err.empty()) message(widen(err), MB_ICONWARNING);
-          update_buttons();
-          break;
         case kMenuRemove:
           if (g_embedded && !g_setup.running() && !g_prep.running() && !g_removing && !g_game) remove_game_data();
           break;
@@ -1861,9 +1870,16 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
       const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
       if (di->CtlType != ODT_BUTTON) break;
+      if (di->CtlID == kShortDesktop || di->CtlID == kShortStart) {
+        theme::draw_check(*di, g_short_on[di->CtlID == kShortStart], di->hwndItem == theme::hot_button(), g_fonts, int(g_dpi));
+        return TRUE;
+      }
       theme::draw_button(*di, di->hwndItem == theme::hot_button(), di->CtlID == kPlay, g_fonts, int(g_dpi));
       return TRUE;
     }
+    case WM_ACTIVATEAPP:
+      if (wp) refresh_shortcut_boxes();  // the player may have deleted or made one meanwhile
+      break;
     case WM_ERASEBKGND:
       return 1;  // WM_PAINT draws everything
     case WM_PAINT: {
