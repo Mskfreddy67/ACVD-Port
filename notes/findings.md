@@ -2339,3 +2339,16 @@ timers, kernel 0 queue waits, ring command histogram, K0 sampler), combat 278-34
   before. Headless (local/diag/map_mouse/split_test.ps1): Workshop does not follow the movement,
   the wheel steps it, the area list does not follow, the map's cursor goes onto mission 06-5.
 
+
+## 2026-12-27: weaker PCs imitated on m3200 (v0.1.7 build, local/diag/perf_tools/sim_run.ps1)
+- Game's CPU affinity limited (P-cores 0-7 with HT, E-cores 8-11 of the Core 5 210H) and Windows'
+  maximum processor state (PROCTHROTTLEMAX, restored to 100 after each run); one run each, fight from
+  25 s after the sortie starts, mean / lowest 5 s: all 12 threads 28.2 / 23.2 and 27.0 / 22.9;
+  6c6t 26.7 / 20.6; 6c10t 24.6 / 16.8; 8c8t 19.5 (background 37 %, not usable); 70 % clock 25.7 / 13.1;
+  4c8t 10.8 / 7.3; 4c4t 14.9 / 11.0; 4c8t + 70 % 15.7 / 11.9; 4c4t + 70 % 14.3 / 10.8.
+- Busiest threads in the fight (all cores): K0 99 %, CellSpursKernel0 70 %, four job workers ~60 %,
+  rsx-fifo ~50 %, DrawThread and main ~33 %: ~6 cores busy. With 4 cores K0 stays at 92 % and the job
+  workers drop to 23-31 %: probably the waiting threads (K0, the kernels) take the cores the workers need.
+  Not fixed for 0.1.7 (a follow-up: let the waiting kernels sleep instead of spin).
+- The open-loop m3200 route missed the mission in 3 of ~12 runs at full speed (not the game);
+  sim_run.ps1 retries up to 3 times.

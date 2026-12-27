@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.7 (2026-12-27)
+
+After the update press Set up once: it rebuilds what changed.
+
+Heavy fights are faster: in story mission 06-5 (map m3200) about 27-28 fps on the development PC,
+before about 21 (the four changes under Game below). On 4-core CPUs heavy fights stay at about
+11-15 fps (README, Performance).
 
 Launcher
 - 100 more pieces of mission code are translated during Set up (story mission 06-5, met later in
@@ -21,8 +27,15 @@ Launcher
   deleted or made yourself, and stay greyed out until Set up has built the game ("Available after
   Set up"). The question about shortcuts after the first Set up and the More menu's shortcut item
   are gone.
+- The CPU is checked when the launcher opens: on a CPU without AVX2 / FMA3 / BMI2 (older than Intel
+  Haswell 2013 or AMD Ryzen / Excavator) the status line says so and Set up and PLAY stay off.
+  Before, only Set up checked it.
+- New SPU code recorded in play changes only the source files its pieces fall into (each piece goes
+  to a fixed file chosen by its hash), so translating it after a session compiles fewer files.
 
 Game
+- acvd.exe checks the CPU before any of its own code runs: on a CPU that is too old it shows a
+  message and quits instead of crashing.
 - In the game's menu lists moving the mouse no longer moves the selection: the wheel steps up and
   down, the left button chooses, the right one goes back, so a mouse moved while you choose changes
   nothing. On the mission select map the mouse still moves the cursor. Two settings in SYSTEM > PC

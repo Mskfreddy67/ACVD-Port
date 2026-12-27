@@ -45,17 +45,40 @@ In this document, **confirmed** means: checked in the game by the author. Anythi
 - Window modes: windowed, borderless fullscreen, fullscreen; F11 / Alt+Enter.
 - Window resolution.
 
-**Limited:** the mouse in the menus moves the cursor step by step (no pointer).
+**Limited:** the mouse in the menus does not point at a line: the wheel steps up and down, the
+buttons choose and go back; on the mission select map moving the mouse moves the cursor.
 
 **Not tested:** the gamepad; any game version other than the one in the table below.
 Everything not listed here is **not confirmed**.
 
-### Performance
+### Performance: what to expect
 
-- Combat runs at about **22-28 fps**, calm scenes at up to **30 fps** (measured on the
-  development PC with v0.1.1). Heavy fights dropped to **17-22 fps** there. v0.1.2 is faster: in the
-  heavy arena test its two changes gave 21.3 -> 25.9 and 24.9 -> 27.0 fps; its range in missions has
-  not been measured yet.
+Measured with v0.1.7 in one of the heaviest fights (Story mission 06-5, map m3200), scripted, on the
+development PC (Intel Core 5 210H: 4 performance cores with Hyper-Threading and 4 efficient cores,
+12 threads; GeForce RTX 4050 Laptop; mains power), once per setting, so take them as a guide (±2 fps):
+
+| CPU available to the game | Heavy fight, average | lowest 5 s |
+| --- | --- | --- |
+| all 12 threads | **27-28 fps** | 23 fps |
+| 6 cores (6 threads) | 26.7 fps | 20.6 fps |
+| all threads at 70 % of the clock | 25.7 fps | 13 fps |
+| 4 cores (4 or 8 threads) | **11-15 fps** | 7-11 fps |
+| 4 cores at 70 % of the clock | 14-16 fps | 11-12 fps |
+
+Weaker PCs were imitated by limiting the game to some of the cores and lowering the CPU's maximum
+state in Windows' power plan. The number of cores matters far more than their speed: the game keeps
+about six threads busy at once (the SPU job workers, the SPU kernels, the renderer, the game's main
+threads). The menus, the Workshop and calm parts of missions reach 30 fps on all of these.
+
+**Minimum:** a 64-bit CPU with AVX2, FMA3 and BMI2 (Intel Core 4th generation "Haswell" 2013 or
+newer, AMD Ryzen or newer); the launcher and the game check it and say so instead of crashing.
+**For about 30 fps in heavy fights:** 6 or more cores. On a 4-core CPU the game runs, but heavy
+fights drop to about 11-15 fps. How much the graphics card matters has not been measured (the game draws
+with Direct3D 11; 1280x720 and the menus are light).
+
+**Please tell us your numbers:** when you open an Issue, give your CPU, graphics card, the fps you see
+(the game's log `runs\<date>\acvd.log` writes `frames/s` every 5 s) and where in the game.
+
 - The game's engine runs natively at 30 fps, so a higher frame-rate limit in the launcher alone does not
   make the game faster. **30 is the recommended setting.**
 - Experimental, **60 fps**: More > Game steps at 60 per second makes the game's simulation step 60 times a
@@ -81,6 +104,8 @@ warns you if it differs, but lets you continue.
 ## What you need
 
 - Windows 10 or 11, 64-bit, and a graphics card with Direct3D 11.
+- A CPU with AVX2, FMA3 and BMI2 (Intel Haswell 2013 / AMD Ryzen or newer); 6 or more cores for
+  about 30 fps in heavy fights (see [Performance](#performance-what-to-expect)).
 - Free disk space: the launcher shows how much it needs and how much is free, and does not start
   Set up if there is not enough.
 - An internet connection for the first Set up: the build tools are downloaded and each archive is
@@ -155,7 +180,7 @@ controls below are confirmed, except the mouse in the menus (checked in scripted
 | Recon unit, scan mode | F, V | confirmed |
 | Pause, select | Tab or Escape, Enter | confirmed |
 | Menus: confirm, back; choose a mission | Enter / Space, Escape / Backspace; keys | confirmed |
-| Menus with the mouse: move the cursor, confirm, back | move the mouse or turn the wheel; left button; right button (a click) | scripted runs only |
+| Menus with the mouse: up / down, confirm, back | the wheel; left button; right button (a click). Moving the mouse moves the cursor on the mission select map only (PC SETTINGS: MOUSE MOVES MENU CURSOR, off; MOUSE MOVES MAP CURSOR, on) | scripted runs only |
 | Workshop / Garage: turn the camera around the AC | hold the right or the middle mouse button and move the mouse; or I / J / K / L (Num 8 / 4 / 5 / 6) | right button: scripted runs only |
 | Gamepad | | not tested |
 
@@ -167,8 +192,8 @@ controls below are confirmed, except the mouse in the menus (checked in scripted
 | The AC can turn white or pink in the Workshop after a while | a fix is in; not confirmed over long sessions |
 | The game could stop after 35-50 minutes of play (0.1.0-beta) | FMOD's memory ran out; v0.1.1 serves such allocations from outside the heap. A 45-minute play was clean; long sessions still to be confirmed |
 | "Graphics device removed" (DEVICE_HUNG) in long missions | seen three times in test runs; the game shows a message and quits; v0.1.1 logs the last draws to find the cause |
-| Mouse | in the menus it moves the cursor step by step and does not point at a line; the pause menu inside a mission needs the keyboard; turning the camera in missions works (confirmed); there is no mouse aiming reticle |
-| Heavy fights run below 30 fps | the game's SPU work is the bottleneck (17-22 fps with v0.1.1; v0.1.2 is faster, not measured in missions yet) |
+| Mouse | in the menus it does not point at a line (the wheel steps); the pause menu inside a mission needs the keyboard; turning the camera in missions works (confirmed); there is no mouse aiming reticle |
+| Heavy fights run a little below 30 fps; much lower on 4-core CPUs | 27-28 fps on the development PC with v0.1.7 (6 cores and more), 11-15 fps with 4 cores; see Performance |
 | Not tested | other game versions, the gamepad, a clean launcher installation |
 
 More detail: [`notes/findings.md`](notes/findings.md) and
@@ -248,7 +273,11 @@ adapted; some parts are still the AC4 port's code and have not been checked with
 
 Several speed-ups (native Edge geometry functions, FMOD's SPU mixer, the native job queue) follow
 the approaches of OveredV, the ARMORED CORE V native port by shameless-vibecoder and contributors
-([OveredV](https://github.com/shameless-vibecoder/OveredV), MIT).
+([OveredV](https://github.com/shameless-vibecoder/OveredV), MIT); the native decoding of the 3D
+models' triangle lists uses its algorithm.
+
+Thanks to WhoseverPainter for PR #2: the source of the `-frounding-math` change, of the 60 Hz hooks
+and of earlier graphics fixes.
 
 The source code is under the MIT license ([`LICENSE`](LICENSE)); third-party components and their
 notices are listed in [`THIRD_PARTY.md`](THIRD_PARTY.md).
