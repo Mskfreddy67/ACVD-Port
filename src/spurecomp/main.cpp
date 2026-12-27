@@ -218,27 +218,30 @@ int main(int argc, char** argv) {
   std::error_code ec;
   fs::create_directories(out, ec);
 
-  // Function bodies, split into translation units of bounded size.
-  constexpr size_t kInsnsPerUnit = 12000;
+  // Function bodies, spread over a fixed number of translation units per group by the chunk's hash
+  // (hash mod N): a chunk keeps its unit whatever else is added or removed, so new records change
+  // only the units their chunks land in and an update recompiles those, not every unit after them.
+  // N per group: the manifest's records (~800k instructions: ~13k per unit), the ones the game
+  // recorded at run time, the job programs found in EBOOT.elf.
+  auto units_of = [](int group) -> size_t { return group == 0 ? 64 : group == 1 ? 16 : 8; };
   std::vector<std::pair<std::string, std::string>> units;  // file name, text
   size_t total_insns = 0;
   for (int group = 0; group < std::max(1, argc - 2); ++group) {
-    size_t unit_insns = 0, n = 0;
-    auto name = [&] { return group ? ac4::strprintf("spu_gen_%d_%03zu.cpp", group, n) : ac4::strprintf("spu_gen_%03zu.cpp", n); };
-    bool open = false;
+    const size_t n_units = units_of(group);
+    std::vector<std::string> text(n_units);
     for (const auto& [h, cc] : chunks) {
       if (group_of[h] != group) continue;
-      if (!open || unit_insns >= kInsnsPerUnit) {
-        if (open) ++n;
-        units.push_back({name(), kPrologue});
-        unit_insns = 0;
-        open = true;
-      }
-      units.back().second += emit_chunk(cc);
-      unit_insns += cc.words.size();
+      std::string& t = text[size_t((h ^ (h >> 32)) % n_units)];
+      if (t.empty()) t = kPrologue;
+      t += emit_chunk(cc);
       total_insns += cc.words.size();
     }
-    if (!open && group == 0) units.push_back({name(), kPrologue});  // the build always has spu_gen_000.cpp
+    for (size_t n = 0; n < n_units; ++n) {
+      if (text[n].empty() && !(group == 0 && n == 0)) continue;  // the build always has spu_gen_000.cpp
+      if (text[n].empty()) text[n] = kPrologue;
+      units.push_back({group ? ac4::strprintf("spu_gen_%d_%03zu.cpp", group, n) : ac4::strprintf("spu_gen_%03zu.cpp", n),
+                       std::move(text[n])});
+    }
   }
   // Validation table.
   std::string tab = kPrologue;
